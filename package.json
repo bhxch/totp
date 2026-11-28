@@ -20,9 +20,9 @@
     "bump": "node scripts/bump.mjs"
   },
   "devDependencies": {
-    "@types/node": "~26.6.4",
+    "@types/node": "~26.6.11",
     "steam-totp": "^2.1.2",
     "typescript": "~6.0.3",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.2"
   }
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { CloudCred, Retention } from '@totp/core'
 import CloudCredFields from '../src/components/CloudCredFields.vue'
@@ -8,8 +9,10 @@ const WEBDAV: CloudCred = { backend: 'webdav', serverUrl: 'https://dav.example.c
 const OVERWRITE: Retention = { type: 'overwrite' }
 const KEEP3: Retention = { type: 'keep', n: 3 }
 
+// draft 用 reactive 包裹：VTU 2.6 起 mount 的 props 不再深响应化，组件就地改 draft
+// 不会触发重渲；生产侧 draft 来自 ref 深响应对象，此包裹对齐生产语义。
 function mountFields(draft: CloudCred | undefined, retention: Retention = OVERWRITE) {
-  return mount(CloudCredFields, { global: { plugins: [createTestI18n()] }, props: { draft, busy: false, retention } })
+  return mount(CloudCredFields, { global: { plugins: [createTestI18n()] }, props: { draft: draft && reactive(draft), busy: false, retention } })
 }
 
 describe('CloudCredFields 目标路径实时预览（bounded ②）', () => {
@@ -90,7 +93,7 @@ describe('CloudCredFields 实际目标完整显示与目录语义（spec §4.5�
 
 describe('CloudCredFields 每源代理（③）', () => {
   const mountP = (draft: CloudCred | undefined, proxySupport: boolean) =>
-    mount(CloudCredFields, { global: { plugins: [createTestI18n()] }, props: { draft, busy: false, retention: OVERWRITE, proxySupport } })
+    mount(CloudCredFields, { global: { plugins: [createTestI18n()] }, props: { draft: draft && reactive(draft), busy: false, retention: OVERWRITE, proxySupport } })
 
   it('proxySupport=false：不渲染代理控件，显示扩展端提示', () => {
     const w = mountP(WEBDAV, false)

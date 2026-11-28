@@ -3,6 +3,7 @@
  *  （warn role=alert，同路径预览错误模式）并整体拦截保存；合法地址（http/https/socks5/socks5h）
  *  与 none/system 模式不受影响。 */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { BackupSource, CloudCred } from '@totp/core'
 import { customProxyUrlError } from '../src/components/cardShared'
@@ -69,8 +70,11 @@ describe('customProxyUrlError（云-I2 scheme/空值校验）', () => {
 })
 
 describe('CloudCredFields 代理地址就地标错（云-I2）', () => {
+  // VTU 2.6 起 mount 的 props 不再深响应化：组件就地改 draft 不会触发重渲。
+  // 生产侧 draft 来自 ref 的深响应对象，测试用 reactive 包裹对齐生产语义
+  // （代理写入直达原对象，测试后续对普通对象的读取不受影响）。
   const mountP = (draft: CloudCred | undefined, proxySupport: boolean) =>
-    mount(CloudCredFields, { global: { plugins: [createTestI18n()] }, props: { draft, busy: false, retention: { type: 'overwrite' }, proxySupport } })
+    mount(CloudCredFields, { global: { plugins: [createTestI18n()] }, props: { draft: draft && reactive(draft), busy: false, retention: { type: 'overwrite' }, proxySupport } })
 
   it('切 custom 且无已存 url：暂存空串判据（url 为空串），显示空地址错误行', async () => {
     const draft: CloudCred = { ...WEBDAV_CRED }
