@@ -1,7 +1,7 @@
 // sql.js 懒加载执行器（计划 8 Task 3；SQLite 类导入的 ui 侧执行层）。
 // 裁定口径：
 // - sql.js 仅进 ui 包 dependencies，动态 import 保证不进主 chunk（vite/wxt 按 chunk 分离）
-// - wasm 二进制随应用打包为本地资产 src/assets/sql-wasm.wasm（自 sql.js@1.14.2 dist 复制），
+// - wasm 二进制随应用打包为本地资产 src/assets/sql-wasm.wasm（自 sql.js@1.17.0 dist 复制），
 //   实例化前按固定 SHA-256 强校验；运行时无任何远程可执行代码下载路径（桌面/插件一致，
 //   且满足 MV3 默认 CSP 禁远程代码）。刷新流程：用新版 dist/sql-wasm.wasm 覆盖资产文件、
 //   同步更新 SQL_WASM_SHA256，并保持 dependencies 的 sql.js 版本与之一致
@@ -12,8 +12,8 @@
 import { sha256Hex } from '@totp/core'
 import wasmUrl from './assets/sql-wasm.wasm?url'
 
-/** src/assets/sql-wasm.wasm（sql.js@1.14.2 dist 原件）的固定 SHA-256，实例化前强校验 */
-const SQL_WASM_SHA256 = '38c14f6e379210bc942bdc4ebca44e7bfdb4318ecc1c72ca666a28fdce96670a'
+/** src/assets/sql-wasm.wasm（sql.js@1.17.0 dist 原件）的固定 SHA-256，实例化前强校验 */
+const SQL_WASM_SHA256 = '6918fd54c1192011b85af0365a819411285bb5579b9ae6a7308778a1750a2765'
 
 /** 本地打包的 wasm 资产 URL（Vite ?url 注入，与宿主产物同源分发；导出供测试断言非远程） */
 export const sqlWasmAssetUrl = wasmUrl
