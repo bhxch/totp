@@ -4,7 +4,7 @@
 版本号遵循语义化版本；正式发布（push `v*` tag）时 release 流水线自动截取对应版本小节作为
 GitHub Release 说明的开头（其后附自动生成的提交列表）。
 
-## [未发布]
+## [1.0.4] - 2026-11-28
 
 ### 新增
 
@@ -55,7 +55,9 @@ GitHub Release 说明的开头（其后附自动生成的提交列表）。
 - **桌面专属**：托盘常驻 + 只读 mini 弹窗（全局快捷键 `Alt+Shift+T`）、窗口资源释放三段式（隐藏→暂停→销毁）、内置 MCP 服务器（本机 AI 客户端只读取码，Bearer Token + 四档客户端授权，默认关闭）
 - **发布物**：GitHub Release 提供 Windows（NSIS）/ macOS（dmg）/ Linux（deb/AppImage）桌面安装包与 Chromium/Firefox 扩展 zip，附 sha256sums.txt
 
-[未发布]: https://github.com/bhxch/totp/compare/v1.0.2...HEAD
+[未发布]: https://github.com/bhxch/totp/compare/v1.0.4...HEAD
+[1.0.4]: https://github.com/bhxch/totp/compare/v1.0.3...v1.0.4
+[1.0.3]: https://github.com/bhxch/totp/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/bhxch/totp/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/bhxch/totp/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/bhxch/totp/commits/v1.0.0
