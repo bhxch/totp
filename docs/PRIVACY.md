@@ -1,7 +1,7 @@
 # 隐私政策（Privacy Policy）
 
 - **适用产品**：浏览器扩展「TOTP 验证码工具」（Microsoft Edge Add-ons 及其他渠道分发的 Chromium / Firefox 版本）
-- **生效日期**：2026-10-12 ｜ **版本**：1.0
+- **生效日期**：2026-11-28 ｜ **版本**：1.1
 - **开发者**：bhxch（[github.com/bhxch/totp](https://github.com/bhxch/totp)）
 
 同仓库的桌面应用遵循相同的"本地优先、无遥测"原则；本政策以浏览器扩展为准。
@@ -14,7 +14,7 @@
 
 - 我们**不收集**任何个人数据：无遥测、无统计分析、无账号体系、无固定后端服务器。
 - 您的所有数据（TOTP 密钥、验证码、设置）仅存储在您自己的设备（浏览器本地存储）中，且经加密保护。
-- 唯一的网络传输是您**主动配置**云备份时，将**加密备份**发送到您自己指定的服务端，开发者不经手、无法访问。
+- 网络传输只发生在两处**您主动启用**的功能：云备份（将**加密备份**发送到您自己指定的服务端，开发者不经手、无法访问）与「网络时间」校准（向公共时间服务发送仅含时间戳的校准请求，不含任何密钥或验证码）。
 
 ### 我们收集什么
 
@@ -30,7 +30,14 @@
 
 - 仅当您在扩展设置中自行填写并连接云存储服务（WebDAV、Amazon S3、GitHub Gist、Google Drive、OneDrive，及可选代理）时，扩展才会发起网络请求。
 - 上传内容为加密备份信封：数据在离开设备前已加密，您的云服务商与开发者均无法读取其内容。
-- 扩展没有开发者控制的固定服务器；所有请求都直接发往您配置的地址。断开云备份即可停止全部对外传输。
+- 扩展没有开发者控制的固定服务器；所有请求都直接发往您配置的地址。断开云备份、并将校时来源保持为「系统时间」，即可停止全部对外传输。
+
+### 网络时间校准（仅您主动启用时）
+
+- 校时来源默认为「系统时间」，此时不出网；仅当您在设置中切换为「网络时间」后，才会定期向公共时间服务发起校准请求（约每 6 小时自动重校，失败按周期退避）。切回「系统时间」即停止此类请求。
+- 桌面端经 SNTP（UDP）并发询问公共 NTP 服务器，失败时降级访问毫秒级时间 API；扩展端经 HTTPS 请求公共时间接口或读取响应头中的服务器日期。请求内容仅为取回服务器时间，不包含您的任何密钥、验证码或库数据。
+- 与任何网络连接一样，时间服务方可看到您的 IP 地址与请求时刻；开发者不参与其中。
+- 校准得到的偏移量与首选时间源仅保存在本设备，不进入备份与浏览器同步。
 
 ### 剪贴板处理
 
@@ -49,7 +56,7 @@
 | `notifications` | 本地通知（如剪贴板已清除、云备份结果），无远程推送 |
 | `idle` | 按您配置的空闲时长自动锁定密码库 |
 | `offscreen` | Chrome MV3 后台无 DOM，需离屏文档承载剪贴板写入/清除 |
-| `host_permissions`（http/https） | 仅用于您自行配置的云备份端点直连；无固定后端，默认不出网 |
+| `host_permissions`（http/https） | 用于您自行配置的云备份端点直连，以及您启用「网络时间」校准后访问公共时间服务；无固定后端，默认（系统时间 + 未配置云备份）不出网 |
 
 ### 数据共享与出售
 
@@ -75,7 +82,7 @@
 
 - We **do not collect** any personal data: no telemetry, no analytics, no accounts, no backend servers.
 - All your data (TOTP secrets, codes, settings) stays on your own device (browser local storage) and is encrypted.
-- The only network traffic is **encrypted backups** that **you** explicitly configure to be sent to **your own** cloud storage endpoints. The developer never sees or stores your data.
+- Network traffic only occurs in two features **you explicitly enable**: cloud backup (encrypted backups sent to **your own** cloud storage endpoints; the developer never sees or stores your data) and "Network time" calibration (timestamp-only requests to public time services, containing no secrets or codes).
 
 ### What we collect
 
@@ -91,7 +98,14 @@ This extension collects, transmits, and sells nothing. It contains no telemetry,
 
 - Network requests are made **only** when you configure a cloud storage service in the extension settings (WebDAV, Amazon S3, GitHub Gist, Google Drive, OneDrive, plus an optional proxy).
 - What is uploaded is an encrypted backup envelope: data is encrypted before it leaves your device, so neither your cloud provider nor the developer can read it.
-- The extension has no developer-controlled server; requests go directly to the endpoints you configured. Disconnecting cloud backup stops all outbound traffic.
+- The extension has no developer-controlled server; requests go directly to the endpoints you configured. Disconnecting cloud backup and keeping the time source on your device clock stops all outbound traffic.
+
+### Network time calibration (only when you enable it)
+
+- The time source defaults to your device's system clock, with no network traffic. Only after you switch to "Network time" in settings are calibration requests sent periodically to public time services (auto-recalibration roughly every 6 hours, with backoff on failure). Switching back to "System time" stops these requests.
+- The desktop app queries public NTP servers concurrently over SNTP (UDP), falling back to millisecond time APIs over HTTPS; the browser extension fetches public time endpoints over HTTPS or reads the server date from response headers. Requests only retrieve the server's time — none of your secrets, codes, or vault data is ever included.
+- As with any network connection, time services can see your IP address and request timing; the developer is not involved.
+- The resulting offset and preferred time source are stored on this device only — never in backups or browser sync.
 
 ### Clipboard handling
 
@@ -110,7 +124,7 @@ This extension collects, transmits, and sells nothing. It contains no telemetry,
 | `notifications` | Local notifications (e.g. clipboard cleared, cloud backup results); no remote push |
 | `idle` | Auto-lock the vault after a user-configured idle period |
 | `offscreen` | Chrome MV3 service workers have no DOM; an offscreen document hosts clipboard write/clear |
-| `host_permissions` (http/https) | Only for direct connections to the cloud backup endpoints you configure yourself; no fixed backend, no traffic by default |
+| `host_permissions` (http/https) | Direct connections to the cloud backup endpoints you configure yourself, and access to public time services when you enable "Network time" calibration; no fixed backend, no traffic by default (system clock, no cloud backup configured) |
 
 ### Data sharing & sale
 
