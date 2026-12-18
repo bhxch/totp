@@ -37,14 +37,18 @@ jobs:
           script: |
             // 无新提交跳过：nightly tag 由上轮 publish 在当时 main HEAD 重建，指向上次构建
             // 的 commit；与当前 HEAD 同 sha 即整日无变更。首跑（无 tag）放行。
-            // 注意 release tag 是 annotated：ref 的 object.sha 是 tag 对象，须 getTag 解引用
+            // 注意 getRef 的 ref 形参须用短形式（tags/<name>，与下方 deleteRef 及发布末校验
+            // 步骤一致）：全限定 refs/tags/<name> 实测恒 404（2026-12-18 验证），会被 catch 吞成
+            // 「无 tag」→ 门禁失效、每夜重复构建发布（2026-12-17 起连续四夜日志 prev=(no tag)）。
+            // softprops 建的是轻量 tag（object.type=commit），object.sha 即 commit；getTag
+            // 解引用分支仅为防御未来 tag 变 annotated 留存。
             const force = '${{ inputs.force }}' === 'true'
             const head = (await github.rest.repos.getBranch({
               owner: context.repo.owner, repo: context.repo.repo, branch: 'main'
             })).data.commit.sha
             let prev = null
             const ref = await github.rest.git.getRef({
-              owner: context.repo.owner, repo: context.repo.repo, ref: 'refs/tags/nightly'
+              owner: context.repo.owner, repo: context.repo.repo, ref: 'tags/nightly'
             }).catch(() => null)
             if (ref) {
               prev = ref.data.object.sha
