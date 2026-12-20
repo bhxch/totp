@@ -55,7 +55,7 @@ const emit = defineEmits<{ save: [data: EntryFormData]; close: []; 'batch-added'
  *  BatchPastePanel 外层 v-if：切走即卸载——Dialog 重开/切回时上次粘贴内容自动清空；
  *  EntryForm :key 保持 uuid 口径，切回手动时按 key 重建回填 */
 const tab = ref<'manual' | 'paste'>('manual')
-const TAB_OPTIONS = [
+const TAB_OPTIONS: Array<{ value: 'manual' | 'paste'; label: string }> = [
   { value: 'manual', label: t('entryFormDialog.tabManual') },
   { value: 'paste', label: t('entryFormDialog.tabPaste') },
 ]

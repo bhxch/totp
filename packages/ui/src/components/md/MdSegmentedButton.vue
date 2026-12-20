@@ -1,7 +1,7 @@
-<script setup lang="ts">
+<script setup lang="ts" generic="T extends string">
 import { ref } from 'vue'
-const props = defineProps<{ options: { value: string; label: string }[]; modelValue: string }>()
-const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
+const props = defineProps<{ options: { value: T; label: string }[]; modelValue: T }>()
+const emit = defineEmits<{ 'update:modelValue': [value: T] }>()
 const rootRef = ref<HTMLElement | null>(null)
 function onKeydown(e: KeyboardEvent) {
   if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return

@@ -17,7 +17,7 @@ import MdSelect from '../components/md/MdSelect.vue'
 import MdSwitch from '../components/md/MdSwitch.vue'
 import MdTextField from '../components/md/MdTextField.vue'
 import type { VueStore } from '../store'
-import { THEME_PALETTES, useTheme } from '../theme/useTheme'
+import { THEME_PALETTES, type ThemeModeValue, useTheme } from '../theme/useTheme'
 import { timeSource, timeSourceProfileFor } from '../timeSource'
 import { ALIGNED_EPS_MS, useTimeSyncAction } from '../composables/useTimeSyncAction'
 import { compareVersions, fetchLatestRelease, type LatestRelease } from '../updateCheck'
@@ -49,7 +49,7 @@ const { mode, color, resolvedMode } = useTheme(props.store)
 // D2 抽串：设置页文案走 i18n（settingsPage.*）；选项表为 computed——locale 切换后文案联动
 const { t } = useI18n()
 
-const MODE_OPTIONS = computed(() => [
+const MODE_OPTIONS = computed<Array<{ value: ThemeModeValue; label: string }>>(() => [
   { value: 'auto', label: t('settingsPage.modeAuto') },
   { value: 'light', label: t('settingsPage.modeLight') },
   { value: 'dark', label: t('settingsPage.modeDark') },
