@@ -4,6 +4,18 @@
 版本号遵循语义化版本；正式发布（push `v*` tag）时 release 流水线自动截取对应版本小节作为
 GitHub Release 说明的开头（其后附自动生成的提交列表）。
 
+## [未发布]
+
+### 变更
+
+- **桌面版：Tauri 运行时及生态联动升级至 2.13.1**（tauri 2.13.1 / tauri-build 2.8.1 / tauri-plugin 2.8.1 / tauri-utils 2.11.1 / wry 0.58.2，dialog 2.9.0、fs 2.8.0 下限同步抬升以锁定 2.13 生态组合；Linux 端 GTK 系依赖随上游 0.18→0.19/0.22 一并升级）。内置 MCP 桥接插件回归 crates.io 上游 0.13.3——上游已适配 Tauri 2.13 的 webview2-com ^0.39.1 / windows ^0.62.2，此前为适配 Tauri 2.12 引入的本地 vendored fork 与 `[patch.crates-io]` 一并移除
+- **桌面版：云备份/同步出网所用 HTTPS 的 TLS 后端由 ring 切换至 aws-lc-rs**。rustls 0.23.48 起弃用 ring provider（无后量子支持、上游停更，0.24 将移除），改用 rustls 自带的 `aws_lc_rs` provider（自带预生成 NASM，非 FIPS 构建无需新增 cmake/NASM/bindgen 工具链）；reqwest `rustls-no-provider` + 进程级 `install_default` 的接入方式不变，无需任何配置改动。真实老 WebDAV（TLS 1.2）往返尚待云备份环境实测
+- **依赖批量升级**：npm 全工作区升至范围内最新（vue 3.5.48、vite 8.4.4、vue-router 5.7.6、vue-tsc 3.4.3、tauri api/cli 与插件 2.13.x、jsdom 31.3.0 等；typescript ~6.0.3 与 simple-icons 保持精确锁定）；Rust 锁文件兼容升级（rmcp 3.12→3.16、http 1.5→1.6、sha2 0.11.3、getrandom 0.4.4 等 80 项）；pnpm overrides 的 `@vitejs/plugin-vue` 同步至 ^6.1.2（解析结果不变，仅对齐 CI frozen install）
+
+### 修复
+
+- **发布流水线（nightly）：无变更门禁失效导致同一提交每夜被重复构建发布**。`git.getRef` 对全限定名 `refs/tags/nightly` 恒返回 404，被错误处理吞成「无 tag」，门禁每夜误判有新提交（连续四夜日志 `prev=(no tag)`），2026-12-17 夜因此重复构建并撞上 macOS runner 容量不足而判红；改回短形式 `tags/nightly`（与删除 tag、发布末校验步骤一致）后恢复
+
 ## [1.0.4] - 2026-11-28
 
 ### 新增
