@@ -84,9 +84,10 @@ fn redact_userinfo(input: &str) -> String {
 }
 
 /// rustls-no-provider 要求进程级安装 CryptoProvider（幂等；已安装则忽略）。
-/// 选 ring（预生成汇编，无 cmake/NASM 构建负担）而非 rustls 默认的 aws-lc-rs
+/// aws-lc-rs：rustls 0.23.48 起弃用 ring（无 post-quantum，0.24 将移除）；
+/// rustls 的 aws_lc_rs feature 自带 prebuilt-nasm，构建无需额外工具链
 fn ensure_tls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn client_for(proxy: Option<&CloudProxyCfg>) -> Result<reqwest::Client, String> {

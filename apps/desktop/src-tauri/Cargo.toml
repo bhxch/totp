@@ -71,9 +71,11 @@ reqwest = { version = "0.13", default-features = false, features = [
     "system-proxy",
     "socks",
 ] }
-# reqwest rustls-no-provider 的进程级 CryptoProvider：ring（预生成汇编，无 cmake/NASM 外部依赖）；
+# reqwest rustls-no-provider 的进程级 CryptoProvider：aws-lc-rs（rustls 0.23.48 起弃用 ring——
+# 无 post-quantum 支持且上游停更，0.24 将移除 ring provider）。aws_lc_rs feature 自带
+# prebuilt-nasm：非 FIPS 构建无需 cmake/NASM/bindgen（预生成绑定），三平台零新增工具链；
 # std+tls12 与 reqwest 内部 hyper-rustls(http1,tls12) 对齐（老 WebDAV 服务器多停在 TLS1.2）
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # DEK 与明文密钥内存清零（Global Constraints：DEK 缓冲用后即清）。必须放主依赖段：
 # elevation_commands.rs 是 Tauri 命令层（generate_handler 不支持条目级 cfg，Linux 需编译运行时桩），
 # 其 use zeroize::Zeroize 在 Linux clippy 下解析；放 cfg(windows) 段会 E0432（CI run 37631405475 实证）
