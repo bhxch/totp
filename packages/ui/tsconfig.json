@@ -1,5 +1,8 @@
 {
   "extends": "../../tsconfig.base.json",
+  "contentMappers": [
+    { "package": "@vue/content-mapper", "extensions": [".vue"] }
+  ],
   "compilerOptions": { "jsx": "preserve" },
   "include": ["src", "test", "vitest.config.ts"]
 }

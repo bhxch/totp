@@ -1,5 +1,8 @@
 {
   "extends": "../../tsconfig.base.json",
+  "contentMappers": [
+    { "package": "@vue/content-mapper", "extensions": [".vue"] }
+  ],
   "compilerOptions": { "types": ["wxt/browser", "chrome"] },
   "include": ["entrypoints", "src", "test", ".wxt/wxt.d.ts"]
 }

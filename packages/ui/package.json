@@ -13,7 +13,7 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "theme": "node src/theme/generate.mjs",
-    "typecheck": "vue-tsc --noEmit"
+    "typecheck": "tsc --runExternalCode --noEmit"
   },
   "dependencies": {
     "@totp/core": "workspace:*",
@@ -30,11 +30,11 @@
     "@types/sql.js": "^1.16.1",
     "@vitejs/plugin-vue": "^6.1.2",
     "@vitest/coverage-v8": "^5.1.2",
+    "@vue/content-mapper": "4.0.0-alpha.15",
     "@vue/test-utils": "^2.6.0",
     "jsdom": "^31.3.0",
-    "typescript": "~6.0.3",
+    "typescript": "~7.1.2",
     "vitest": "^5.1.2",
-    "vue-router": "^5.7.6",
-    "vue-tsc": "^3.4.3"
+    "vue-router": "^5.7.6"
   }
 }

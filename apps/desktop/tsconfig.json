@@ -1,4 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
+  "contentMappers": [
+    { "package": "@vue/content-mapper", "extensions": [".vue"] }
+  ],
   "include": ["src", "vite.config.ts"]
 }
