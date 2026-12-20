@@ -358,7 +358,7 @@ cargo test         # Rust-side unit tests (apps/desktop/src-tauri, CI gate; carg
 # run pnpm --filter @totp/extension exec wxt prepare first to generate the types, then pnpm typecheck.
 pnpm --filter @totp/extension build                        # Chrome target artifacts .output/chrome-mv3
 pnpm --filter @totp/extension exec wxt build -b firefox    # Firefox target artifacts .output/firefox-mv3
-pnpm typecheck     # typecheck: core is plain tsc; ui/extension/desktop use vue-tsc (including .vue single-file components)
+pnpm typecheck     # typecheck: core uses tsc; ui/extension/desktop use tsc --runExternalCode + @vue/content-mapper (including .vue single-file components)
 ```
 
 - Both extension targets are **Manifest V3**: Firefox `strict_min_version: 140.0`, gecko id `totp@bhxch.github.io` (immutable after first AMO publish); manifest config in [apps/extension/wxt.config.ts](apps/extension/wxt.config.ts); CI asserts both artifacts in the "Assert MV3 artifacts" step ([.github/workflows/build.yml](.github/workflows/build.yml))

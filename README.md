@@ -364,7 +364,7 @@ cargo test         # Rust 侧单测（apps/desktop/src-tauri，CI 门禁运行�
 # 需先 pnpm --filter @totp/extension exec wxt prepare 生成类型，再执行 pnpm typecheck。
 pnpm --filter @totp/extension build                        # Chrome 目标产物 .output/chrome-mv3
 pnpm --filter @totp/extension exec wxt build -b firefox    # Firefox 目标产物 .output/firefox-mv3
-pnpm typecheck     # 类型检查：core 为纯 tsc；ui/extension/desktop 为 vue-tsc（含 .vue 单文件组件）
+pnpm typecheck     # 类型检查：core 为 tsc；ui/extension/desktop 为 tsc --runExternalCode + @vue/content-mapper（含 .vue 单文件组件）
 ```
 
 - 扩展双目标均为 **Manifest V3**：Firefox 端 `strict_min_version: 140.0`、gecko id `totp@bhxch.github.io`（AMO 一经发布不可改），manifest 配置见 [apps/extension/wxt.config.ts](apps/extension/wxt.config.ts)；CI 在「Assert MV3 artifacts」步断言双目标产物（[.github/workflows/build.yml](.github/workflows/build.yml)）
