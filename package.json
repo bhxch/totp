@@ -5,7 +5,7 @@
   "packageManager": "pnpm@10.28.1",
   "pnpm": {
     "overrides": {
-      "@vitejs/plugin-vue": "^6.0.9"
+      "@vitejs/plugin-vue": "^6.1.2"
     },
     "patchedDependencies": {
       "@vue/runtime-dom": "patches/@vue__runtime-dom.patch"
