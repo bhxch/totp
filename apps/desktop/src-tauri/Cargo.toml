@@ -14,17 +14,19 @@ tauri-build = { version = "2", features = [] }
 # devtools feature（验收条目4）：WebView 远程调试（release 构建也可经设置开启，默认关）
 tauri = { version = "2", features = ["tray-icon", "devtools"] }
 tauri-plugin-clipboard-manager = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-fs = "2"
+# 下限与 2.13 生态联动：dialog 2.9/fs 2.8 要求 tauri ^2.13 + tauri-plugin ^2.8（tauri-utils ~2.11），
+# 与 clipboard-manager 2.5.0（tauri ^2.12，上界语义兼容 2.13）及 global-shortcut 2.4.1 同树自洽
+tauri-plugin-dialog = "2.9"
+tauri-plugin-fs = "2.8"
 tauri-plugin-global-shortcut = "2"
 # B22 双实例启动 panic（E2E 2026-09-26）：主实例运行时启动第二实例，全局快捷键 ALT+SHIFT+T
 # 已注册致 tauri_plugin_global_shortcut 初始化 panic（exit 101）。单实例判定在插件层：第二实例
 # 干净退出（exit 0）并回调聚焦既有主窗；必须注册为第一个 plugin（官方要求，尽早退出）
 tauri-plugin-single-instance = "2"
 # 真机 E2E 基建：tauri-mcp 驱动 UI 用；Rust 侧 cfg(debug_assertions) 门控注册，release 不激活。
-# vendored fork（[patch.crates-io] 见文件末尾）：上游 0.13.0 硬锁 webview2-com ^0.38 + windows ^0.61，
-# 与 tauri 2.12 传递依赖（webview2-com ^0.39 + windows ^0.62）冲突致 Windows 编译必败，且上游
-# crates.io/main 均未适配；本地 vendor 改锁 0.39/0.62 后 patch 恢复构建。上游发兼容版后应移除 patch 与 vendor
+# 0.13.3 已适配 tauri 2.13 生态（上游将 webview2-com 升至 ^0.39.1 + windows ^0.62.2），
+# 2026-12-20 起回归 crates.io 上游，移除原 vendored fork（[patch.crates-io] 与 vendor 目录已删，
+# 历史原因：上游 0.13.0 硬锁 webview2-com ^0.38 + windows ^0.61 与 tauri 2.12 传递依赖冲突）
 tauri-plugin-mcp-bridge = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -86,14 +88,14 @@ tower = { version = "0.5", features = ["util"] }
 # 仅 Windows 目标编译
 [target.'cfg(windows)'.dependencies]
 # 释放策略暂停档（批⑧ §7.3）：TrySuspend 暂停 WebView2 渲染进程活跃，底层调用
-# ICoreWebView2_3::TrySuspend。tauri 2.12 传递依赖已要求 webview2-com ^0.39，显式声明
+# ICoreWebView2_3::TrySuspend。tauri 2.13 传递依赖已要求 webview2-com ^0.39，显式声明
 # 与之同源（0.39.1 内部走 windows-core 0.62）不新增编译产物
 webview2-com = "0.39"
 # 新增 feature 为 ABE 提权服务（plan p6 §0.1）：Services（SCM）/Pipes（命名管道）/
 # Threading（进程句柄与事件等待）/Storage_FileSystem（ReadFile/WriteFile/PIPE_ACCESS_DUPLEX/
 # FILE_FLAG_FIRST_PIPE_INSTANCE）/Security+Security_Authorization（SECURITY_ATTRIBUTES 与
 # SDDL 转 DACL）/System_Registry（HKLM 绑定记录）/System_IO（OVERLAPPED 重叠 ConnectNamedPipe）。
-# 版本 0.62 与 tauri 2.12 联动：tauri 2.12 传递依赖要求 webview2-com ^0.39 + windows ^0.62，
+# 版本 0.62 与 tauri 2.13 联动：tauri 2.13 传递依赖要求 webview2-com ^0.39 + windows ^0.62，
 # webview2-com 0.39.1 内部 windows-core 0.62 与本表 windows 0.62 同源，Interface::cast 跨
 # crate 可用；原"保持 0.61"决策基于 tauri 2.11 依赖树，随 2.12 联动推翻（0.62 元数据刷新
 # 仅 WinRT 侧，Win32 签名无变化）
@@ -132,8 +134,3 @@ runas = "1.2"
 keyring = "4"
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = "4"
-
-# E2E 基建 vendored fork（原因见上方 mcp-bridge 依赖注释）：上游 0.13.0 锁 webview2-com 0.38/windows 0.61，
-# 与 tauri 2.12 传递依赖冲突；vendor 目录内已适配 0.39/0.62。上游发兼容版后移除本段与 vendor 目录
-[patch.crates-io]
-tauri-plugin-mcp-bridge = { path = "vendor/tauri-plugin-mcp-bridge" }
