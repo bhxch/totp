@@ -1,5 +1,6 @@
 import type { CloudBackend, WebdavCred } from './backend'
 import { cloudFetch, ensureHttpOk, proxyOf } from './backend'
+import { encodeBasicAuth } from './basicAuth'
 import { BACKUP_NAME_RE } from '../backup/policy'
 import { resolveDirPath } from './targetPath'
 
@@ -32,7 +33,7 @@ function hrefNames(xml: string): string[] {
 }
 
 export function createWebdavBackend(cred: WebdavCred): CloudBackend {
-  const auth = `Basic ${btoa(`${cred.username}:${cred.password}`)}`
+  const auth = encodeBasicAuth(cred.username, cred.password)
   const urlOf = (path: string) => joinDavUrl(cred.serverUrl, path)
 
   /** push 前逐级确保父目录存在（spec §4.2 404 根修）：按段累积 MKCOL；2xx 成功、

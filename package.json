@@ -15,10 +15,10 @@
     "test": "vitest run && pnpm -r --no-bail run test",
     "test:scripts": "vitest run",
     "test:coverage": "pnpm -r --no-bail run test:coverage",
-    "typecheck": "pnpm -r run typecheck",
+    "typecheck": "tsc --noEmit -p scripts/tsconfig.json && pnpm -r run typecheck",
     "check:i18n": "node scripts/check-i18n-keys.mjs",
     "bump": "node scripts/bump.mjs",
-    "mock:webdav": "node --experimental-strip-types scripts/mock-webdav.ts"
+    "mock:webdav": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types scripts/mock-webdav.ts"
   },
   "devDependencies": {
     "@types/node": "~26.6.12",

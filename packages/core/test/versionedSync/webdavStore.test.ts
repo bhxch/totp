@@ -1,8 +1,20 @@
 // packages/core/test/versionedSync/webdavStore.test.ts
 // Task 6：SyncStore 工厂 + WebDAV 适配器契约（O-01..O-07）与 Mock WebDAV 自测。
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { MockWebdav } from './helpers/mockWebdav'
 import type { FaultAction, MockWebdavOptions, RequestLogEntry } from './helpers/mockWebdav'
+import {
+  expectNoConditionalHeaders,
+  expectNoDepthInfinity,
+  expectNoViolations,
+  expectPutCounts,
+  expectRevisionImmutable,
+  expectZeroWrite,
+  putCounts,
+} from './helpers/webdavAssertions'
 import { runStoreContract } from './storeContract'
 import { createSyncStore, createWebdavSyncStore, isVersionedSyncProvider, resolveSyncRoot } from '../../src/cloud/syncStore'
 import { CloudHttpError, __resetCloudFetchForTest, isAuthError, setCloudFetch } from '../../src/cloud/backend'
@@ -73,7 +85,19 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function runWebdavContract(opts: MockWebdavOptions, credOver: Partial<WebdavCred> = {}): void {
+function seedUrlPrefixCollections(server: MockWebdav, urlPath: string): void {
+  let acc = ''
+  for (const seg of urlPath.split('/').filter((s) => s !== '')) {
+    acc = acc === '' ? seg : `${acc}/${seg}`
+    server.collections.add(acc)
+  }
+}
+
+function runWebdavContract(
+  opts: MockWebdavOptions,
+  credOver: Partial<WebdavCred> = {},
+  urlPath = '',
+): void {
   const server = new MockWebdav(opts)
   contractServers.push(server)
   let cred: WebdavCred
@@ -82,26 +106,23 @@ function runWebdavContract(opts: MockWebdavOptions, credOver: Partial<WebdavCred
       await server.start()
       server.objects.clear()
       server.collections = new Set([''])
+      seedUrlPrefixCollections(server, urlPath)
       server.hidden.clear()
       server.control.clearFaults()
       server.resetLog()
-      cred = webdavCred(server, credOver)
+      cred = { ...webdavCred(server, credOver), serverUrl: `${server.url()}${urlPath}` }
     },
     assertWire() {
       expect(server.log.length).toBeGreaterThan(0)
-      for (const e of server.log) {
-        expect(e.conditionalHeaders, `${e.method} ${e.path} 不得携带条件头`).toBeNull()
-        if (e.method === 'PROPFIND') {
-          expect(e.depth, `PROPFIND ${e.path} 必须 Depth:1`).toBe('1')
-          expect(e.depthInfinityViolation).toBe(false)
-        }
-      }
+      expectNoConditionalHeaders(server.log)
+      expectNoDepthInfinity(server.log)
       expect(server.depthInfinityViolations).toBe(0)
+      expectNoViolations(server)
     },
   })
 }
 
-// 契约套件：默认配置（D 前缀 / 绝对 href / 百分号编码 / 尾斜杠 / 无 ETag / 拒条件头）。
+// 契约套件 A：D 前缀 / 绝对 href / 百分号编码 / 尾斜杠 / 无 ETag / 拒条件头 / serverUrl 含 /dav 前缀。
 runWebdavContract({
   xmlNamespacePrefix: 'D',
   hrefMode: 'absolute',
@@ -109,8 +130,8 @@ runWebdavContract({
   trailingSlashCollections: true,
   etag: false,
   rejectConditionalHeaders: true,
-})
-// 契约套件：变体配置（无前缀 / 根相对 href / 无尾斜杠 / 多级 objectPath / 父缺失 409）。
+}, {}, '/dav')
+// 契约套件 B：无前缀 / 根相对 href / 无尾斜杠 / 多级 objectPath / 父缺失 409 / Nextcloud 风格 serverUrl 前缀。
 runWebdavContract({
   xmlNamespacePrefix: '',
   hrefMode: 'path',
@@ -119,7 +140,7 @@ runWebdavContract({
   etag: false,
   rejectConditionalHeaders: true,
   ancestorsNotFound: true,
-}, { objectPath: 'nested/dir/totp-backup.totpbackup' })
+}, { objectPath: 'nested/dir/totp-backup.totpbackup' }, '/remote.php/dav/files/u')
 
 describe('SyncStore 工厂、同步根与 provider 白名单', () => {
   const base: WebdavCred = { backend: 'webdav', serverUrl: 'https://dav.example.com', username: 'u', password: 'p' }
@@ -148,6 +169,8 @@ describe('SyncStore 工厂、同步根与 provider 白名单', () => {
     for (const cred of unsupported) {
       expect(() => createSyncStore(cred)).toThrow('同步适配器尚未实现')
     }
+    // 运行时未知 backend（绕过类型联合）
+    expect(() => createSyncStore({ backend: 'ftp' } as unknown as CloudCred)).toThrow('未知的同步 provider')
   })
 
   it('isVersionedSyncProvider 白名单当前仅 webdav', () => {
@@ -215,6 +238,91 @@ describe('WebDAV SyncStore 路径与协议行为（O-05/O-06）', () => {
       expect(e.path.includes('//')).toBe(false)
       expect(e.path.includes('/./')).toBe(false)
     }
+  })
+
+  it('校验 key/prefix：拒绝空值/空段/前后斜杠/相对段/反斜杠且不发任何请求', async () => {
+    const { mock, store } = await setup()
+    const legacy = textBytes('legacy-single-object')
+    mock.seedObject('totp-backup.totpbackup', legacy)
+    mock.resetLog()
+    const badKeys = ['', '/a', 'a/', 'a//b', 'a/./b', 'a/../b', '.', '..', 'a\\b', '../totp-backup.totpbackup']
+    for (const key of badKeys) {
+      await expect(store.get(key), `get ${key}`).rejects.toThrow('无效的同步 key')
+      await expect(store.put(key, patternBytes(8, 1)), `put ${key}`).rejects.toThrow('无效的同步 key')
+      await expect(store.delete(key), `delete ${key}`).rejects.toThrow('无效的同步 key')
+    }
+    const badPrefixes = ['/refs/', 'refs//', 'refs/./x', 'refs/../x', 'a\\b', '.', '..', '/', 'a//']
+    for (const prefix of badPrefixes) {
+      await expect(store.list(prefix), `list ${prefix}`).rejects.toThrow('无效的同步前缀')
+    }
+    expect(mock.log).toEqual([])
+    expect(bytesEqual(mock.readObject('totp-backup.totpbackup'), legacy)).toBe(true)
+
+    // 合法边界：空 prefix、单尾斜杠前缀、含 '..' 字符（非相对段）的 key 均允许
+    expect(await store.list('')).toEqual([])
+    await store.put('a..b/rev..1.rev', patternBytes(8, 2))
+    expect(await store.list('a..b/')).toEqual(['a..b/rev..1.rev'])
+    expect(await store.list('a..b')).toEqual(['a..b/rev..1.rev'])
+  })
+
+  it('serverUrl 含路径前缀（/dav、Nextcloud 风格）解析绝对与根相对 href；无前缀 href 兜底', async () => {
+    const mock = new MockWebdav({ xmlNamespacePrefix: '', hrefMode: 'path', hrefEncoding: 'percent' })
+    await mock.start()
+    activeMocks.push(mock)
+    const prefix = 'remote.php/dav/files/u'
+    seedUrlPrefixCollections(mock, prefix)
+    const cred: WebdavCred = { ...webdavCred(mock), serverUrl: `${mock.url()}/${prefix}/` }
+    const store = createSyncStore(cred)
+    const bytes = patternBytes(64, 3)
+    await store.put('refs/p.json', bytes)
+    expect(await store.list('refs/')).toEqual(['refs/p.json'])
+    expect(bytesEqual(await store.get('refs/p.json'), bytes)).toBe(true)
+
+    mock.setOptions({ hrefMode: 'absolute' })
+    expect(await store.list('')).toEqual(['refs/p.json'])
+
+    // 服务端剥离前缀只回 syncRoot-only href：兜底候选仍匹配
+    const strippedXml = `<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/totp-backup.totpbackup.sync/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/totp-backup.totpbackup.sync/x.json</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+</d:multistatus>`
+    setCloudFetch(async () => new Response(strippedXml, { status: 207 }))
+    expect(await store.list('')).toEqual(['x.json'])
+    // 非法 serverUrl（new URL 抛错）退化为仅 syncRoot 匹配
+    const badUrlStore = createWebdavSyncStore({ backend: 'webdav', serverUrl: 'not-a-url', username: 'u', password: 'p' })
+    expect(await badUrlStore.list('')).toEqual(['x.json'])
+  })
+
+  it('MKCOL/PUT/DELETE/404 响应体均被消费（避免连接占用）', async () => {
+    const responses: Response[] = []
+    const data = patternBytes(16, 4)
+    setCloudFetch(async (_label, _url, init) => {
+      let res: Response
+      if (init?.method === 'MKCOL') res = new Response('exists', { status: 405 })
+      else if (init?.method === 'PUT') res = new Response('ok', { status: 201 })
+      else if (init?.method === 'GET') res = new Response('nf', { status: 404 })
+      else if (init?.method === 'DELETE') res = new Response('deleted', { status: 200 })
+      else res = new Response('', { status: 404 })
+      responses.push(res)
+      return res
+    })
+    const store = createWebdavSyncStore({ backend: 'webdav', serverUrl: 'https://dav.example.com', username: 'u', password: 'p' })
+    await expect(store.put('refs/a.json', data)).rejects.toThrow('云端校验失败：上传内容与回读不一致')
+    await store.delete('refs/a.json')
+    expect(responses.length).toBeGreaterThanOrEqual(4)
+    expect(responses.every((r) => r.bodyUsed)).toBe(true)
+  })
+
+  it('Basic 认证使用 UTF-8 base64（非 Latin1 凭据）', async () => {
+    const mock = new MockWebdav({ users: { '用户': '口令🔐' } })
+    await mock.start()
+    activeMocks.push(mock)
+    const store = createSyncStore({ backend: 'webdav', serverUrl: mock.url(), username: '用户', password: '口令🔐' })
+    const bytes = patternBytes(32, 5)
+    await store.put('refs/utf8.json', bytes)
+    expect(bytesEqual(await store.get('refs/utf8.json'), bytes)).toBe(true)
+    expect(await store.list('refs/')).toEqual(['refs/utf8.json'])
+    expect(mock.log.every((e) => e.client === '用户')).toBe(true)
   })
 
   it('O-06 put 逐级 MKCOL（405 已存在容忍）+ PUT + GET 回读校验；无 ETag 可用', async () => {
@@ -292,6 +400,7 @@ describe('WebDAV SyncStore 路径与协议行为（O-05/O-06）', () => {
     expect(await store.list('missing/')).toEqual([])
   })
 
+  // 注：hrefEncoding:'none' 仅作解析容错契约（简单 key 且规避字面 % 序列歧义），非通用等价契约。
   it('O-06 XML 变体：无前缀 / 根相对 / 原样 href / 无尾斜杠 / XML 实体与空格 key', async () => {
     const { store, mock } = await setup({
       xmlNamespacePrefix: '',
@@ -328,11 +437,21 @@ describe('WebDAV SyncStore 路径与协议行为（O-05/O-06）', () => {
   <response><href></href><propstat><prop><resourcetype/></prop></propstat></response>
   <response><propstat><prop><resourcetype/></prop></propstat></response>
   <response><href>/totp-backup.totpbackup.sync/refs/child.json</href><propstat><prop><resourcetype/></prop></propstat></response>
+  <response><href>/totp-backup.totpbackup.sync/num&#38;dec.json</href><propstat><prop><resourcetype/></prop></propstat></response>
+  <response><href>/totp-backup.totpbackup.sync/hex&#x26;ref.json</href><propstat><prop><resourcetype/></prop></propstat></response>
+  <response><href>/totp-backup.totpbackup.sync/bad&#x110000;.json</href><propstat><prop><resourcetype/></prop></propstat></response>
+  <response><href><![CDATA[/totp-backup.totpbackup.sync/cdata 名.json]]></href><propstat><prop><resourcetype/></prop></propstat></response>
+  <response><href>/totp-backup.totpbackup.sync/nort/</href><propstat><prop></prop></propstat></response>
 </multistatus>`
     const refsXml = `<d:multistatus xmlns:d="DAV:">
   <d:response><d:href>/totp-backup.totpbackup.sync/refs/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
   <d:response><d:href>rel.json</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
   <d:response><d:href>/totp-backup.totpbackup.sync/revisions/o.json</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>
+</d:multistatus>`
+    // 缺失 resourcetype 的集合用 href 尾斜杠兜底识别，其子项缺失 resourcetype 且无尾斜杠→对象
+    const nortXml = `<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/totp-backup.totpbackup.sync/nort/</d:href><d:propstat><d:prop></d:prop></d:propstat></d:response>
+  <d:response><d:href>/totp-backup.totpbackup.sync/nort/f.json</d:href><d:propstat><d:prop></d:prop></d:propstat></d:response>
 </d:multistatus>`
     const urls: string[] = []
     setCloudFetch(async (_label, url, init) => {
@@ -340,11 +459,18 @@ describe('WebDAV SyncStore 路径与协议行为（O-05/O-06）', () => {
       expect(init?.method).toBe('PROPFIND')
       expect((init?.headers as Record<string, string>).Depth).toBe('1')
       if (url.endsWith('/refs/')) return new Response(refsXml, { status: 207 })
+      if (url.endsWith('/nort/')) return new Response(nortXml, { status: 207 })
       return new Response(rootListXml, { status: 207 })
     })
     const store = createWebdavSyncStore({ backend: 'webdav', serverUrl: 'https://dav.example.com', username: 'u', password: 'p' })
-    expect(await store.list('')).toEqual([
+    const expected = [
       '%zz.json',
+      // 非法数字字符引用保留原文本；其中字面 '#' 按 URI 片段分隔截断，key 为 'bad&'
+      'bad&',
+      'cdata 名.json',
+      'hex&ref.json',
+      'nort/f.json',
+      'num&dec.json',
       'plain.json',
       'refs/a&b.json',
       'refs/child.json',
@@ -352,10 +478,12 @@ describe('WebDAV SyncStore 路径与协议行为（O-05/O-06）', () => {
       'relroot.json',
       'revisions/o.json',
       'rootrel.json',
-    ])
+    ]
+    expect(await store.list('')).toEqual([...expected].sort())
     expect(urls).toEqual([
       'https://dav.example.com/totp-backup.totpbackup.sync/',
       'https://dav.example.com/totp-backup.totpbackup.sync/refs/',
+      'https://dav.example.com/totp-backup.totpbackup.sync/nort/',
     ])
   })
 
@@ -928,5 +1056,310 @@ describe('Mock WebDAV 自测（§3.1/§3.2）', () => {
     const replaceBin = mock.control.inject({ match: { method: 'GET', path: 't' }, action: { type: 'replaceBody', bytes: new Uint8Array([65]) } })
     expect(await (await fetch(`${url}/t`, { headers: h })).text()).toBe('A')
     replaceBin.dispose()
+  })
+})
+
+describe('Mock WebDAV 补齐能力（§3.1/§3.2）与断言 helper', () => {
+  it('schedule：确定性调度表按声明顺序放行并发请求，支持依赖与 releaseAll', async () => {
+    const mock = new MockWebdav()
+    await mock.start()
+    activeMocks.push(mock)
+    const h = { Authorization: basic('user', 'pass') }
+    const url = mock.url()
+    mock.seedObject('a', 'A')
+    mock.seedObject('b', 'B')
+    mock.seedObject('c', 'C')
+    mock.seedObject('d', 'D')
+
+    const sched = mock.control.schedule([
+      { match: { method: 'GET', path: 'a' } },
+      { match: { method: 'GET', path: 'b' } },
+    ])
+    let doneA = false
+    let doneB = false
+    const pB = fetch(`${url}/b`, { headers: h }).then(async (r) => { const text = await r.text(); doneB = true; return text })
+    while (sched.arrived[1]! < 1) await sleep(2)
+    const pA = fetch(`${url}/a`, { headers: h }).then(async (r) => { const text = await r.text(); doneA = true; return text })
+    await sched.waitArrived()
+    await sched.waitArrived() // 已到达时立即 resolve
+    await sleep(10)
+    expect(doneA).toBe(false)
+    expect(doneB).toBe(false)
+    expect(sched.releaseNext()).toBe(true)
+    expect(await pA).toBe('A')
+    await sleep(10)
+    expect(doneA).toBe(true)
+    expect(doneB).toBe(false)
+    expect(sched.releaseNext()).toBe(true)
+    expect(await pB).toBe('B')
+    expect(sched.releaseNext()).toBe(false)
+    expect(sched.release(5)).toBe(false)
+    expect(sched.release(0)).toBe(false)
+    sched.dispose()
+    sched.dispose()
+
+    const sched2 = mock.control.schedule([
+      { match: { method: 'GET', path: 'c' } },
+      { match: { method: 'GET', path: 'd' }, releaseAfter: 0 },
+    ])
+    const pD = fetch(`${url}/d`, { headers: h }).then(async (r) => r.text())
+    const pC = fetch(`${url}/c`, { headers: h }).then(async (r) => r.text())
+    await sched2.waitArrived()
+    expect(sched2.release(1)).toBe(false)
+    expect(sched2.releaseNext()).toBe(true)
+    expect(await pC).toBe('C')
+    expect(sched2.release(1)).toBe(true)
+    expect(await pD).toBe('D')
+    sched2.releaseAll()
+    expect(await (await fetch(`${url}/c`, { headers: h })).text()).toBe('C')
+    sched2.dispose()
+  })
+
+  it('hook.onRequest/onCommit：请求观察、提交后异步阻塞响应、失败不触发 onCommit', async () => {
+    const mock = new MockWebdav()
+    await mock.start()
+    activeMocks.push(mock)
+    const h = { Authorization: basic('user', 'pass') }
+    const url = mock.url()
+    const seen: Array<{ method: string; path: string; body: string }> = []
+    const committed: Array<{ method: string; path: string; seq: number }> = []
+    let blockPut = false
+    let releaseCommit: (() => void) | null = null
+    mock.setHooks({
+      onRequest: (entry, body) => {
+        seen.push({ method: entry.method, path: entry.path, body: new TextDecoder().decode(body) })
+      },
+      onCommit: async (entry) => {
+        committed.push({ method: entry.method, path: entry.path, seq: entry.seq })
+        if (blockPut && entry.method === 'PUT') {
+          await new Promise<void>((resolve) => { releaseCommit = resolve })
+        }
+      },
+    })
+    expect((await fetch(`${url}/a`, { method: 'MKCOL', headers: h })).status).toBe(201)
+    blockPut = true
+    let putDone = false
+    const pPut = fetch(`${url}/a/f`, { method: 'PUT', headers: h, body: 'hello' }).then((r) => { putDone = true; return r.status })
+    while (releaseCommit === null) await sleep(2)
+    await sleep(10)
+    expect(putDone).toBe(false)
+    expect(committed.some((c) => c.method === 'PUT' && c.path === 'a/f')).toBe(true)
+    expect(new TextDecoder().decode(mock.readObject('a/f')!)).toBe('hello')
+    const resume = releaseCommit as unknown as () => void
+    resume()
+    expect(await pPut).toBe(201)
+    expect(putDone).toBe(true)
+    blockPut = false
+
+    mock.control.inject({ match: { method: 'PUT', path: 'a/g' }, action: { type: 'status', status: 500 } })
+    expect((await fetch(`${url}/a/g`, { method: 'PUT', headers: h, body: 'x' })).status).toBe(500)
+    await fetch(`${url}/a/f`, { headers: h })
+    expect(committed.some((c) => c.path === 'a/g')).toBe(false)
+    expect(seen.find((s) => s.method === 'PUT' && s.path === 'a/f')!.body).toBe('hello')
+    expect(seen.map((s) => s.method)).toEqual(expect.arrayContaining(['MKCOL', 'PUT', 'GET']))
+
+    mock.setHooks({ onRequest: () => { throw new Error('hook boom') } })
+    const errRes = await fetch(`${url}/a/f`, { headers: h })
+    expect(errRes.status).toBe(500)
+    expect(mock.log.at(-1)!.status).toBe(500)
+  })
+
+  it('违规监控：条件头/无限深度/修订不可变/受保护 DELETE 记录，断言 helper 可检出', async () => {
+    const mock = new MockWebdav()
+    await mock.start()
+    activeMocks.push(mock)
+    const h = { Authorization: basic('user', 'pass') }
+    const url = mock.url()
+    expectNoViolations(mock)
+    await fetch(`${url}/d`, { method: 'MKCOL', headers: h })
+    await fetch(`${url}/d/keep`, { method: 'PUT', headers: h, body: 'v1' })
+    expectNoConditionalHeaders(mock.log)
+    expectNoDepthInfinity(mock.log)
+    expectNoViolations(mock)
+
+    await fetch(`${url}/d/keep`, { headers: { ...h, 'If-Match': '"x"' } })
+    await fetch(`${url}/d/`, { method: 'PROPFIND', headers: { ...h, Depth: 'infinity' } })
+    await fetch(`${url}/revisions`, { method: 'MKCOL', headers: h })
+    await fetch(`${url}/revisions/r1.rev`, { method: 'PUT', headers: h, body: 'one' })
+    await fetch(`${url}/revisions/r1.rev`, { method: 'PUT', headers: h, body: 'one' })
+    await fetch(`${url}/revisions/r1.rev`, { method: 'PUT', headers: h, body: 'two' })
+    expect(mock.violations.map((v) => v.type)).toEqual(['conditional-header', 'depth-infinity', 'revision-immutable'])
+    expect(() => expectNoViolations(mock)).toThrow()
+    expect(() => expectNoConditionalHeaders(mock.log)).toThrow()
+    expect(() => expectNoDepthInfinity(mock.log)).toThrow()
+    expect(() => expectRevisionImmutable(mock.log)).toThrow()
+
+    await fetch(`${url}/revisions/r2.rev`, { method: 'PUT', headers: h, body: 'same' })
+    await fetch(`${url}/revisions/r2.rev`, { method: 'PUT', headers: h, body: 'same' })
+    expect(mock.violations.filter((v) => v.type === 'revision-immutable').length).toBe(1)
+    const r2Log = mock.log.filter((e) => /revisions\/r2\.rev$/.test(e.path))
+    expect(() => expectRevisionImmutable(r2Log)).toThrow()
+    expect(() => expectRevisionImmutable(r2Log, { allowIdenticalRetry: true })).not.toThrow()
+
+    const unprotect = mock.control.protectDeletes({ method: 'DELETE', path: /revisions\/r1\.rev$/ }, '保护当前头修订')
+    expect((await fetch(`${url}/revisions/r1.rev`, { method: 'DELETE', headers: h })).status).toBe(204)
+    expect(mock.violations.at(-1)).toMatchObject({ type: 'protected-delete', detail: '保护当前头修订' })
+    const countBefore = mock.violations.length
+    expect((await fetch(`${url}/d/nonexistent`, { method: 'DELETE', headers: h })).status).toBe(404)
+    expect(mock.violations.length).toBe(countBefore)
+    unprotect()
+    await fetch(`${url}/revisions/r1.rev`, { method: 'DELETE', headers: h })
+    expect(mock.violations.length).toBe(countBefore)
+    mock.control.clearProtections()
+    mock.clearViolations()
+    expectNoViolations(mock)
+    mock.resetLog()
+    expectNoViolations(mock)
+  })
+
+  it('断言 helper：expectZeroWrite / expectPutCounts / putCounts', async () => {
+    const { mock, store, root } = await setup()
+    const mark = mock.mark()
+    expect(await store.list('')).toEqual([])
+    expect(await store.get('missing')).toBeNull()
+    expectZeroWrite(mock, mark)
+    expectZeroWrite(mock.log, mark)
+
+    await store.put('refs/a.json', patternBytes(16, 1))
+    await store.put('revisions/r1.rev', patternBytes(16, 2))
+    await store.put('revisions/r2.rev', patternBytes(16, 3))
+    expect(() => expectZeroWrite(mock, mark)).toThrow()
+    const listMark = mock.mark()
+    await store.list('refs/')
+    expectZeroWrite(mock.log, listMark)
+    expectPutCounts(mock, /\/revisions\//, 1)
+    expectPutCounts(mock, `${root}/revisions/r1.rev`, 1)
+    expect(putCounts(mock.log, `${root}/revisions/r1.rev`)).toEqual({ [`${root}/revisions/r1.rev`]: 1 })
+    expectPutCounts(mock, /\/revisions\//, {
+      [`${root}/revisions/r1.rev`]: 1,
+      [`${root}/revisions/r2.rev`]: 1,
+    })
+    expect(() => expectPutCounts(mock, /\/revisions\//, 2)).toThrow()
+    await store.put('revisions/r1.rev', patternBytes(16, 4))
+    expectPutCounts(mock, `${root}/revisions/r1.rev`, 2)
+    expect(mock.violations.some((v) => v.type === 'revision-immutable')).toBe(true)
+  })
+
+  it('删除-列出竞争：父目录 PROPFIND 返回删除前快照一次，GET 仍 404', async () => {
+    const { mock, store, root } = await setup()
+    await store.put('del/keep', patternBytes(32, 1))
+    await store.put('del/gone', patternBytes(32, 2))
+    await store.put('del/gone2', patternBytes(32, 3))
+    mock.control.raceDeleteWithList(`${root}/del/gone`)
+    await store.delete('del/gone')
+    expect(await store.get('del/gone')).toBeNull()
+    const mark = mock.mark()
+    expect(await store.list('del/')).toEqual(['del/gone', 'del/gone2', 'del/keep'].sort())
+    const raceEntries = mock.since(mark).filter((e) => e.deleteListRace)
+    expect(raceEntries.length).toBe(1)
+    expect(raceEntries[0]!.path).toBe(`${root}/del`)
+    expect(await store.list('del/')).toEqual(['del/gone2', 'del/keep'])
+
+    mock.control.raceDeleteWithList()
+    await store.delete('del/gone2')
+    expect(await store.list('del/')).toEqual(['del/gone2', 'del/keep'])
+    expect(await store.list('del/')).toEqual(['del/keep'])
+  })
+
+  it('hideFromList 时间窗口：到期前不可列（GET 可见），到期后/规则 durationMs 自动可见', async () => {
+    const { mock, store, root } = await setup()
+    await store.put('h/admin.json', patternBytes(16, 1))
+    mock.control.hideFromList(`${root}/h/admin.json`, { durationMs: 60 })
+    expect(await store.list('h/')).toEqual([])
+    expect(bytesEqual(await store.get('h/admin.json'), patternBytes(16, 1))).toBe(true)
+    await sleep(90)
+    expect(await store.list('h/')).toEqual(['h/admin.json'])
+
+    mock.control.inject({ match: { method: 'PUT', path: `${root}/h/rule.json` }, action: { type: 'hideFromList', durationMs: 60 } })
+    await store.put('h/rule.json', patternBytes(16, 2))
+    expect(await store.list('h/')).toEqual(['h/admin.json'])
+    expect(bytesEqual(await store.get('h/rule.json'), patternBytes(16, 2))).toBe(true)
+    await sleep(90)
+    expect(await store.list('h/')).toEqual(['h/admin.json', 'h/rule.json'])
+  })
+
+  it('持久目录模式：写入落盘，重启（新实例）自动加载；删除同样持久', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mock-webdav-persist-'))
+    try {
+      const stateFile = join(dir, 'mock-webdav-state.json')
+      const h = { Authorization: basic('user', 'pass') }
+      const m1 = new MockWebdav({ persistDir: dir })
+      await m1.start()
+      activeMocks.push(m1)
+      expect(existsSync(stateFile)).toBe(false)
+      await fetch(`${m1.url()}/c`, { method: 'MKCOL', headers: h })
+      await fetch(`${m1.url()}/c/f.bin`, { method: 'PUT', headers: h, body: new Uint8Array([1, 2, 3]) })
+      expect(existsSync(stateFile)).toBe(true)
+      await m1.close()
+
+      const m2 = new MockWebdav({ persistDir: dir })
+      await m2.start()
+      activeMocks.push(m2)
+      const got = await fetch(`${m2.url()}/c/f.bin`, { headers: h })
+      expect(got.status).toBe(200)
+      expect(Array.from(new Uint8Array(await got.arrayBuffer()))).toEqual([1, 2, 3])
+      expect((await fetch(`${m2.url()}/c/f.bin`, { method: 'DELETE', headers: h })).status).toBe(204)
+      await m2.close()
+
+      const m3 = new MockWebdav({ persistDir: dir })
+      await m3.start()
+      activeMocks.push(m3)
+      expect((await fetch(`${m3.url()}/c/f.bin`, { headers: h })).status).toBe(404)
+      expect((await fetch(`${m3.url()}/c/`, { method: 'PROPFIND', headers: { ...h, Depth: '1' } })).status).toBe(207)
+      await m3.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('Mock 边角：父路径已是对象、clearFaults 不误清 hidden、restore 保留 ruleId、DELETE / 405、OPTIONS DAV:1', async () => {
+    const mock = new MockWebdav()
+    await mock.start()
+    activeMocks.push(mock)
+    const h = { Authorization: basic('user', 'pass') }
+    const url = mock.url()
+
+    const opt = await fetch(url, { method: 'OPTIONS', headers: h })
+    expect(opt.headers.get('dav')).toBe('1')
+    expect(opt.headers.get('allow')).not.toContain('LOCK')
+
+    mock.seedObject('obj', 'x')
+    expect(() => mock.seedObject('obj/child', 'y')).toThrow('父路径已是对象')
+    expect(mock.readObject('obj/child')).toBeNull()
+    expect(mock.collections.has('obj')).toBe(false)
+    expect((await fetch(`${url}/obj/child`, { method: 'MKCOL', headers: h })).status).toBe(409)
+    mock.setOptions({ autoCreateParents: true })
+    expect((await fetch(`${url}/obj/auto`, { method: 'PUT', headers: h, body: 'z' })).status).toBe(409)
+    mock.setOptions({ autoCreateParents: false })
+
+    expect((await fetch(`${url}/`, { method: 'DELETE', headers: h })).status).toBe(405)
+    expect(mock.collections.has('')).toBe(true)
+    expect(new TextDecoder().decode(mock.readObject('obj')!)).toBe('x')
+
+    mock.seedObject('keep', 'k')
+    mock.seedObject('rule-h', 'r')
+    mock.hideFromList('keep', 5)
+    const rule = mock.control.inject({ match: { method: 'PUT', path: 'rule-h' }, action: { type: 'hideFromList' } })
+    await fetch(`${url}/rule-h`, { method: 'PUT', headers: h, body: 'r2' })
+    expect(mock.listKeys()).not.toContain('keep')
+    expect(mock.listKeys()).not.toContain('rule-h')
+    mock.control.clearFaults()
+    expect(mock.listKeys()).not.toContain('keep')
+    expect(mock.listKeys()).toContain('rule-h')
+    rule.dispose()
+
+    mock.clearHidden()
+    mock.seedObject('rh2', 'v')
+    const rule2 = mock.control.inject({ match: { method: 'PUT', path: 'rh2' }, action: { type: 'hideFromList' } })
+    await fetch(`${url}/rh2`, { method: 'PUT', headers: h, body: 'v2' })
+    expect(mock.listKeys()).not.toContain('rh2')
+    const snap = mock.snapshot()
+    mock.clearHidden()
+    expect(mock.listKeys()).toContain('rh2')
+    mock.restore(snap)
+    expect(mock.listKeys()).not.toContain('rh2')
+    rule2.release()
+    expect(mock.listKeys()).toContain('rh2')
+    rule2.dispose()
   })
 })

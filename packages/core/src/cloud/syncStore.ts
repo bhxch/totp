@@ -30,5 +30,7 @@ export function createSyncStore(cred: CloudCred): SyncStore {
     case 'onedrive':
     case 'gist':
       throw new Error('同步适配器尚未实现')
+    default:
+      throw new Error('未知的同步 provider')
   }
 }

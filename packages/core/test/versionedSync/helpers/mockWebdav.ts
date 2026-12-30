@@ -3,12 +3,28 @@
 // 真实 Node HTTP 临时端口 + 内存目录树 + XML 变体 + 故障注入/屏障/请求日志/管理面。
 // 仅测试辅助，不进入产品包；scripts/mock-webdav.ts 亦直接复用本模块（Node strip-types 可直接执行）。
 import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
 
 export type MockWebdavHrefMode = 'absolute' | 'path'
 export type MockWebdavHrefEncoding = 'percent' | 'none'
+
+export interface MockWebdavHooks {
+  /** 已认证请求进入处理前调用；抛错将返回 500。 */
+  onRequest?: (entry: RequestLogEntry, body: Uint8Array) => void | Promise<void>
+  /** 写操作（PUT/DELETE/MKCOL）提交落盘后调用（在 afterCommit 故障与响应之前）。 */
+  onCommit?: (entry: RequestLogEntry, body: Uint8Array) => void | Promise<void>
+}
+
+export interface HideOptions {
+  /** 隐藏 N 次 list；缺省=直到手工释放/过期。 */
+  lists?: number
+  /** 隐藏时间窗口（毫秒）；到期后自动可见。 */
+  durationMs?: number
+}
 
 export interface MockWebdavOptions {
   /** 监听端口，0=临时端口（默认）。 */
@@ -23,7 +39,8 @@ export interface MockWebdavOptions {
   xmlNamespacePrefix?: string
   /** href 形态：absolute=完整 URL；path=根相对路径（默认 absolute）。 */
   hrefMode?: MockWebdavHrefMode
-  /** href 路径百分号编码（默认 percent；none=原样输出，仅适合简单 ASCII key）。 */
+  /** href 路径百分号编码（默认 percent）。none=原样输出，仅用于解析容错契约（简单 key，且规避
+   *  字面 % 序列与百分号解码的歧义），不是通用等价配置。 */
   hrefEncoding?: MockWebdavHrefEncoding
   /** 集合 href 是否带尾斜杠（默认 true）。 */
   trailingSlashCollections?: boolean
@@ -35,6 +52,10 @@ export interface MockWebdavOptions {
   rejectConditionalHeaders?: boolean
   /** PROPFIND 响应前固定延迟（毫秒，默认 0）。 */
   listDelayMs?: number
+  /** 请求钩子（观察/阻塞/意图记账）。 */
+  hooks?: MockWebdavHooks
+  /** 持久目录（缺省=内存模式）：对象/集合落盘，重启自动加载。 */
+  persistDir?: string
   /** 每条请求日志完成时回调（独立脚本打印用）。 */
   onLog?: (entry: RequestLogEntry) => void
 }
@@ -66,7 +87,7 @@ export type FaultAction =
   | { type: 'truncate'; bytes: number }
   | { type: 'flipByte'; index: number }
   | { type: 'replaceBody'; bytes: string | Uint8Array }
-  | { type: 'hideFromList'; lists?: number }
+  | { type: 'hideFromList'; lists?: number; durationMs?: number }
   | { type: 'staleList' }
   | { type: 'rejectConditionalHeader' }
 
@@ -102,6 +123,40 @@ export interface BarrierHandle {
   dispose(): void
 }
 
+/** 确定性调度表槽位：匹配请求在 phase 挂起，按显式顺序/依赖放行。 */
+export interface ScheduleStep {
+  match: FaultMatcher
+  /** 到达阈值（waitArrived 判定用，默认 1）。 */
+  count?: number
+  /** 释放前必须先释放的槽位索引（0-based）；缺省无依赖。 */
+  releaseAfter?: number | number[]
+  phase?: FaultPhase
+}
+
+export interface ScheduleHandle {
+  readonly id: number
+  /** 各槽位当前到达请求数。 */
+  readonly arrived: readonly number[]
+  /** 所有槽位到达阈值时 resolve。 */
+  waitArrived(): Promise<void>
+  /** 尽力放行指定槽位一个挂起请求（需满足 releaseAfter 依赖）。 */
+  release(step: number): boolean
+  /** 按声明顺序放行下一个可放行槽位的一个请求。 */
+  releaseNext(): boolean
+  /** 放行全部挂起请求并解除调度（后续匹配请求直接通过）。 */
+  releaseAll(): void
+  dispose(): void
+}
+
+export interface ViolationEntry {
+  seq: number
+  type: 'conditional-header' | 'depth-infinity' | 'revision-immutable' | 'protected-delete'
+  method: string
+  path: string
+  client: string | null
+  detail?: string
+}
+
 export interface ConditionalHeaders { ifMatch?: string; ifNoneMatch?: string }
 
 export interface RequestLogEntry {
@@ -128,21 +183,37 @@ export interface RequestLogEntry {
   durationMs: number
   faultIds: number[]
   depthInfinityViolation: boolean
+  /** 本次 PROPFIND 命中删除-列出竞争返回删除前快照。 */
+  deleteListRace: boolean
+}
+
+export interface HiddenSnapshot {
+  path: string
+  remaining: number
+  expiresAt?: number
+  ruleId: number | null
 }
 
 export interface MockWebdavSnapshot {
   objects: Array<[string, Uint8Array]>
   collections: string[]
-  hidden: Array<[string, number]>
+  hidden: HiddenSnapshot[]
 }
 
 export interface MockWebdavControl {
   inject(rule: FaultRule): FaultRuleHandle
   clearFaults(): void
   barrier(options: BarrierOptions): BarrierHandle
-  /** 管理面直接隐藏对象（不被 PROPFIND 列出，GET 仍可见）。lists 缺省=直到 clearHidden/release。 */
-  hideFromList(path: string, lists?: number): void
+  schedule(steps: ScheduleStep[]): ScheduleHandle
+  /** 管理面直接隐藏对象（不被 PROPFIND 列出，GET 仍可见）。 */
+  hideFromList(path: string, lists?: number | HideOptions): void
   clearHidden(): void
+  /** 注册 DELETE 保护监视器：命中即记违规（不阻断请求），返回撤销函数。 */
+  protectDeletes(match: FaultMatcher, label?: string): () => void
+  clearProtections(): void
+  /** 删除-列出竞争：下一次匹配 DELETE 提交时捕获删除前快照，交给后续对父目录的 PROPFIND 返回一次。 */
+  raceDeleteWithList(match?: string | RegExp): void
+  setHooks(hooks: MockWebdavHooks): void
   setListDelay(ms: number): void
   setOptions(partial: Partial<Omit<MockWebdavOptions, 'onLog'>>): void
 }
@@ -160,7 +231,14 @@ interface InternalOptions {
   autoCreateParents: boolean
   rejectConditionalHeaders: boolean
   listDelayMs: number
+  persistDir?: string
   onLog?: (entry: RequestLogEntry) => void
+}
+
+interface PersistedState {
+  version: 1
+  collections: string[]
+  objects: Array<[string, string]>
 }
 
 interface TreeSnapshot {
@@ -168,7 +246,7 @@ interface TreeSnapshot {
   collections: Set<string>
 }
 
-interface HiddenState { remaining: number; ruleId: number | null }
+interface HiddenState { remaining: number; expiresAt?: number; ruleId: number | null }
 
 interface RuleState {
   id: number
@@ -187,6 +265,26 @@ interface BarrierState {
   arrivedResolvers: Array<() => void>
   open: boolean
   disposed: boolean
+}
+
+interface ScheduleSlotState {
+  arrived: number
+  waiting: Array<() => void>
+}
+
+interface ScheduleState {
+  id: number
+  steps: ScheduleStep[]
+  states: ScheduleSlotState[]
+  releasedSteps: Set<number>
+  arrivedResolvers: Array<() => void>
+  open: boolean
+}
+
+interface ProtectionState {
+  id: number
+  match: FaultMatcher
+  label?: string
 }
 
 interface Resp {
@@ -363,12 +461,14 @@ function resolveOptions(opts: MockWebdavOptions): InternalOptions {
     autoCreateParents: opts.autoCreateParents ?? false,
     rejectConditionalHeaders: opts.rejectConditionalHeaders ?? false,
     listDelayMs: opts.listDelayMs ?? 0,
+    persistDir: opts.persistDir,
     onLog: opts.onLog,
   }
 }
 
 export class MockWebdav {
   options: InternalOptions
+  hooks: MockWebdavHooks = {}
   log: RequestLogEntry[] = []
   control: MockWebdavControl
   objects: Map<string, Uint8Array> = new Map()
@@ -379,32 +479,53 @@ export class MockWebdav {
   seqCounter = 0
   ruleCounter = 0
   barrierCounter = 0
+  scheduleCounter = 0
+  protectCounter = 0
   rules: Map<number, RuleState> = new Map()
   barriers: Map<number, BarrierState> = new Map()
+  schedules: Map<number, ScheduleState> = new Map()
+  violations: ViolationEntry[] = []
+  revisionHashes: Map<string, string> = new Map()
+  protectedDeletes: ProtectionState[] = []
+  raceDeleteArmed: Array<string | RegExp | null> = []
+  pendingStaleLists: Array<{ snapshot: TreeSnapshot; path: string }> = []
   inFlight = 0
   idleWaiters: Array<() => void> = []
   depthInfinityViolations = 0
 
   constructor(opts: MockWebdavOptions = {}) {
     this.options = resolveOptions(opts)
+    this.hooks = { ...(opts.hooks ?? {}) }
     this.control = {
       inject: (rule) => this.inject(rule),
       clearFaults: () => this.clearFaults(),
       barrier: (options) => this.createBarrier(options),
+      schedule: (steps) => this.createSchedule(steps),
       hideFromList: (path, lists) => this.hideFromList(path, lists),
       clearHidden: () => this.clearHidden(),
+      protectDeletes: (match, label) => this.protectDeletes(match, label),
+      clearProtections: () => this.clearProtections(),
+      raceDeleteWithList: (match) => this.raceDeleteWithList(match),
+      setHooks: (hooks) => { this.setHooks(hooks) },
       setListDelay: (ms) => { this.options.listDelayMs = ms },
       setOptions: (partial) => { this.setOptions(partial) },
     }
   }
 
-  setOptions(partial: Partial<Omit<MockWebdavOptions, 'onLog'>>): void {
-    this.options = resolveOptions({ ...this.options, ...partial, onLog: this.options.onLog })
+  setHooks(hooks: MockWebdavHooks): void {
+    this.hooks = { ...hooks }
   }
 
-  start(): Promise<void> {
-    if (this.server !== null) return Promise.resolve()
-    return new Promise((resolve, reject) => {
+  setOptions(partial: Partial<Omit<MockWebdavOptions, 'onLog'>>): void {
+    const { hooks, ...rest } = partial
+    if (hooks !== undefined) this.hooks = { ...hooks }
+    this.options = resolveOptions({ ...this.options, ...rest, onLog: this.options.onLog })
+  }
+
+  async start(): Promise<void> {
+    if (this.server !== null) return
+    this.loadPersist()
+    await new Promise<void>((resolve, reject) => {
       const server = createServer((req, res) => { this.dispatch(req, res) })
       this.server = server
       server.once('error', (err) => {
@@ -442,8 +563,9 @@ export class MockWebdav {
   seedObject(path: string, data: Uint8Array | string): void {
     const p = normalizePath(path)
     const bytes = typeof data === 'string' ? utf8(data) : new Uint8Array(data)
-    this.ensureParentsInMemory(p)
+    if (!this.ensureParentsInMemory(p)) throw new Error(`父路径已是对象：${p}`)
     this.objects.set(p, bytes)
+    this.savePersist()
   }
 
   readObject(path: string): Uint8Array | null {
@@ -456,12 +578,13 @@ export class MockWebdav {
     const queryPrefix = norm === '' ? '' : prefix.endsWith('/') ? `${norm}/` : norm
     return [...this.objects.keys()]
       .filter((k) => k.startsWith(queryPrefix))
-      .filter((k) => opts.includeHidden === true || !this.hidden.has(k))
+      .filter((k) => opts.includeHidden === true || !this.isHidden(k))
       .sort()
   }
 
   deleteObject(path: string): void {
     this.objects.delete(normalizePath(path))
+    this.savePersist()
   }
 
   corruptObject(path: string, fn: (data: Uint8Array) => Uint8Array): void {
@@ -469,25 +592,42 @@ export class MockWebdav {
     const cur = this.objects.get(p)
     if (cur === undefined) throw new Error(`对象不存在：${p}`)
     this.objects.set(p, new Uint8Array(fn(new Uint8Array(cur))))
+    this.savePersist()
   }
 
   snapshot(): MockWebdavSnapshot {
     return {
       objects: [...this.objects.entries()].map(([k, v]) => [k, new Uint8Array(v)]),
       collections: [...this.collections],
-      hidden: [...this.hidden.entries()].map(([k, v]) => [k, v.remaining]),
+      hidden: [...this.hidden.entries()].map(([path, h]) => ({
+        path,
+        remaining: h.remaining,
+        expiresAt: h.expiresAt,
+        ruleId: h.ruleId,
+      })),
     }
   }
 
   restore(snap: MockWebdavSnapshot): void {
     this.objects = new Map(snap.objects.map(([k, v]) => [k, new Uint8Array(v)]))
     this.collections = new Set(snap.collections)
-    this.hidden = new Map(snap.hidden.map(([k, remaining]) => [k, { remaining, ruleId: null }]))
+    this.hidden = new Map(snap.hidden.map((h) => [h.path, {
+      remaining: h.remaining,
+      expiresAt: h.expiresAt,
+      ruleId: h.ruleId,
+    }]))
+    this.savePersist()
   }
 
   resetLog(): void {
     this.log.length = 0
     this.depthInfinityViolations = 0
+    this.violations.length = 0
+    this.revisionHashes.clear()
+  }
+
+  clearViolations(): void {
+    this.violations.length = 0
   }
 
   mark(): number {
@@ -503,22 +643,71 @@ export class MockWebdav {
     return new Promise((resolve) => { this.idleWaiters.push(resolve) })
   }
 
-  hideFromList(path: string, lists?: number): void {
-    this.hidden.set(normalizePath(path), { remaining: lists === undefined ? Infinity : lists, ruleId: null })
+  hideFromList(path: string, lists?: number | HideOptions): void {
+    const opts: HideOptions = typeof lists === 'number' ? { lists } : (lists ?? {})
+    this.hidden.set(normalizePath(path), {
+      remaining: opts.lists === undefined ? Infinity : opts.lists,
+      expiresAt: opts.durationMs === undefined ? undefined : performance.now() + opts.durationMs,
+      ruleId: null,
+    })
   }
 
   clearHidden(): void {
     this.hidden.clear()
   }
 
-  ensureParentsInMemory(path: string): void {
+  hiddenState(path: string): HiddenState | null {
+    const h = this.hidden.get(path)
+    if (h === undefined) return null
+    if (h.expiresAt !== undefined && performance.now() >= h.expiresAt) {
+      this.hidden.delete(path)
+      return null
+    }
+    return h
+  }
+
+  isHidden(path: string): boolean {
+    return this.hiddenState(path) !== null
+  }
+
+  /** 逐级确保父集合存在；若某级父路径已是对象则返回 false（不伪造集合）。 */
+  ensureParentsInMemory(path: string): boolean {
     const segments = path.split('/')
     segments.pop()
     let acc = ''
     for (const seg of segments) {
       acc = acc === '' ? seg : `${acc}/${seg}`
+      if (this.objects.has(acc)) return false
       this.collections.add(acc)
     }
+    return true
+  }
+
+  loadPersist(): void {
+    const dir = this.options.persistDir
+    if (dir === undefined) return
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'mock-webdav-state.json')
+    if (!existsSync(file)) return
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as PersistedState
+    this.collections = new Set(parsed.collections)
+    if (!this.collections.has('')) this.collections.add('')
+    this.objects = new Map(parsed.objects.map(([k, b64]) => [k, new Uint8Array(Buffer.from(b64, 'base64'))]))
+  }
+
+  savePersist(): void {
+    const dir = this.options.persistDir
+    if (dir === undefined) return
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'mock-webdav-state.json')
+    const tmp = `${file}.tmp`
+    const payload: PersistedState = {
+      version: 1,
+      collections: [...this.collections],
+      objects: [...this.objects.entries()].map(([k, v]) => [k, Buffer.from(v).toString('base64')]),
+    }
+    writeFileSync(tmp, JSON.stringify(payload))
+    renameSync(tmp, file)
   }
 
   snapshotTree(): TreeSnapshot {
@@ -528,7 +717,51 @@ export class MockWebdav {
     }
   }
 
-  // ---------- 故障注入 / 屏障控制 ----------
+  recordViolation(type: ViolationEntry['type'], entry: RequestLogEntry, detail?: string): void {
+    this.violations.push({ seq: entry.seq, type, method: entry.method, path: entry.path, client: entry.client, detail })
+  }
+
+  monitorRevisionPut(ctx: Ctx, path: string): void {
+    if (!/(?:^|\/)revisions\/[^/]+$/.test(path)) return
+    const hash = ctx.entry.requestSha256
+    const prev = this.revisionHashes.get(path)
+    if (prev === undefined) {
+      this.revisionHashes.set(path, hash)
+    } else if (prev !== hash) {
+      this.recordViolation('revision-immutable', ctx.entry, `修订 ${path} 不同字节重复 PUT`)
+    }
+  }
+
+  protectDeletes(match: FaultMatcher, label?: string): () => void {
+    const id = ++this.protectCounter
+    const state: ProtectionState = { id, match, label }
+    this.protectedDeletes.push(state)
+    return () => { this.protectedDeletes = this.protectedDeletes.filter((p) => p !== state) }
+  }
+
+  clearProtections(): void {
+    this.protectedDeletes = []
+  }
+
+  checkProtectedDeletes(ctx: Ctx): void {
+    for (const p of [...this.protectedDeletes]) {
+      if (!matchesMatcher(p.match, ctx)) continue
+      this.recordViolation('protected-delete', ctx.entry, p.label ?? `DELETE 受保护路径 ${ctx.path}`)
+    }
+  }
+
+  raceDeleteWithList(match?: string | RegExp): void {
+    this.raceDeleteArmed.push(match ?? null)
+  }
+
+  captureDeleteListRace(path: string): void {
+    const idx = this.raceDeleteArmed.findIndex((m) => m === null || matchPath(m, path))
+    if (idx === -1) return
+    this.raceDeleteArmed.splice(idx, 1)
+    this.pendingStaleLists.push({ snapshot: this.snapshotTree(), path: parentOf(path) })
+  }
+
+  // ---------- 故障注入 / 屏障 / 调度控制 ----------
 
   inject(rule: FaultRule): FaultRuleHandle {
     const id = ++this.ruleCounter
@@ -565,7 +798,96 @@ export class MockWebdav {
   clearFaults(): void {
     for (const state of [...this.rules.values()]) this.disposeRule(state)
     for (const b of [...this.barriers.values()]) this.disposeBarrier(b)
-    this.hidden.clear()
+    for (const s of [...this.schedules.values()]) this.disposeSchedule(s)
+  }
+
+  createSchedule(steps: ScheduleStep[]): ScheduleHandle {
+    const id = ++this.scheduleCounter
+    const state: ScheduleState = {
+      id,
+      steps,
+      states: steps.map(() => ({ arrived: 0, waiting: [] })),
+      releasedSteps: new Set(),
+      arrivedResolvers: [],
+      open: false,
+    }
+    this.schedules.set(id, state)
+    return {
+      id,
+      get arrived() { return state.states.map((s) => s.arrived) },
+      waitArrived: () => (this.scheduleAllArrived(state)
+        ? Promise.resolve()
+        : new Promise((resolve) => { state.arrivedResolvers.push(resolve) })),
+      release: (step) => this.releaseScheduleStep(state, step),
+      releaseNext: () => {
+        for (let i = 0; i < state.states.length; i++) {
+          if (this.releaseScheduleStep(state, i)) return true
+        }
+        return false
+      },
+      releaseAll: () => { this.releaseScheduleAll(state) },
+      dispose: () => { this.disposeSchedule(state) },
+    }
+  }
+
+  scheduleAllArrived(s: ScheduleState): boolean {
+    for (let i = 0; i < s.steps.length; i++) {
+      if (s.states[i]!.arrived < (s.steps[i]!.count ?? 1)) return false
+    }
+    return true
+  }
+
+  scheduleDepsSatisfied(s: ScheduleState, index: number): boolean {
+    const ra = s.steps[index]!.releaseAfter
+    if (ra === undefined) return true
+    const deps = Array.isArray(ra) ? ra : [ra]
+    for (const dep of deps) {
+      if (!s.releasedSteps.has(dep)) return false
+    }
+    return true
+  }
+
+  releaseScheduleStep(s: ScheduleState, index: number): boolean {
+    if (s.open) return false
+    const slot = s.states[index]
+    if (slot === undefined || slot.waiting.length === 0) return false
+    if (!this.scheduleDepsSatisfied(s, index)) return false
+    const resolve = slot.waiting.shift()!
+    s.releasedSteps.add(index)
+    resolve()
+    return true
+  }
+
+  releaseScheduleAll(s: ScheduleState): void {
+    s.open = true
+    for (const st of s.states) {
+      for (const r of st.waiting.splice(0)) r()
+    }
+    for (const r of s.arrivedResolvers.splice(0)) r()
+  }
+
+  disposeSchedule(s: ScheduleState): void {
+    this.releaseScheduleAll(s)
+    this.schedules.delete(s.id)
+  }
+
+  async runSchedules(phase: FaultPhase, ctx: Ctx): Promise<void> {
+    for (const s of [...this.schedules.values()]) {
+      if (s.open) continue
+      for (let i = 0; i < s.steps.length; i++) {
+        const step = s.steps[i]!
+        const stepPhase = step.phase ?? (isWriteMethod(ctx.method) ? 'beforeCommit' : 'beforeRead')
+        if (stepPhase !== phase) continue
+        if (!matchesMatcher(step.match, ctx)) continue
+        const slot = s.states[i]!
+        slot.arrived++
+        if (this.scheduleAllArrived(s)) {
+          for (const r of s.arrivedResolvers.splice(0)) r()
+        }
+        await new Promise<void>((resolve) => { slot.waiting.push(resolve) })
+        break
+      }
+    }
   }
 
   createBarrier(options: BarrierOptions): BarrierHandle {
@@ -677,6 +999,7 @@ export class MockWebdav {
       durationMs: 0,
       faultIds: [],
       depthInfinityViolation: false,
+      deleteListRace: false,
     }
     const ctx: Ctx = {
       entry,
@@ -717,6 +1040,9 @@ export class MockWebdav {
     try {
       const auth = this.authenticate(headerString(req.headers.authorization))
       entry.client = auth.client
+      if (conditionalHeaders !== null) {
+        this.recordViolation('conditional-header', entry, `携带条件头 ${JSON.stringify(conditionalHeaders)}`)
+      }
       if (!auth.ok) {
         ctx.resp = {
           status: 401,
@@ -725,9 +1051,11 @@ export class MockWebdav {
         }
         return finish()
       }
+      if (this.hooks.onRequest !== undefined) await this.hooks.onRequest(entry, body)
       if (method === 'PROPFIND' && (entry.depth === null || entry.depth.toLowerCase() === 'infinity')) {
         entry.depthInfinityViolation = true
         this.depthInfinityViolations++
+        this.recordViolation('depth-infinity', entry, `Depth: ${entry.depth ?? '(missing)'}`)
         ctx.resp = xmlResp(403, '<?xml version="1.0" encoding="utf-8"?>\n<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>')
         return finish()
       }
@@ -736,10 +1064,16 @@ export class MockWebdav {
         return finish()
       }
       if (isWriteMethod(method)) {
+        if (method === 'DELETE') this.checkProtectedDeletes(ctx)
         await this.runPhase('beforeCommit', ctx)
         if (!ctx.shortCircuit) {
           const result = this.performWrite(method, ctx)
           ctx.committed = result.committed
+          if (ctx.committed) {
+            entry.committed = true
+            this.savePersist()
+            if (this.hooks.onCommit !== undefined) await this.hooks.onCommit(entry, body)
+          }
           ctx.resp = { status: result.status, headers: result.headers ?? {}, body: result.body ?? new Uint8Array() }
         }
         if (ctx.committed) await this.runPhase('afterCommit', ctx)
@@ -764,6 +1098,7 @@ export class MockWebdav {
 
   async runPhase(phase: FaultPhase, ctx: Ctx): Promise<void> {
     await this.runBarriers(phase, ctx)
+    await this.runSchedules(phase, ctx)
     for (const state of [...this.rules.values()]) {
       const rule = state.rule
       if (effectivePhase(rule, ctx.method) !== phase) continue
@@ -836,7 +1171,8 @@ export class MockWebdav {
       }
       case 'hideFromList': {
         const remaining = action.lists === undefined ? Infinity : action.lists
-        this.hidden.set(ctx.path, { remaining, ruleId: state.id })
+        const expiresAt = action.durationMs === undefined ? undefined : performance.now() + action.durationMs
+        this.hidden.set(ctx.path, { remaining, expiresAt, ruleId: state.id })
         state.hiddenPaths.add(ctx.path)
         return false
       }
@@ -858,16 +1194,30 @@ export class MockWebdav {
       return {
         status: 200,
         headers: {
-          DAV: '1, 2',
+          DAV: '1',
           Allow: 'OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, PROPFIND',
           'MS-Author-Via': 'DAV',
         },
         body: new Uint8Array(),
       }
     }
-    const tree = ctx.overrideTree ?? { objects: this.objects, collections: this.collections }
     const path = ctx.path
-    if (method === 'PROPFIND') return this.propfind(path, ctx.entry.depth ?? '1', tree)
+    if (method === 'PROPFIND') {
+      let tree: TreeSnapshot
+      if (ctx.overrideTree !== null) {
+        tree = ctx.overrideTree
+      } else {
+        const raceIdx = this.pendingStaleLists.findIndex((p) => p.path === path)
+        if (raceIdx !== -1) {
+          tree = this.pendingStaleLists.splice(raceIdx, 1)[0]!.snapshot
+          ctx.entry.deleteListRace = true
+        } else {
+          tree = { objects: this.objects, collections: this.collections }
+        }
+      }
+      return this.propfind(path, ctx.entry.depth ?? '1', tree)
+    }
+    const tree = ctx.overrideTree ?? { objects: this.objects, collections: this.collections }
     const obj = tree.objects.get(path)
     if (obj !== undefined) {
       const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' }
@@ -899,8 +1249,8 @@ export class MockWebdav {
   }
 
   consumeHidden(path: string): boolean {
-    const h = this.hidden.get(path)
-    if (h === undefined) return false
+    const h = this.hiddenState(path)
+    if (h === null) return false
     if (h.remaining !== Infinity) {
       h.remaining--
       if (h.remaining <= 0) this.hidden.delete(path)
@@ -958,16 +1308,20 @@ export class MockWebdav {
       if (this.collections.has(path)) return { committed: false, status: 405, body: utf8('Method Not Allowed') }
       const existed = this.objects.has(path)
       this.objects.set(path, new Uint8Array(ctx.body))
+      this.monitorRevisionPut(ctx, path)
       const headers: Record<string, string> = {}
       if (this.options.etag) headers.ETag = `"${sha256Hex(ctx.body)}"`
       return { committed: true, status: existed ? 204 : 201, headers }
     }
     if (method === 'DELETE') {
+      if (path === '') return { committed: false, status: 405, body: utf8('Method Not Allowed') }
       if (this.objects.has(path)) {
+        this.captureDeleteListRace(path)
         this.objects.delete(path)
         return { committed: true, status: 204 }
       }
       if (this.collections.has(path)) {
+        this.captureDeleteListRace(path)
         this.deleteCollectionRecursive(path)
         return { committed: true, status: 204 }
       }
