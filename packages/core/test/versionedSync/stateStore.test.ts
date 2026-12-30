@@ -10,7 +10,7 @@ import {
   loadVersionedSyncState,
   saveVersionedSyncState,
 } from '../../src/sync/versioned/stateStore'
-import { clone, entry, st, tag, vault } from './helpers/task3Fixtures'
+import { clone, conflict, entry, st, tag, vault } from './helpers/task3Fixtures'
 
 function makeDoc(overrides: Partial<RevisionDoc> = {}): RevisionDoc {
   const snap = snapshotFromVault(vault([entry()], [tag('t1', 'Work')], 900), st(3, 'dev-a'))
@@ -143,6 +143,66 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       pendingPublish: false,
     })
     expect(await loadVersionedSyncState(adapter, 'old3')).toEqual(emptyVersionedSyncState())
+  })
+
+  it('旧状态 headDoc 缺 stamps 与 workingMeta 部分/stamps 缺省时归一化补全并排序', async () => {
+    const adapter = createMemoryStorage()
+    const headDoc = clone(makeDoc()) as unknown as Record<string, unknown>
+    delete headDoc['stamps']
+    ;(headDoc['vault'] as Record<string, unknown>)['rev'] = 5
+    await adapter.set(
+      VERSIONED_SYNC_STATE_KEY,
+      JSON.stringify({
+        normalized: {
+          format: 1,
+          localHead: 'r1',
+          headDoc,
+          workingMeta: {
+            tombstones: [
+              { kind: 'tag', id: 'z', stamp: st(1, 'dev-a') },
+              { kind: 'entry', id: 'a', stamp: st(2, 'dev-a') },
+            ],
+            conflicts: [conflict({ id: 'c2' }), conflict({ id: 'c1' })],
+            stamps: {
+              entries: { e1: { present: st(9, 'dev-x') }, e2: { fields: { label: st(4, 'dev-y') } } },
+              tags: { t1: { present: st(7, 'dev-z') } },
+            },
+          },
+          legacyImportedHash: null,
+          pendingPublish: false,
+        },
+        noStampsMeta: {
+          format: 1,
+          localHead: null,
+          headDoc: null,
+          workingMeta: { tombstones: [], conflicts: [] },
+          legacyImportedHash: null,
+          pendingPublish: false,
+        },
+      }),
+    )
+    const loaded = await loadVersionedSyncState(adapter, 'normalized')
+    expect(loaded.headDoc).toEqual(makeDoc())
+    expect(loaded.headDoc!.vault.rev).toBeUndefined()
+    expect(loaded.workingMeta.tombstones.map((t) => `${t.kind}:${t.id}`)).toEqual(['entry:a', 'tag:z'])
+    expect(loaded.workingMeta.conflicts.map((c) => c.id)).toEqual(['c1', 'c2'])
+    expect(loaded.workingMeta.stamps.entries['e1']).toEqual({ present: st(9, 'dev-x'), fields: {} })
+    expect(loaded.workingMeta.stamps.entries['e2']).toEqual({
+      present: { logicalTime: 0, deviceId: '' },
+      fields: { label: st(4, 'dev-y') },
+    })
+    expect(loaded.workingMeta.stamps.tags['t1']).toEqual({
+      present: st(7, 'dev-z'),
+      name: { logicalTime: 0, deviceId: '' },
+    })
+    expect(await loadVersionedSyncState(adapter, 'noStampsMeta')).toEqual({
+      format: 1,
+      localHead: null,
+      headDoc: null,
+      workingMeta: emptyMeta(),
+      legacyImportedHash: null,
+      pendingPublish: false,
+    })
   })
 
   it('adapter.get 抛错、无原始值、空串 → 空状态不抛错', async () => {

@@ -3,8 +3,8 @@
 import { createBackupEnvelope, openBackupEnvelope, type KdfProfile } from '../../backup/envelope'
 import { canonicalJson } from '../../cloud/canonical'
 import { validateVaultObject } from '../../storage/vaultStore'
-import { normalizeSnapshot, sortTombstones } from './stamps'
-import type { ConflictRecord, RevisionDoc, Stamp, SyncMetaState } from './types'
+import { compareStamp, normalizeSnapshot, sortTombstones } from './stamps'
+import type { ConflictRecord, ConflictSide, RevisionDoc, Stamp, SyncMetaState } from './types'
 
 export interface RefDoc {
   format: 1
@@ -66,9 +66,13 @@ function validateTombstone(x: unknown): void {
   validateStamp(x.stamp, '修订墓碑 stamp ')
 }
 
+function hasOwnDefined(x: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(x, key) && x[key] !== undefined
+}
+
 function validateConflictSide(x: unknown): void {
   if (!isRecord(x)) fail('修订冲突方无效')
-  if (!('value' in x)) fail('修订冲突方 value 缺失')
+  if (!hasOwnDefined(x, 'value')) fail('修订冲突方 value 缺失')
   validateStamp(x.stamp, '修订冲突方 stamp ')
 }
 
@@ -78,11 +82,14 @@ function validateConflict(x: unknown): void {
   if (x.kind !== 'entry' && x.kind !== 'tag') fail('修订冲突 kind 无效')
   if (!isNonEmptyString(x.targetId)) fail('修订冲突 targetId 无效')
   if (!isNonEmptyString(x.field)) fail('修订冲突 field 无效')
-  if (!('base' in x)) fail('修订冲突 base 缺失')
+  if (!hasOwnDefined(x, 'base')) fail('修订冲突 base 缺失')
   const sides = x.sides
   if (!Array.isArray(sides) || sides.length !== 2) fail('修订冲突 sides 无效')
   validateConflictSide(sides[0])
   validateConflictSide(sides[1])
+  if (compareSides(sides[0] as ConflictSide, sides[1] as ConflictSide) > 0) {
+    fail('修订冲突 sides 须按 stamp 升序')
+  }
   if (x.winner !== 0 && x.winner !== 1) fail('修订冲突 winner 无效')
   if (typeof x.resolved !== 'boolean') fail('修订冲突 resolved 无效')
   if (x.resolvedStamp !== null) validateStamp(x.resolvedStamp, '修订冲突 resolvedStamp ')
@@ -180,6 +187,48 @@ function compareConflicts(a: ConflictRecord, b: ConflictRecord): number {
   return compareString(a.id, b.id) || compareString(canonicalJson(a), canonicalJson(b))
 }
 
+function compareSides(a: ConflictSide, b: ConflictSide): number {
+  return compareStamp(a.stamp, b.stamp) || compareString(canonicalJson(a.value), canonicalJson(b.value))
+}
+
+const ZERO_STAMP: Stamp = { logicalTime: 0, deviceId: '' }
+
+/** 规范化修订文档：用文档 stamp 补齐缺失 stamps、剔除 vault.rev、克隆并排序元数据 */
+export function normalizeRevisionDoc(doc: RevisionDoc): RevisionDoc {
+  const snapshot = normalizeSnapshot(doc, { logicalTime: doc.logicalTime, deviceId: doc.deviceId })
+  return {
+    format: 1,
+    id: doc.id,
+    parents: [...doc.parents],
+    deviceId: doc.deviceId,
+    generation: doc.generation,
+    logicalTime: doc.logicalTime,
+    createdAt: doc.createdAt,
+    vault: snapshot.vault,
+    tombstones: sortTombstones(snapshot.tombstones),
+    conflicts: [...snapshot.conflicts].sort(compareConflicts),
+    stamps: snapshot.stamps,
+  }
+}
+
+/** 规范化同步元数据：补全 stamps 记录结构（缺省戳回退零戳）、克隆并排序墓碑/冲突 */
+export function normalizeSyncMetaState(meta: SyncMetaState): SyncMetaState {
+  const snapshot = normalizeSnapshot(
+    {
+      vault: { version: 2, entries: [], tags: [], updatedAt: 0 },
+      tombstones: meta.tombstones,
+      conflicts: meta.conflicts,
+      stamps: meta.stamps,
+    },
+    ZERO_STAMP,
+  )
+  return {
+    tombstones: sortTombstones(snapshot.tombstones),
+    conflicts: [...snapshot.conflicts].sort(compareConflicts),
+    stamps: snapshot.stamps,
+  }
+}
+
 export async function decodeRevisionDoc(
   bytes: Uint8Array,
   password: string,
@@ -203,21 +252,7 @@ export async function decodeRevisionDoc(
   } catch (err) {
     throw new Error(`修订文档无效：${(err as Error).message}`)
   }
-  const doc: RevisionDoc = parsed
-  const snapshot = normalizeSnapshot(doc, { logicalTime: doc.logicalTime, deviceId: doc.deviceId })
-  return {
-    format: 1,
-    id: doc.id,
-    parents: [...doc.parents],
-    deviceId: doc.deviceId,
-    generation: doc.generation,
-    logicalTime: doc.logicalTime,
-    createdAt: doc.createdAt,
-    vault: snapshot.vault,
-    tombstones: sortTombstones(snapshot.tombstones),
-    conflicts: [...snapshot.conflicts].sort(compareConflicts),
-    stamps: snapshot.stamps,
-  }
+  return normalizeRevisionDoc(parsed)
 }
 
 export function serializeRef(head: string, updatedAt: number): Uint8Array {
@@ -233,11 +268,8 @@ export function parseRef(bytes: Uint8Array): RefDoc | null {
     const head = parsed.head
     if (!isSafeId(head)) return null
     const updatedAt = parsed.updatedAt
-    return {
-      format: 1,
-      head,
-      updatedAt: typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : 0,
-    }
+    if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < 0) return null
+    return { format: 1, head, updatedAt }
   } catch {
     return null
   }

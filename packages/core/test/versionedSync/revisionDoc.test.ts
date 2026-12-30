@@ -76,6 +76,23 @@ describe('encodeRevisionDoc / decodeRevisionDoc', () => {
     await expect(decodeRevisionDoc(bytes, '口令', 'r2')).rejects.toThrow(/修订 ID 不匹配/)
   })
 
+  it('冲突 base 与 sides.value 为 null 或复合值时编码解码往返保持', async () => {
+    const c = conflict({
+      id: 'c-roundtrip',
+      base: { nested: ['x', null, 1] },
+      sides: [
+        { value: null, stamp: st(1, 'dev-a') },
+        { value: { label: 'new', arr: [1, 2] }, stamp: st(2, 'dev-a') },
+      ],
+      winner: 1,
+      resolved: false,
+      resolvedStamp: null,
+    })
+    const doc = makeDoc({ conflicts: [c] })
+    const decoded = await decodeRevisionDoc(await encodeRevisionDoc(doc, '口令', 'fast'), '口令')
+    expect(decoded.conflicts).toEqual([c])
+  })
+
   it('vault 顶层 rev 校验放行且解码后剔除', async () => {
     const doc = makeDoc({
       vault: { ...vault([entry()], [tag('t1', 'Work')], 900), rev: 7 },
@@ -221,9 +238,24 @@ describe('validateRevisionDoc', () => {
           }),
           conflict({
             id: 'c-side-null',
+            base: null,
             sides: [
-              { value: undefined, stamp: st(1) },
-              { value: 'x', stamp: st(2) },
+              { value: null, stamp: st(1) },
+              { value: { k: 'v' }, stamp: st(2) },
+            ],
+          }),
+          conflict({
+            id: 'c-equal-stamp-ordered',
+            sides: [
+              { value: 'a', stamp: st(5, 'dev-a') },
+              { value: 'b', stamp: st(5, 'dev-a') },
+            ],
+          }),
+          conflict({
+            id: 'c-equal-stamp-same-value',
+            sides: [
+              { value: null, stamp: st(5, 'dev-a') },
+              { value: null, stamp: st(5, 'dev-a') },
             ],
           }),
         ],
@@ -321,6 +353,34 @@ describe('validateRevisionDoc', () => {
       withConflict({ ...validConflict, resolved: 'yes' }),
       withConflict({ ...validConflict, resolvedStamp: {} }),
       withConflict(omit(validConflict as unknown as Record<string, unknown>, 'resolvedStamp')),
+      withConflict({ ...validConflict, base: undefined }),
+      withConflict(
+        Object.assign(
+          Object.create({ base: 'inherited' }) as Record<string, unknown>,
+          omit(validConflict as unknown as Record<string, unknown>, 'base'),
+        ),
+      ),
+      withSide({ ...side, value: undefined }),
+      withSide(
+        Object.assign(
+          Object.create({ value: 'inherited' }) as Record<string, unknown>,
+          { stamp: side.stamp },
+        ),
+      ),
+      withConflict({
+        ...validConflict,
+        sides: [
+          { value: 'left', stamp: st(2, 'dev-a') },
+          { value: 'right', stamp: st(1, 'dev-a') },
+        ],
+      }),
+      withConflict({
+        ...validConflict,
+        sides: [
+          { value: 'b', stamp: st(1, 'dev-a') },
+          { value: 'a', stamp: st(1, 'dev-a') },
+        ],
+      }),
     ]
     for (const item of cases) {
       expect(() => validateRevisionDoc(item)).toThrow()
@@ -361,25 +421,19 @@ describe('parseRef / serializeRef', () => {
     expect(parseRef(bytes)).toEqual({ format: 1, head: 'r1', updatedAt: 123 })
   })
 
-  it('parseRef 忽略额外字段，updatedAt 缺省/非有限回落 0', () => {
+  it('parseRef 忽略额外字段，updatedAt 须为非负有限数', () => {
     expect(
       parseRef(bytesOf(JSON.stringify({ format: 1, head: 'r1', updatedAt: 9, extra: 'x' }))),
     ).toEqual({ format: 1, head: 'r1', updatedAt: 9 })
-    expect(parseRef(bytesOf(JSON.stringify({ format: 1, head: 'r1' })))).toEqual({
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":0}'))).toEqual({
       format: 1,
       head: 'r1',
       updatedAt: 0,
     })
-    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":"bad"}'))).toEqual({
-      format: 1,
-      head: 'r1',
-      updatedAt: 0,
-    })
-    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":1e999}'))).toEqual({
-      format: 1,
-      head: 'r1',
-      updatedAt: 0,
-    })
+    expect(parseRef(bytesOf(JSON.stringify({ format: 1, head: 'r1' })))).toBeNull()
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":"bad"}'))).toBeNull()
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":1e999}'))).toBeNull()
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":-1}'))).toBeNull()
   })
 
   it('parseRef 对畸形字节/非对象/错格式/非法 head 返回 null 且不抛错', () => {

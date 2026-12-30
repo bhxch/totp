@@ -3,7 +3,12 @@
 import type { Seal } from '../../cloud/syncState'
 import type { StorageAdapter } from '../../storage/adapter'
 import { emptyMeta } from './stamps'
-import { validateRevisionDoc, validateSyncMetaState } from './revisionDoc'
+import {
+  normalizeRevisionDoc,
+  normalizeSyncMetaState,
+  validateRevisionDoc,
+  validateSyncMetaState,
+} from './revisionDoc'
 import type { RevisionDoc, SyncMetaState, VersionedSyncState } from './types'
 
 export const VERSIONED_SYNC_STATE_KEY = 'cloudSyncStateV2'
@@ -40,15 +45,17 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
   if (rawHeadDoc !== null) {
     try {
       validateRevisionDoc(rawHeadDoc)
-      headDoc = rawHeadDoc
+      headDoc = normalizeRevisionDoc(rawHeadDoc)
     } catch {
       return null
     }
   }
 
   const rawMeta = x.workingMeta === undefined ? emptyMeta() : x.workingMeta
+  let workingMeta: SyncMetaState
   try {
     validateSyncMetaState(rawMeta)
+    workingMeta = normalizeSyncMetaState(rawMeta)
   } catch {
     return null
   }
@@ -63,7 +70,7 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
     format: 1,
     localHead,
     headDoc,
-    workingMeta: rawMeta as SyncMetaState,
+    workingMeta,
     legacyImportedHash,
     pendingPublish,
   }
