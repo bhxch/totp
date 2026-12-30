@@ -13,7 +13,10 @@ export function canonicalJson(x: unknown): string {
 }
 
 /** SHA-256 摘要转小写 hex（crypto.subtle）。string 入参按 UTF-8 编码（s3 SigV4 口径），
- *  Uint8Array 原样摘要（同步链路/导入口令层口径）。 */
+ *  Uint8Array 原样摘要（同步链路/导入口令层口径）。
+ *  说明：此处保留 Web Crypto 原生异步实现作为通用哈希入口（覆盖大块数据/S3/备份/导入，
+ *  避免纯 JS 计算性能回退）；下方 sha256HexSync 为零依赖同步口径，仅服务必须同步返回冲突 id
+ *  的纯函数 mergeState。两份实现输出由 mergeState.test 以 node:crypto 逐字比对，防止漂移。 */
 export async function sha256Hex(data: string | Uint8Array): Promise<string> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
   const digest = await crypto.subtle.digest('SHA-256', bytes as BufferSource)
@@ -35,8 +38,9 @@ function rotr(x: number, n: number): number {
   return (x >>> n) | (x << (32 - n))
 }
 
-/** 同步 SHA-256（纯 TS，零依赖）：与 sha256Hex 结果逐字一致。
- *  需要同步返回冲突 id 的纯函数（mergeState）不能等待 crypto.subtle，故提供此同步口径。 */
+/** 同步 SHA-256（纯 TS，零依赖）：与 sha256Hex 结果逐字一致（mergeState.test 以 node:crypto 校验）。
+ *  需要同步返回冲突 id 的纯函数（mergeState）不能等待 crypto.subtle，故提供此同步口径；
+ *  通用异步路径仍走上方 Web Crypto 实现。 */
 export function sha256HexSync(data: string | Uint8Array): string {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
   const len = bytes.length

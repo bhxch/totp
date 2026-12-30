@@ -129,8 +129,8 @@ function makeConflictRecord(
 function makePresentConflict(
   kind: TargetKind,
   targetId: string,
-  baseEntity: OtpEntry | Tag | undefined,
-  presentEntity: OtpEntry | Tag,
+  baseEntity: unknown,
+  presentEntity: unknown,
   presentStamp: Stamp,
   deletedStamp: Stamp,
   winnerIsPresent: boolean,
@@ -191,8 +191,53 @@ function asTagSet(value: unknown): Set<string> {
   return new Set(Array.isArray(value) ? (value as string[]) : [])
 }
 
-/** tagIds 集合三方合并：双方不同元素的新增/移除均保留；base 缺失的元素由一侧新增即保留；
- *  base 含元素而一侧删除则删除（另一侧未动）；结果按字典序排序保证参数交换对称。 */
+function sameTagSet(a: unknown, b: unknown): boolean {
+  const sa = asTagSet(a)
+  const sb = asTagSet(b)
+  if (sa.size !== sb.size) return false
+  for (const el of sa) if (!sb.has(el)) return false
+  return true
+}
+
+/** 删/改对撞仅按语义字段判断修改：系统字段(order/createdAt/updatedAt)与 tagIds 顺序差异不算修改 */
+function entrySemanticModified(baseEntry: OtpEntry, sideEntry: OtpEntry): boolean {
+  const baseRec = baseEntry as unknown as Record<string, unknown>
+  const sideRec = sideEntry as unknown as Record<string, unknown>
+  for (const f of ENTRY_SEMANTIC_FIELDS) {
+    if (f === 'tagIds') {
+      if (!sameTagSet(baseRec[f], sideRec[f])) return true
+    } else if (!equalValue(baseRec[f], sideRec[f])) {
+      return true
+    }
+  }
+  return false
+}
+
+function tagModified(baseTag: Tag, sideTag: Tag): boolean {
+  return !equalValue(baseTag.name, sideTag.name)
+}
+
+function finiteOrder(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+/** 输出条目清理：剔除 undefined（cloneClean）与显式 null 字段（null 与缺失等价），并有限化 order */
+function cloneEntryForOutput(entry: OtpEntry): OtpEntry {
+  const out = cloneClean(entry) as unknown as Record<string, unknown>
+  for (const [k, v] of Object.entries(out)) if (v === null) delete out[k]
+  out.order = finiteOrder(out.order)
+  return out as unknown as OtpEntry
+}
+
+function cloneTagForOutput(tag: Tag): Tag {
+  const out = cloneClean(tag) as unknown as Record<string, unknown>
+  if (out.name === null) delete out.name
+  return out as unknown as Tag
+}
+
+/** tagIds 集合三方合并：双方不同元素的新增/移除均保留（Ruling A-04(b)/主设计 §7.3.4：
+ *  删 t0 + 增 t1 得 t1 且不记 RC）；base 缺失的元素由一侧新增即保留（add survives）；
+ *  base 含元素而一侧删除则删除传播（另一侧未动）；结果按字典序排序保证参数交换对称。 */
 function mergeTagIds(baseVal: unknown, aVal: unknown, bVal: unknown): string[] {
   const baseSet = asTagSet(baseVal)
   const aSet = asTagSet(aVal)
@@ -238,11 +283,10 @@ function mergeNumberExtremum(
   if (!aDef && bDef) return { value: bVal as number, stamp: cloneStamp(bStamp) }
   const av = aVal as number
   const bv = bVal as number
-  if (av === bv) return { value: av, stamp: cloneStamp(maxStamp(aStamp, bStamp)!) }
-  const aWins = mode === 'max' ? av > bv : av < bv
-  return aWins
-    ? { value: av, stamp: cloneStamp(aStamp) }
-    : { value: bv, stamp: cloneStamp(bStamp) }
+  // 仅一方有定义值时采用该侧戳；双方都有值时值按 max/min 合并，系统字段永不冲突，
+  // stamp 取双方字段戳的全序较大者（与等值分支一致）
+  const value = mode === 'max' ? Math.max(av, bv) : Math.min(av, bv)
+  return { value, stamp: cloneStamp(maxStamp(aStamp, bStamp)!) }
 }
 
 // ---- 归一化快照上的 stamp 访问（normalizeSnapshot 保证存在实体均有对应记录） ----
@@ -345,15 +389,15 @@ function mergeEntryPresent(
     if (res.conflictSides) {
       conflicts.push(makeConflictRecord('entry', id, f, res.conflictBase, res.conflictSides, 1))
     }
-    if (res.value !== undefined) {
+    if (res.value !== undefined && res.value !== null) {
       out[f] = cloneClean(res.value)
       fields[f] = cloneStamp(res.stamp)
     }
   }
 
   const order = pickByStamp(
-    aEntry.order,
-    bEntry.order,
+    finiteOrder(aEntry.order),
+    finiteOrder(bEntry.order),
     entryFieldStamp(aSnap, id, 'order'),
     entryFieldStamp(bSnap, id, 'order'),
   )
@@ -423,7 +467,7 @@ function mergeTagPresent(
     conflicts.push(makeConflictRecord('tag', id, 'name', res.conflictBase, res.conflictSides, 1))
   }
   const tag: Record<string, unknown> = { id }
-  if (res.value !== undefined) tag.name = cloneClean(res.value)
+  if (res.value !== undefined && res.value !== null) tag.name = cloneClean(res.value)
   const present = maxStamp(tagPresentStamp(aSnap, id), tagPresentStamp(bSnap, id))!
   return {
     tag: tag as unknown as Tag,
@@ -463,6 +507,95 @@ interface MergedEntries {
   conflicts: ConflictRecord[]
 }
 
+interface PresenceResolution<T> {
+  action: 'both' | 'keep' | 'delete' | 'none'
+  entity?: T
+  sideSnap?: SyncSnapshot
+  tombstoneStamp?: Stamp
+  conflict?: ConflictRecord
+}
+
+function collectEntityIds<T>(
+  baseMap: Map<string, T>,
+  aMap: Map<string, T>,
+  bMap: Map<string, T>,
+  baseTomb: Map<string, Tombstone>,
+  aTomb: Map<string, Tombstone>,
+  bTomb: Map<string, Tombstone>,
+  kind: TargetKind,
+): string[] {
+  const ids = new Set<string>([...baseMap.keys(), ...aMap.keys(), ...bMap.keys()])
+  for (const map of [baseTomb, aTomb, bTomb]) {
+    for (const t of map.values()) if (t.kind === kind) ids.add(t.id)
+  }
+  return [...ids].sort(compareString)
+}
+
+/** 条目/标签共用的存在性与墓碑裁决（纯计算，不修改输入）：返回保留侧裁决、删除墓碑或双方都在。 */
+function resolveEntityPresence<T>(
+  kind: TargetKind,
+  id: string,
+  baseSnap: SyncSnapshot | null,
+  aSnap: SyncSnapshot,
+  bSnap: SyncSnapshot,
+  be: T | undefined,
+  ae: T | undefined,
+  ce: T | undefined,
+  at: Stamp | null,
+  ct: Stamp | null,
+  bt: Stamp | null,
+  presentStamp: (s: SyncSnapshot, id: string) => Stamp,
+  isModified: (baseEntity: T, sideEntity: T) => boolean,
+): PresenceResolution<T> {
+  if (be !== undefined) {
+    const basePresent = presentStamp(baseSnap!, id)
+    if (ae !== undefined && ce !== undefined) return { action: 'both' }
+    if (ae !== undefined || ce !== undefined) {
+      const side = (ae ?? ce) as T
+      const sideSnap = ae !== undefined ? aSnap : bSnap
+      const otherTomb = ae !== undefined ? ct : at
+      const present = presentStamp(sideSnap, id)
+      const delStamp = otherTomb ?? basePresent
+      if (isModified(be, side)) {
+        // 删/改对撞：保留修改方 + present 冲突，winner 指向修改方（与戳大小无关）
+        return {
+          action: 'keep',
+          entity: side,
+          sideSnap,
+          conflict: makePresentConflict(kind, id, be, side, present, delStamp, true),
+        }
+      }
+      return { action: 'delete', tombstoneStamp: delStamp }
+    }
+    const stamp = maxStamp(at, ct)
+    return stamp ? { action: 'delete', tombstoneStamp: stamp } : { action: 'none' }
+  }
+  if (ae !== undefined && ce !== undefined) return { action: 'both' }
+  if (ae !== undefined || ce !== undefined) {
+    const side = (ae ?? ce) as T
+    const sideSnap = ae !== undefined ? aSnap : bSnap
+    const otherTomb = ae !== undefined ? ct : at
+    const present = presentStamp(sideSnap, id)
+    const effectiveTomb = maxStamp(otherTomb, bt)
+    if (effectiveTomb === null) {
+      // 缺失且无墓碑不推断删除：并集保留
+      return { action: 'keep', entity: side, sideSnap }
+    }
+    const keep = compareStamp(present, effectiveTomb) > 0
+    // base=null 或 base 墓碑已变更/缺失时，条目与墓碑对撞记 present 冲突（败者内容不静默丢失）
+    const collision =
+      otherTomb !== null &&
+      (baseSnap === null || bt === null || compareStamp(otherTomb, bt) !== 0)
+    const conflict = collision
+      ? makePresentConflict(kind, id, undefined, side, present, otherTomb!, keep)
+      : undefined
+    if (keep) return { action: 'keep', entity: side, sideSnap, conflict }
+    return { action: 'delete', tombstoneStamp: effectiveTomb, conflict }
+  }
+  const stamp = maxStamp(at, ct)
+  return stamp ? { action: 'delete', tombstoneStamp: stamp } : { action: 'none' }
+}
+
 function mergeEntries(
   baseSnap: SyncSnapshot | null,
   aSnap: SyncSnapshot,
@@ -475,85 +608,35 @@ function mergeEntries(
   const aTomb = indexTombstones(aSnap)
   const bTomb = indexTombstones(bSnap)
 
-  const ids = new Set<string>([...baseEntries.keys(), ...aEntries.keys(), ...bEntries.keys()])
-  for (const map of [baseTomb, aTomb, bTomb]) {
-    for (const t of map.values()) if (t.kind === 'entry') ids.add(t.id)
-  }
-
   const entries: OtpEntry[] = []
   const stamps: Record<string, EntryStampRecord> = {}
   const tombstones: Tombstone[] = []
   const conflicts: ConflictRecord[] = []
 
-  for (const id of [...ids].sort(compareString)) {
+  for (const id of collectEntityIds(baseEntries, aEntries, bEntries, baseTomb, aTomb, bTomb, 'entry')) {
     const be = baseEntries.get(id)
     const ae = aEntries.get(id)
     const ce = bEntries.get(id)
     const at = tombStampOf(aTomb, 'entry', id)
     const ct = tombStampOf(bTomb, 'entry', id)
     const bt = tombStampOf(baseTomb, 'entry', id)
-
-    if (be) {
-      const basePresent = entryPresentStamp(baseSnap!, id)
-      if (ae && ce) {
-        const merged = mergeEntryPresent(be, ae, ce, aSnap, bSnap, id)
-        entries.push(merged.entry)
-        stamps[id] = merged.stamps
-        conflicts.push(...merged.conflicts)
-      } else if (ae || ce) {
-        const side = (ae ?? ce)!
-        const sideSnap = ae ? aSnap : bSnap
-        const otherTomb = ae ? ct : at
-        const present = entryPresentStamp(sideSnap, id)
-        const delStamp = otherTomb ?? basePresent
-        if (canonicalJson(side) !== canonicalJson(be)) {
-          // 删/改对撞：保留修改方条目 + present 冲突，winner 指向修改方（与戳大小无关）
-          entries.push(cloneClean(side))
-          stamps[id] = cloneClean(sideSnap.stamps.entries[id]!)
-          conflicts.push(makePresentConflict('entry', id, be, side, present, delStamp, true))
-        } else {
-          tombstones.push({ kind: 'entry', id, stamp: cloneStamp(delStamp) })
-        }
-      } else {
-        const stamp = maxStamp(at, ct)
-        if (stamp) tombstones.push({ kind: 'entry', id, stamp: cloneStamp(stamp) })
-      }
-    } else if (ae && ce) {
-      const merged = mergeEntryPresent(undefined, ae, ce, aSnap, bSnap, id)
+    const res = resolveEntityPresence<OtpEntry>(
+      'entry', id, baseSnap, aSnap, bSnap, be, ae, ce, at, ct, bt,
+      entryPresentStamp, entrySemanticModified,
+    )
+    if (res.action === 'both') {
+      const merged = mergeEntryPresent(be, ae!, ce!, aSnap, bSnap, id)
       entries.push(merged.entry)
       stamps[id] = merged.stamps
       conflicts.push(...merged.conflicts)
-    } else if (ae || ce) {
-      const side = (ae ?? ce)!
-      const sideSnap = ae ? aSnap : bSnap
-      const otherTomb = ae ? ct : at
-      const present = entryPresentStamp(sideSnap, id)
-      const effectiveTomb = maxStamp(otherTomb, bt)
-      if (effectiveTomb === null) {
-        // 缺失且无墓碑不推断删除：并集保留
-        entries.push(cloneClean(side))
-        stamps[id] = cloneClean(sideSnap.stamps.entries[id]!)
-      } else {
-        const keep = compareStamp(present, effectiveTomb) > 0
-        // base=null 或 base 墓碑已变更/缺失时，条目与墓碑对撞记 present 冲突（败者内容不静默丢失）
-        const collision =
-          otherTomb !== null &&
-          (baseSnap === null || bt === null || compareStamp(otherTomb, bt) !== 0)
-        if (collision) {
-          conflicts.push(
-            makePresentConflict('entry', id, undefined, side, present, otherTomb!, keep),
-          )
-        }
-        if (keep) {
-          entries.push(cloneClean(side))
-          stamps[id] = cloneClean(sideSnap.stamps.entries[id]!)
-        } else {
-          tombstones.push({ kind: 'entry', id, stamp: cloneStamp(effectiveTomb) })
-        }
-      }
-    } else {
-      const stamp = maxStamp(at, ct)
-      if (stamp) tombstones.push({ kind: 'entry', id, stamp: cloneStamp(stamp) })
+      continue
+    }
+    if (res.conflict) conflicts.push(res.conflict)
+    if (res.action === 'keep') {
+      entries.push(cloneEntryForOutput(res.entity!))
+      stamps[id] = cloneClean(res.sideSnap!.stamps.entries[id]!)
+    } else if (res.action === 'delete') {
+      tombstones.push({ kind: 'entry', id, stamp: cloneStamp(res.tombstoneStamp!) })
     }
   }
 
@@ -589,80 +672,35 @@ function mergeTags(
   const aTomb = indexTombstones(aSnap)
   const bTomb = indexTombstones(bSnap)
 
-  const ids = new Set<string>([...baseTags.keys(), ...aTags.keys(), ...bTags.keys()])
-  for (const map of [baseTomb, aTomb, bTomb]) {
-    for (const t of map.values()) if (t.kind === 'tag') ids.add(t.id)
-  }
-
   const tags: Tag[] = []
   const stamps: Record<string, TagStampRecord> = {}
   const tombstones: Tombstone[] = []
   const conflicts: ConflictRecord[] = []
 
-  for (const id of [...ids].sort(compareString)) {
+  for (const id of collectEntityIds(baseTags, aTags, bTags, baseTomb, aTomb, bTomb, 'tag')) {
     const be = baseTags.get(id)
     const ae = aTags.get(id)
     const ce = bTags.get(id)
     const at = tombStampOf(aTomb, 'tag', id)
     const ct = tombStampOf(bTomb, 'tag', id)
     const bt = tombStampOf(baseTomb, 'tag', id)
-
-    if (be) {
-      const basePresent = tagPresentStamp(baseSnap!, id)
-      if (ae && ce) {
-        const merged = mergeTagPresent(be, ae, ce, aSnap, bSnap, id)
-        tags.push(merged.tag)
-        stamps[id] = merged.stamps
-        conflicts.push(...merged.conflicts)
-      } else if (ae || ce) {
-        const side = (ae ?? ce)!
-        const sideSnap = ae ? aSnap : bSnap
-        const otherTomb = ae ? ct : at
-        const present = tagPresentStamp(sideSnap, id)
-        const delStamp = otherTomb ?? basePresent
-        if (canonicalJson(side) !== canonicalJson(be)) {
-          tags.push(cloneClean(side))
-          stamps[id] = cloneClean(sideSnap.stamps.tags[id]!)
-          conflicts.push(makePresentConflict('tag', id, be, side, present, delStamp, true))
-        } else {
-          tombstones.push({ kind: 'tag', id, stamp: cloneStamp(delStamp) })
-        }
-      } else {
-        const stamp = maxStamp(at, ct)
-        if (stamp) tombstones.push({ kind: 'tag', id, stamp: cloneStamp(stamp) })
-      }
-    } else if (ae && ce) {
-      const merged = mergeTagPresent(undefined, ae, ce, aSnap, bSnap, id)
+    const res = resolveEntityPresence<Tag>(
+      'tag', id, baseSnap, aSnap, bSnap, be, ae, ce, at, ct, bt,
+      tagPresentStamp, tagModified,
+    )
+    if (res.action === 'both') {
+      const merged = mergeTagPresent(be, ae!, ce!, aSnap, bSnap, id)
       tags.push(merged.tag)
       stamps[id] = merged.stamps
       conflicts.push(...merged.conflicts)
-    } else if (ae || ce) {
-      const side = (ae ?? ce)!
-      const sideSnap = ae ? aSnap : bSnap
-      const otherTomb = ae ? ct : at
-      const present = tagPresentStamp(sideSnap, id)
-      const effectiveTomb = maxStamp(otherTomb, bt)
-      if (effectiveTomb === null) {
-        tags.push(cloneClean(side))
-        stamps[id] = cloneClean(sideSnap.stamps.tags[id]!)
-      } else {
-        const keep = compareStamp(present, effectiveTomb) > 0
-        const collision =
-          otherTomb !== null &&
-          (baseSnap === null || bt === null || compareStamp(otherTomb, bt) !== 0)
-        if (collision) {
-          conflicts.push(makePresentConflict('tag', id, undefined, side, present, otherTomb!, keep))
-        }
-        if (keep) {
-          tags.push(cloneClean(side))
-          stamps[id] = cloneClean(sideSnap.stamps.tags[id]!)
-        } else {
-          tombstones.push({ kind: 'tag', id, stamp: cloneStamp(effectiveTomb) })
-        }
-      }
-    } else {
-      const stamp = maxStamp(at, ct)
-      if (stamp) tombstones.push({ kind: 'tag', id, stamp: cloneStamp(stamp) })
+      continue
+    }
+    if (res.conflict) conflicts.push(res.conflict)
+    if (res.action === 'keep') {
+      tags.push(cloneTagForOutput(res.entity!))
+      stamps[id] = cloneClean(res.sideSnap!.stamps.tags[id]!)
+    } else if (res.action === 'delete') {
+      tombstones.push({ kind: 'tag', id, stamp: cloneStamp(res.tombstoneStamp!) })
     }
   }
 
@@ -773,7 +811,7 @@ function normalizeInput(s: SyncSnapshot): SyncSnapshot {
 }
 
 function compareEntries(a: OtpEntry, b: OtpEntry): number {
-  return a.order - b.order || compareString(a.uuid, b.uuid)
+  return finiteOrder(a.order) - finiteOrder(b.order) || compareString(a.uuid, b.uuid)
 }
 
 function compareTags(a: Tag, b: Tag): number {

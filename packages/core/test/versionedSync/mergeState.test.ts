@@ -1,5 +1,6 @@
 // packages/core/test/versionedSync/mergeState.test.ts
 // Task 2：纯函数字段级三方合并 mergeState（A-01..A-11 / INV-8 / INV-9）
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { canonicalJson, sha256Hex, sha256HexSync } from '../../src/cloud/canonical'
 import type { OtpEntry, Tag, Vault } from '../../src/model'
@@ -201,7 +202,7 @@ function makeConflict(overrides: Partial<ConflictRecord> & { id: string }): Conf
 }
 
 describe('同步 sha256 与冲突 id', () => {
-  it('sha256HexSync 与 Web Crypto sha256Hex 对空串、ASCII、UTF-8、跨块输入一致', async () => {
+  it('sha256HexSync 与 Web Crypto sha256Hex 对空串、ASCII、UTF-8、跨块输入一致（node:crypto 校验）', async () => {
     const inputs: Array<string | Uint8Array> = [
       '',
       'abc',
@@ -212,7 +213,9 @@ describe('同步 sha256 与冲突 id', () => {
       new Uint8Array([0, 1, 2, 255, 128]),
     ]
     for (const input of inputs) {
-      expect(sha256HexSync(input)).toBe(await sha256Hex(input))
+      const expected = createHash('sha256').update(input).digest('hex')
+      expect(sha256HexSync(input)).toBe(expected)
+      expect(await sha256Hex(input)).toBe(expected)
       expect(sha256HexSync(input)).toMatch(/^[0-9a-f]{64}$/)
     }
   })
@@ -602,12 +605,14 @@ describe('A-04 tagIds 集合三方合并', () => {
     expectSnapshotsEquivalent(r.snapshot, mergeState(base, b, a).snapshot)
   })
 
-  it('(b) 一方加 t1、另一方删 t0 → 保留 t1、删除 t0，无冲突且两端一致', () => {
+  it('(b) 一方加 t1、另一方删 t0 → 保留新增 t1 + 传播删除 t0，按 Ruling A-04(b) 不记 RC', () => {
+    // Ruling A-04(b)：不同元素增删按主设计 §7.3.4 均保留（新增保留、删除传播），不产生假冲突
     const base = tagIdSnap(['t0'], S1)
     const a = tagIdSnap(['t0', 't1'], SA2)
     const b = tagIdSnap([], SB2)
     const r = mergeState(base, a, b)
     expect(r.createdConflicts).toEqual([])
+    expect(r.snapshot.conflicts).toEqual([])
     expect(findEntry(r.snapshot)!.tagIds).toEqual(['t1'])
     expect(entryStamps(r.snapshot).fields.tagIds).toEqual(SB2)
     expectSnapshotsEquivalent(r.snapshot, mergeState(base, b, a).snapshot)
@@ -956,8 +961,9 @@ describe('A-07 系统字段不产生冲突且确定性合并', () => {
     expect(merged.note).toBe('a')
     expect(merged.issuer).toBe('GitLab')
     const sts = entryStamps(r.snapshot)
-    expect(sts.fields.updatedAt).toEqual(st(2, 'a'))
-    expect(sts.fields.createdAt).toEqual(st(2, 'a'))
+    // 系统字段双方都有值时 stamp 取字段戳全序较大者（st(2,'b') > st(2,'a')）
+    expect(sts.fields.updatedAt).toEqual(st(2, 'b'))
+    expect(sts.fields.createdAt).toEqual(st(2, 'b'))
 
     const swapped = mergeState(base, b, a)
     expectSnapshotsEquivalent(r.snapshot, swapped.snapshot)
@@ -1480,6 +1486,145 @@ describe('边界与运行时畸形输入', () => {
     expect(entryStamps(bareRes.snapshot).present).toEqual({ logicalTime: 0, deviceId: '' })
   })
 
+  it('删/改对撞仅比较语义字段：仅系统字段或 tagIds 顺序差异不复活条目、不记 present RC', () => {
+    const baseEntry = fullEntry({ order: 1, createdAt: 100, updatedAt: 200, tagIds: ['t0', 't1'] })
+    const tags = [tag('t0', 'T0'), tag('t1', 'T1')]
+    const base = buildSnapshot({ entries: [baseEntry], tags, stamp: S1 })
+    // 仅系统字段（order/createdAt/updatedAt）与 tagIds 顺序（集合相同）不同，present 戳还更新
+    const sysOnly = fullEntry({ order: 99, createdAt: 1, updatedAt: 9999, tagIds: ['t1', 't0'] })
+    const present = buildSnapshot({
+      entries: [sysOnly],
+      tags,
+      entryStamps: {
+        e1: {
+          present: st(9, 'b'),
+          fields: {
+            order: st(9, 'b'),
+            createdAt: st(9, 'b'),
+            updatedAt: st(9, 'b'),
+            tagIds: st(9, 'b'),
+          },
+        },
+      },
+    })
+    const deleted = buildSnapshot({ tombstones: [{ kind: 'entry', id: 'e1', stamp: st(2, 'a') }] })
+    for (const [left, right] of [[deleted, present], [present, deleted]] as const) {
+      const r = mergeState(base, left, right)
+      expect(findEntry(r.snapshot, 'e1')).toBeUndefined()
+      expect(tombstoneOf(r.snapshot, 'entry', 'e1')!.stamp).toEqual(st(2, 'a'))
+      expect(r.createdConflicts).toEqual([])
+      expect(r.snapshot.conflicts).toEqual([])
+    }
+
+    // 语义字段确有改动（note / tagIds 集合增删/换元素）仍按删/改对撞保留修改方 + present RC
+    const semanticVariants: Array<Partial<OtpEntry>> = [
+      { note: 'changed' },
+      { tagIds: ['t0', 't1', 't2'] },
+      { tagIds: ['t0', 't2'] },
+    ]
+    for (const variant of semanticVariants) {
+      const changedSnap = buildSnapshot({
+        entries: [fullEntry({ order: 1, createdAt: 100, updatedAt: 200, ...variant })],
+        tags,
+        entryStamps: { e1: { present: st(9, 'b'), fields: { note: st(9, 'b'), tagIds: st(9, 'b') } } },
+      })
+      const r = mergeState(base, deleted, changedSnap)
+      expect(findEntry(r.snapshot, 'e1')).toBeDefined()
+      const c = conflictOf(r, 'present', 'e1')
+      expect(c.sides[c.winner]!.value).not.toBeNull()
+      expect(tombstoneOf(r.snapshot, 'entry', 'e1')).toBeUndefined()
+    }
+  })
+
+  it('显式 null 与 undefined 等价缺失：值字段省略 null 输出，冲突侧值统一为 null', () => {
+    const base = buildSnapshot({ entries: [fullEntry({ note: 'base-note' })], stamp: S1 })
+    const nullEntry = (stamp: Stamp, note: string | null = null): SyncSnapshot =>
+      buildSnapshot({
+        entries: [{ ...fullEntry(), note } as unknown as OtpEntry],
+        entryStamps: { e1: { present: S1, fields: { note: stamp } } },
+      })
+    const unchanged = buildSnapshot({ entries: [fullEntry()], stamp: S1 })
+
+    // 一方显式移除（null）、另一方未动 → 取移除方，字段省略且保留移除戳
+    const r = mergeState(base, nullEntry(SA2), unchanged)
+    expect(r.createdConflicts).toEqual([])
+    const out = findEntry(r.snapshot)!
+    expect('note' in out).toBe(false)
+    expect(out.note).toBeUndefined()
+    expect(entryStamps(r.snapshot).fields.note).toEqual(SA2)
+
+    // 双方都为 null/undefined 等价缺失 → 字段省略、无冲突
+    const r2 = mergeState(
+      base,
+      nullEntry(SA2),
+      buildSnapshot({ entries: [fullEntry({ note: undefined })], stamp: SB2 }),
+    )
+    expect(r2.createdConflicts).toEqual([])
+    expect('note' in findEntry(r2.snapshot)!).toBe(false)
+
+    // 冲突侧：null 与有值不同 → 记录中缺失侧值为 null；null 胜出时结果字段省略
+    const withY = buildSnapshot({
+      entries: [fullEntry({ note: 'y' })],
+      entryStamps: { e1: { present: S1, fields: { note: SB3 } } },
+    })
+    const r3 = mergeState(base, nullEntry(SA3), withY)
+    const c3 = conflictOf(r3, 'note')
+    expect(c3.sides.map((x) => x.value)).toEqual([null, 'y'])
+    expect(c3.winner).toBe(1)
+    expect(findEntry(r3.snapshot)!.note).toBe('y')
+
+    const withZ = buildSnapshot({
+      entries: [fullEntry({ note: 'z' })],
+      entryStamps: { e1: { present: S1, fields: { note: SA3 } } },
+    })
+    const r4 = mergeState(base, nullEntry(SB3), withZ)
+    expect(conflictOf(r4, 'note').winner).toBe(1)
+    expect('note' in findEntry(r4.snapshot)!).toBe(false)
+
+    // 标签 name 显式 null 同样省略
+    const nullTagA = buildSnapshot({ tags: [{ id: 't1', name: null } as unknown as Tag], stamp: SA2 })
+    const nullTagB = buildSnapshot({ tags: [{ id: 't1', name: null } as unknown as Tag], stamp: SB3 })
+    const tr = mergeState(null, nullTagA, nullTagB)
+    expect('name' in findTag(tr.snapshot, 't1')!).toBe(false)
+
+    // 单侧保留路径同样省略 null 字段
+    const singleEntry = buildSnapshot({ entries: [{ ...fullEntry(), note: null, pin: null } as unknown as OtpEntry], stamp: SA2 })
+    const singleRes = mergeState(null, singleEntry, emptySnap())
+    const singleOut = findEntry(singleRes.snapshot)!
+    expect('note' in singleOut).toBe(false)
+    expect('pin' in singleOut).toBe(false)
+    const singleTag = buildSnapshot({ tags: [{ id: 't1', name: null } as unknown as Tag], stamp: SA2 })
+    const singleTagRes = mergeState(null, singleTag, emptySnap())
+    expect('name' in findTag(singleTagRes.snapshot, 't1')!).toBe(false)
+  })
+
+  it('order 缺省/非有限（undefined/NaN）时输出有限数值且排序确定', () => {
+    const badA = entry({ uuid: 'b', order: Number.NaN })
+    const badB = { ...entry({ uuid: 'a' }), order: undefined } as unknown as OtpEntry
+    const ok = entry({ uuid: 'c', order: 5 })
+    const a = buildSnapshot({ entries: [badA, ok], stamp: SA2 })
+    const b = buildSnapshot({ entries: [badB], stamp: SB2 })
+    const r = mergeState(null, a, b)
+    for (const e of r.snapshot.vault.entries) expect(Number.isFinite(e.order)).toBe(true)
+    expect(r.snapshot.vault.entries.map((e) => e.uuid)).toEqual(['a', 'b', 'c'])
+    expect(findEntry(r.snapshot, 'a')!.order).toBe(0)
+    expect(findEntry(r.snapshot, 'b')!.order).toBe(0)
+
+    // 双方同 id 但 order 均为非有限：有限化后按戳/数值 tie，不产生 NaN/undefined
+    const r2 = mergeState(
+      emptySnap(),
+      buildSnapshot({ entries: [entry({ uuid: 'x', order: Number.NaN })], stamp: SA2 }),
+      buildSnapshot({
+        entries: [{ ...entry({ uuid: 'x' }), order: Number.POSITIVE_INFINITY } as unknown as OtpEntry],
+        stamp: SB2,
+      }),
+    )
+    const merged = findEntry(r2.snapshot, 'x')!
+    expect(merged.order).toBe(0)
+    expect(Number.isFinite(merged.order)).toBe(true)
+    expect(r2.createdConflicts).toEqual([])
+  })
+
   it('畸形标签缺 name 不抛异常且输出不保留 undefined 键', () => {
     const badTag = { id: 't1' } as unknown as Tag
     const a = buildSnapshot({ tags: [badTag], stamp: SA2 })
@@ -1673,7 +1818,9 @@ describe('A-09 / INV-9 合并纯函数性质', () => {
     }
   })
 
-  it('三个远端头按不同顺序合并：无冲突场景下 vault/meta 规范化结果一致', () => {
+  it('多头折叠（引擎按修订 id 排序口径）：无冲突场景下不同折叠顺序 vault/meta 规范化结果一致', () => {
+    // Ruling A-09：mergeState 只承诺二元对称；多头由引擎按修订 id 排序折叠，不承诺任意排列含冲突时
+    // 冲突集相同。本用例验证无冲突多头在任意折叠顺序下 vault/meta 等价（冲突集顺序由引擎排序固定）。
     const base = buildSnapshot({ entries: [entry({ uuid: 'x', order: 1 })], stamp: S1 })
     const h1 = buildSnapshot({
       entries: [entry({ uuid: 'x', order: 1, note: 'from-h1' })],
