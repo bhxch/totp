@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import type { OtpEntry, Vault } from '../../src/model'
 import {
   ENTRY_SEMANTIC_FIELDS,
+  type ConflictRecord,
   type EntryStampField,
   type Stamp,
   type SyncMetaState,
@@ -76,6 +77,23 @@ describe('compareStamp / maxStamp', () => {
     expect(maxStamp(hi, lo)).toEqual(hi)
     expect(maxStamp(hi, { logicalTime: 2, deviceId: 'a' })).toEqual(hi)
   })
+
+  it('maxStamp 返回新 stamp 拷贝而非入参引用', () => {
+    const a: Stamp = { logicalTime: 1, deviceId: 'a' }
+    const b: Stamp = { logicalTime: 2, deviceId: 'b' }
+    const hi = maxStamp(a, b)
+    expect(hi).toEqual(b)
+    expect(hi).not.toBe(b)
+    const onlyA = maxStamp(null, a)
+    expect(onlyA).toEqual(a)
+    expect(onlyA).not.toBe(a)
+    const onlyB = maxStamp(b, null)
+    expect(onlyB).toEqual(b)
+    expect(onlyB).not.toBe(b)
+    const tie = maxStamp(a, { logicalTime: 1, deviceId: 'a' })
+    expect(tie).toEqual(a)
+    expect(tie).not.toBe(a)
+  })
 })
 
 describe('sortTombstones', () => {
@@ -96,6 +114,22 @@ describe('sortTombstones', () => {
       { kind: 'tag', id: 't1', stamp: { logicalTime: 1, deviceId: 'a' } },
     ])
     expect(frozen).toEqual(list)
+  })
+
+  it('克隆墓碑元素与其 stamp，不共享入参引用', () => {
+    const input = deepFreeze<Tombstone[]>([
+      { kind: 'entry', id: 'e1', stamp: { logicalTime: 1, deviceId: 'a' } },
+      { kind: 'tag', id: 't1', stamp: { logicalTime: 2, deviceId: 'b' } },
+    ])
+    const sorted = sortTombstones(input)
+    expect(sorted).toEqual(input)
+    for (const orig of input) {
+      expect(sorted[0]).not.toBe(orig)
+      expect(sorted[1]).not.toBe(orig)
+      expect(sorted.some((t) => t.stamp === orig.stamp)).toBe(false)
+    }
+    expect(sorted[0]!.stamp).not.toBe(input[0]!.stamp)
+    expect(sorted[1]!.stamp).not.toBe(input[1]!.stamp)
   })
 })
 
@@ -177,6 +211,8 @@ describe('stripVaultRev', () => {
     expect(vault.rev).toBe(7)
     expect(stripped.version).toBe(2)
     expect(stripped.entries).toEqual([entry])
+    expect(stripped.entries).not.toBe(vault.entries)
+    expect(stripped.entries[0]).not.toBe(entry)
     expect(stripped.updatedAt).toBe(1)
   })
 
@@ -303,19 +339,76 @@ describe('normalizeSnapshot', () => {
     expect(noArrays.conflicts).toEqual([])
   })
 
-  it('补齐空快照并保持 tombstone/conflict 数组为独立拷贝', () => {
+  it('补齐空快照并克隆 tombstone/conflict 元素，不共享嵌套引用', () => {
     const fallback: Stamp = { logicalTime: 3, deviceId: 'd' }
     const tomb: Tombstone = { kind: 'entry', id: 'gone', stamp: fallback }
+    const conflict: ConflictRecord = {
+      id: 'c1',
+      kind: 'entry',
+      targetId: 'e1',
+      field: 'matchRules',
+      base: [{ strategy: 'host', pattern: 'a' }],
+      sides: [
+        { value: [{ strategy: 'host', pattern: 'b' }], stamp: fallback },
+        { value: null, stamp: { logicalTime: 4, deviceId: 'e' } },
+      ],
+      winner: 1,
+      resolved: true,
+      resolvedStamp: { logicalTime: 5, deviceId: 'r' },
+    }
+    const unresolved: ConflictRecord = {
+      ...conflict,
+      id: 'c2',
+      resolved: false,
+      resolvedStamp: null,
+    }
     const s = deepFreeze<SyncSnapshot>({
       vault: { version: 2, entries: [], tags: [], updatedAt: 0 },
       tombstones: [tomb],
-      conflicts: [],
+      conflicts: [conflict, unresolved],
       stamps: { entries: {}, tags: {} },
     })
     const n = normalizeSnapshot(s, fallback)
     expect(n.stamps).toEqual({ entries: {}, tags: {} })
     expect(n.tombstones).toEqual([tomb])
     expect(n.tombstones).not.toBe(s.tombstones)
+    expect(n.tombstones[0]).not.toBe(tomb)
+    expect(n.tombstones[0]!.stamp).not.toBe(tomb.stamp)
+    expect(n.conflicts).toEqual([conflict, unresolved])
+    expect(n.conflicts).not.toBe(s.conflicts)
+    expect(n.conflicts[0]).not.toBe(conflict)
+    expect(n.conflicts[0]!.sides).not.toBe(conflict.sides)
+    expect(n.conflicts[0]!.sides[0]).not.toBe(conflict.sides[0])
+    expect(n.conflicts[0]!.sides[1]).not.toBe(conflict.sides[1])
+    expect(n.conflicts[0]!.sides[0]!.stamp).not.toBe(conflict.sides[0]!.stamp)
+    expect(n.conflicts[0]!.sides[1]!.stamp).not.toBe(conflict.sides[1]!.stamp)
+    expect(n.conflicts[0]!.sides[0]!.value).not.toBe(conflict.sides[0]!.value)
+    expect(n.conflicts[0]!.sides[1]!.value).toBeNull()
+    expect(n.conflicts[0]!.base).not.toBe(conflict.base)
+    expect(n.conflicts[0]!.resolvedStamp).not.toBe(conflict.resolvedStamp)
+    expect(n.conflicts[1]).not.toBe(unresolved)
+    expect(n.conflicts[1]!.resolvedStamp).toBeNull()
+  })
+
+  it('返回的 vault 经 stripVaultRev 剔除顶层 rev 且为独立拷贝', () => {
+    const fallback: Stamp = { logicalTime: 3, deviceId: 'd' }
+    const entry = makeEntry({ tagIds: ['t1'] })
+    const s = deepFreeze<SyncSnapshot>({
+      vault: { version: 2, entries: [entry], tags: [{ id: 't1', name: 'T' }], updatedAt: 11, rev: 7 },
+      tombstones: [],
+      conflicts: [],
+      stamps: { entries: {}, tags: {} },
+    })
+    const n = normalizeSnapshot(s, fallback)
+    expect('rev' in n.vault).toBe(false)
+    expect(s.vault.rev).toBe(7)
+    expect(n.vault).not.toBe(s.vault)
+    expect(n.vault).toEqual({ version: 2, entries: [entry], tags: [{ id: 't1', name: 'T' }], updatedAt: 11 })
+    expect(n.vault.entries).not.toBe(s.vault.entries)
+    expect(n.vault.entries[0]).not.toBe(s.vault.entries[0])
+    expect(n.vault.entries[0]!.tagIds).not.toBe(s.vault.entries[0]!.tagIds)
+    expect(n.vault.tags).not.toBe(s.vault.tags)
+    expect(n.vault.tags[0]).not.toBe(s.vault.tags[0])
   })
 })
 
@@ -383,9 +476,12 @@ describe('canonicalMeta', () => {
   })
 
   it('运行时缺省字段可规范化为空元数据；同 id 冲突按 canonicalJson tie-break', () => {
-    expect(canonicalMeta({} as unknown as SyncMetaState)).toBe(
-      '{"conflicts":[],"stamps":{"entries":{},"tags":{}},"tombstones":[]}',
-    )
+    const empty = canonicalMeta(emptyMeta())
+    expect(empty).toBe('{"conflicts":[],"stamps":{"entries":{},"tags":{}},"tombstones":[]}')
+    expect(canonicalMeta({} as unknown as SyncMetaState)).toBe(empty)
+    expect(canonicalMeta({ tombstones: [], conflicts: [], stamps: {} } as unknown as SyncMetaState)).toBe(empty)
+    expect(canonicalMeta({ tombstones: [], conflicts: [], stamps: { entries: {} } } as unknown as SyncMetaState)).toBe(empty)
+    expect(canonicalMeta({ tombstones: [], conflicts: [], stamps: { tags: {} } } as unknown as SyncMetaState)).toBe(empty)
     const sameIdA = conflict('same', false)
     const sameIdB = { ...conflict('same', true), resolvedStamp: null }
     const m1 = canonicalMeta({ tombstones: [], conflicts: [sameIdA, sameIdB], stamps: { entries: {}, tags: {} } })

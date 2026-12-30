@@ -4,6 +4,7 @@ import type { OtpEntry, Vault } from '../../model'
 import { canonicalJson, sha256Hex } from '../../cloud/canonical'
 import {
   ENTRY_SEMANTIC_FIELDS,
+  type ConflictRecord,
   type EntryStampField,
   type Stamp,
   type StampTable,
@@ -24,34 +25,68 @@ function cloneStamp(s: Stamp): Stamp {
   return { logicalTime: s.logicalTime, deviceId: s.deviceId }
 }
 
+function cloneValue<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((v) => cloneValue(v)) as unknown as T
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = cloneValue(v)
+    return out as T
+  }
+  return value
+}
+
+function cloneTombstone(t: Tombstone): Tombstone {
+  return { kind: t.kind, id: t.id, stamp: cloneStamp(t.stamp) }
+}
+
+function cloneConflict(c: ConflictRecord): ConflictRecord {
+  return {
+    id: c.id,
+    kind: c.kind,
+    targetId: c.targetId,
+    field: c.field,
+    base: cloneValue(c.base),
+    sides: [
+      { value: cloneValue(c.sides[0].value), stamp: cloneStamp(c.sides[0].stamp) },
+      { value: cloneValue(c.sides[1].value), stamp: cloneStamp(c.sides[1].stamp) },
+    ],
+    winner: c.winner,
+    resolved: c.resolved,
+    resolvedStamp: c.resolvedStamp ? cloneStamp(c.resolvedStamp) : null,
+  }
+}
+
 /** logicalTime 升序，再 deviceId 字典序升序 */
 export function compareStamp(a: Stamp, b: Stamp): number {
   return a.logicalTime - b.logicalTime || compareString(a.deviceId, b.deviceId)
 }
 
 export function maxStamp(a: Stamp | null | undefined, b: Stamp | null | undefined): Stamp | null {
-  if (a == null) return b ?? null
-  if (b == null) return a
-  return compareStamp(a, b) >= 0 ? a : b
+  if (a == null) return b ? cloneStamp(b) : null
+  if (b == null) return cloneStamp(a)
+  return cloneStamp(compareStamp(a, b) >= 0 ? a : b)
 }
 
-/** 返回新数组：按 (kind, id, stamp) 确定性排序，不修改输入 */
+/** 返回克隆后的新数组：按 (kind, id, stamp) 确定性排序，不修改输入、不共享元素引用 */
 export function sortTombstones(list: readonly Tombstone[]): Tombstone[] {
-  return [...list].sort(
-    (a, b) => compareString(a.kind, b.kind) || compareString(a.id, b.id) || compareStamp(a.stamp, b.stamp),
-  )
+  return list
+    .map(cloneTombstone)
+    .sort((a, b) => compareString(a.kind, b.kind) || compareString(a.id, b.id) || compareStamp(a.stamp, b.stamp))
 }
 
-/** 元数据规范化字符串：墓碑/冲突排序后 canonicalJson（键序无关） */
+function canonicalStampTable(stamps: StampTable | undefined): StampTable {
+  return { entries: stamps?.entries ?? {}, tags: stamps?.tags ?? {} }
+}
+
+/** 元数据规范化字符串：墓碑/冲突排序后 canonicalJson（键序无关），stamps 子表缺省回退空表 */
 export function canonicalMeta(meta: SyncMetaState): string {
   const conflicts = [...(meta.conflicts ?? [])].sort(
     (a, b) => compareString(a.id, b.id) || compareString(canonicalJson(a), canonicalJson(b)),
   )
-  const stamps: StampTable = meta.stamps ?? { entries: {}, tags: {} }
   return canonicalJson({
     tombstones: sortTombstones(meta.tombstones ?? []),
     conflicts,
-    stamps,
+    stamps: canonicalStampTable(meta.stamps),
   })
 }
 
@@ -63,9 +98,14 @@ function presentEntryFields(entry: OtpEntry): EntryStampField[] {
   return ENTRY_STAMP_FIELDS.filter((f) => entry[f] !== undefined)
 }
 
+/** 剔除顶层 rev 并克隆条目/标签，返回独立的新 Vault（不修改输入） */
 export function stripVaultRev(vault: Vault): Vault {
   const { rev: _rev, ...rest } = vault
-  return rest
+  return {
+    ...rest,
+    entries: cloneValue(rest.entries),
+    tags: cloneValue(rest.tags),
+  }
 }
 
 /** 用同一 stamp 覆盖快照内全部存在字段与标签 name；剔除顶层 rev，不修改输入 */
@@ -134,9 +174,9 @@ export function normalizeSnapshot(s: SyncSnapshot, fallback: Stamp): SyncSnapsho
   }
 
   return {
-    vault: s.vault,
-    tombstones: s.tombstones ? [...s.tombstones] : [],
-    conflicts: s.conflicts ? [...s.conflicts] : [],
+    vault: stripVaultRev(s.vault),
+    tombstones: (s.tombstones ?? []).map(cloneTombstone),
+    conflicts: (s.conflicts ?? []).map(cloneConflict),
     stamps: { entries, tags },
   }
 }
