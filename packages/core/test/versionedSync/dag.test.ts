@@ -182,9 +182,6 @@ describe('RevisionGraph.lowestCommonAncestors', () => {
     expect(graph.lowestCommonAncestors('t1', 't2')).toEqual(['x', 'y'])
     expect(graph.lowestCommonAncestors('t2', 't1')).toEqual(['x', 'y'])
     expect(graph.lowestCommonAncestors('m1', 'm2')).toEqual(['x', 'y'])
-    expect(graph.lowestCommonAncestors('t1', 't2')).toEqual(
-      graph.lowestCommonAncestors('t1', 't2'),
-    )
     // merge 节点与其未合并分支的后代组合
     expect(graph.lowestCommonAncestors('m1', 't2')).toEqual(['x', 'y'])
   })
@@ -209,10 +206,37 @@ describe('RevisionGraph.lowestCommonAncestors', () => {
       makeDoc('b', ['a']),
     ])
     expect(graph.lowestCommonAncestors('self', 'self')).toEqual(['self'])
-    expect(() => graph.lowestCommonAncestors('a', 'b')).not.toThrow()
-    expect(graph.lowestCommonAncestors('a', 'b')).toEqual(
-      graph.lowestCommonAncestors('a', 'b'),
-    )
+    expect(graph.lowestCommonAncestors('a', 'b')).toEqual([])
+  })
+
+  it('重复父 id（G-11）：ancestors 去重且 LCA 结果正确', () => {
+    const graph = new RevisionGraph([
+      makeDoc('root'),
+      makeDoc('a', ['root', 'root']),
+      makeDoc('b', ['root', 'root']),
+      makeDoc('dup', ['a', 'a', 'b', 'b']),
+    ])
+    expect(sortedSet(graph.ancestors('dup'))).toEqual(['a', 'b', 'dup', 'root'])
+    expect(graph.lowestCommonAncestors('dup', 'a')).toEqual(['a'])
+    expect(graph.lowestCommonAncestors('dup', 'b')).toEqual(['b'])
+    expect(graph.lowestCommonAncestors('a', 'b')).toEqual(['root'])
+  })
+
+  it('截断历史缺父降级：LCA 为空时 synthesizeBaseSnapshot 返回 null', () => {
+    const graph = new RevisionGraph([makeDoc('x', ['gone']), makeDoc('y', ['gone'])])
+    const lcas = graph.lowestCommonAncestors('x', 'y')
+    expect(lcas).toEqual([])
+    expect(synthesizeBaseSnapshot(graph, lcas)).toBeNull()
+
+    const partial = new RevisionGraph([
+      makeDoc('root'),
+      makeDoc('a', ['root']),
+      makeDoc('leaf', ['gone']),
+    ])
+    expect(partial.lowestCommonAncestors('leaf', 'a')).toEqual([])
+    expect(
+      synthesizeBaseSnapshot(partial, partial.lowestCommonAncestors('leaf', 'a')),
+    ).toBeNull()
   })
 
   it('不修改冻结的文档与父指针数组', () => {
@@ -310,7 +334,7 @@ describe('synthesizeBaseSnapshot', () => {
     expect(synthesizeBaseSnapshot(graph, ['ghost', 'a'])).toEqual(single)
   })
 
-  it('多个 LCA：按 id 排序折半合并，等于按实现规定合成；传入顺序无关', () => {
+  it('多个 LCA：按 id 排序逐项折叠合并，等于按实现规定合成；传入顺序无关', () => {
     const graph = contentGraph()
     const forward = synthesizeBaseSnapshot(graph, ['c', 'b', 'a'])
     expect(forward).toEqual(manualFold(graph, ['a', 'b', 'c']))

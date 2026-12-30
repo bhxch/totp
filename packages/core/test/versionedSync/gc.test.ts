@@ -142,6 +142,20 @@ describe('selectGarbageRevisions 窗口与可达性', () => {
     expect(selectGarbageRevisions(graph, ['h', 's'], 10)).toEqual(['c1', 'c2'])
   })
 
+  it('重复父 id（G-11）：遍历去重，窗口边界与清理结果不变', () => {
+    const graph = new RevisionGraph([
+      makeDoc('n0'),
+      makeDoc('n1', ['n0', 'n0']),
+      makeDoc('n2', ['n1', 'n1']),
+      makeDoc('n3', ['n2', 'n2']),
+      makeDoc('n4', ['n3', 'n3']),
+    ])
+    expect(selectGarbageRevisions(graph, ['n4'], 1)).toEqual(['n0', 'n1', 'n2'])
+    expect(selectGarbageRevisions(graph, ['n4'], 2)).toEqual(['n0', 'n1'])
+    expect(selectGarbageRevisions(graph, ['n4'], 3)).toEqual(['n0'])
+    expect(selectGarbageRevisions(graph, ['n4'], 4)).toEqual([])
+  })
+
   it('超长链（5000）迭代遍历不栈溢出，窗口 64 保留 65 个节点', () => {
     const count = 5000
     const ids = numberedIds(count)

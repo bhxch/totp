@@ -56,7 +56,8 @@ export class RevisionGraph {
 
   /**
    * 最近公共祖先：公共祖先集合中剔除任意另一个公共祖先的严格祖先，按 id 排序。
-   * 无公共祖先或任一 id 未知时返回 []；缺失父节点截断遍历，不抛错。
+   * 无公共祖先或任一 id 未知时返回 []；缺失父节点截断遍历，不抛错；
+   * 自父单节点返回自身，互父环中两节点互为严格祖先均被剔除，返回 []。
    */
   lowestCommonAncestors(a: string, b: string): string[] {
     const ancB = this.ancestors(b)
@@ -100,7 +101,8 @@ export class RevisionGraph {
 
 /**
  * 由 LCA 列表合成虚拟基快照：过滤未知 id；0 个 → null；1 个 → 该修订快照；
- * 多个 → 按 id 排序依次 mergeState(null, acc, next).snapshot 确定性折叠。
+ * 多个 → 按 id 排序依次 mergeState(null, acc, next).snapshot 确定性折叠；
+ * 重复 id 不去重，按排序后的字面列表逐项折叠。
  */
 export function synthesizeBaseSnapshot(
   graph: RevisionGraph,
