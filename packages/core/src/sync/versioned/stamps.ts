@@ -1,7 +1,7 @@
 // packages/core/src/sync/versioned/stamps.ts
 // Task 1：stamp 全序、墓碑排序、元数据规范化与冲突身份
 import type { OtpEntry, Vault } from '../../model'
-import { canonicalJson, sha256Hex } from '../../cloud/canonical'
+import { canonicalJson, sha256HexSync } from '../../cloud/canonical'
 import {
   ENTRY_SEMANTIC_FIELDS,
   type ConflictRecord,
@@ -181,6 +181,18 @@ export function normalizeSnapshot(s: SyncSnapshot, fallback: Stamp): SyncSnapsho
   }
 }
 
+/** 冲突确定性身份（同步版）：kind + targetId + field + 按 compareStamp 升序的双方 stamp 哈希。
+ *  mergeState 为同步纯函数，不能 await crypto.subtle，故复用 sha256HexSync 与同一 hash 口径。 */
+export function makeConflictIdSync(
+  kind: TargetKind,
+  targetId: string,
+  field: string,
+  sideStamps: readonly [Stamp, Stamp],
+): string {
+  const sides = [...sideStamps].sort(compareStamp).map(cloneStamp)
+  return sha256HexSync(canonicalJson({ kind, targetId, field, sides }))
+}
+
 /** 冲突确定性身份：kind + targetId + field + 按 compareStamp 升序的双方 stamp 哈希 */
 export async function makeConflictId(
   kind: TargetKind,
@@ -188,6 +200,5 @@ export async function makeConflictId(
   field: string,
   sideStamps: readonly [Stamp, Stamp],
 ): Promise<string> {
-  const sides = [...sideStamps].sort(compareStamp).map(cloneStamp)
-  return sha256Hex(canonicalJson({ kind, targetId, field, sides }))
+  return makeConflictIdSync(kind, targetId, field, sideStamps)
 }
