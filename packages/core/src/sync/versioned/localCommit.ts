@@ -14,7 +14,6 @@ import {
 } from './types'
 import {
   canonicalMeta,
-  compareStamp,
   emptyMeta,
   maxStamp,
   normalizeSnapshot,
@@ -224,6 +223,14 @@ function sortTagStampTable(table: StampTable['tags']): StampTable['tags'] {
   return out
 }
 
+function workingStampTables(meta: SyncMetaState): StampTable {
+  const stamps = meta.stamps ?? ({} as Partial<StampTable>)
+  return {
+    entries: stamps.entries ?? {},
+    tags: stamps.tags ?? {},
+  }
+}
+
 function collectConflicts(headDoc: RevisionDoc | null, workingMeta: SyncMetaState): ConflictRecord[] {
   const working = (workingMeta.conflicts ?? []).map(cloneConflict)
   const workingIds = new Set(working.map((c) => c.id))
@@ -328,6 +335,7 @@ export function buildLocalDoc(opts: {
     for (const [tid, rec] of Object.entries(headNorm.stamps.tags)) {
       tagStamps[tid] = cloneTagStampRecord(rec)
     }
+    const workingStamps = workingStampTables(workingMeta)
     const headEntries = indexEntries(headNorm.vault.entries)
     const headTags = indexTags(headNorm.vault.tags)
 
@@ -339,13 +347,22 @@ export function buildLocalDoc(opts: {
         continue
       }
       const baseRec = entryStamps[eid]!
+      const workingRec = workingStamps.entries[eid]
       const fields = cloneEntryFields(baseRec.fields)
       for (const f of ENTRY_STAMP_FIELDS) {
         const current = (e as unknown as Record<string, unknown>)[f]
         const previous = (headEntry as unknown as Record<string, unknown>)[f]
-        if (!equalFieldValue(current, previous)) fields[f] = cloneStamp(commitStamp)
+        if (!equalFieldValue(current, previous)) {
+          fields[f] = cloneStamp(commitStamp)
+          continue
+        }
+        const workingStamp = workingRec?.fields[f]
+        if (workingStamp !== undefined) fields[f] = maxStamp(fields[f], workingStamp)!
       }
-      entryStamps[eid] = { present: cloneStamp(baseRec.present), fields }
+      entryStamps[eid] = {
+        present: maxStamp(baseRec.present, workingRec?.present)!,
+        fields,
+      }
     }
 
     for (const t of sortedVault.tags) {
@@ -356,10 +373,11 @@ export function buildLocalDoc(opts: {
         continue
       }
       const baseRec = tagStamps[tid]!
+      const workingRec = workingStamps.tags[tid]
       tagStamps[tid] = {
-        present: cloneStamp(baseRec.present),
+        present: maxStamp(baseRec.present, workingRec?.present)!,
         name: equalFieldValue(t.name, headTag.name)
-          ? cloneStamp(baseRec.name)
+          ? maxStamp(baseRec.name, workingRec?.name)!
           : cloneStamp(commitStamp),
       }
     }

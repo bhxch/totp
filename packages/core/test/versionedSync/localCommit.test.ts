@@ -1,8 +1,9 @@
 // packages/core/test/versionedSync/localCommit.test.ts
 // Task 3：docMeta / isDirty / buildLocalDoc（B-01..B-08 / J-01 / J-02 纯函数侧）
 import { describe, expect, it } from 'vitest'
+import { clone, conflict, deepFreeze, entry, st, tag, vault } from './helpers/task3Fixtures'
 import { canonicalJson } from '../../src/cloud/canonical'
-import type { OtpEntry, Tag, Vault } from '../../src/model'
+import type { OtpEntry, Vault } from '../../src/model'
 import {
   ENTRY_SEMANTIC_FIELDS,
   type ConflictRecord,
@@ -15,71 +16,6 @@ import {
 import { canonicalMeta, emptyMeta, stripVaultRev } from '../../src/sync/versioned/stamps'
 import { docToSnapshot } from '../../src/sync/versioned/mergeState'
 import { buildLocalDoc, docMeta, isDirty } from '../../src/sync/versioned/localCommit'
-
-function deepFreeze<T>(value: T): T {
-  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-    Object.freeze(value)
-    for (const v of Object.values(value as Record<string, unknown>)) deepFreeze(v)
-  }
-  return value
-}
-
-function clone<T>(value: T): T {
-  return structuredClone(value)
-}
-
-function st(logicalTime: number, deviceId = 'dev-a'): Stamp {
-  return { logicalTime, deviceId }
-}
-
-function entry(overrides: Partial<OtpEntry> = {}): OtpEntry {
-  return {
-    uuid: 'e1',
-    type: 'totp',
-    issuer: 'GitHub',
-    label: 'alice',
-    secret: 'JBSWY3DPEHPK3PXP',
-    algorithm: 'SHA1',
-    digits: 6,
-    period: 30,
-    tagIds: [],
-    order: 0,
-    createdAt: 100,
-    updatedAt: 200,
-    ...overrides,
-  }
-}
-
-function tag(id: string, name: string): Tag {
-  return { id, name }
-}
-
-function vault(entries: OtpEntry[] = [], tags: Tag[] = [], updatedAt = 1000, rev?: number): Vault {
-  return {
-    version: 2,
-    entries,
-    tags,
-    updatedAt,
-    ...(rev !== undefined ? { rev } : {}),
-  }
-}
-
-function conflict(overrides: Partial<ConflictRecord> & { id: string }): ConflictRecord {
-  return {
-    kind: 'entry',
-    targetId: 'e1',
-    field: 'note',
-    base: 'base',
-    sides: [
-      { value: 'left', stamp: st(1, 'dev-a') },
-      { value: 'right', stamp: st(2, 'dev-b') },
-    ],
-    winner: 1,
-    resolved: false,
-    resolvedStamp: null,
-    ...overrides,
-  }
-}
 
 const ENTRY_STAMP_FIELDS: EntryStampField[] = [...ENTRY_SEMANTIC_FIELDS, 'order', 'createdAt', 'updatedAt']
 
@@ -278,6 +214,46 @@ describe('isDirty（B-04 / B-05 / B-07 / I-03 / J-01 / J-02）', () => {
     })
     expect(isDirty(remoteHead, docMeta(next), next.vault)).toBe(false)
     expect(canonicalJson(stripVaultRev(next.vault))).toBe(canonicalJson(remoteHead.vault))
+  })
+
+  it('J-02：order 与条目 updatedAt 系统字段差异判脏，构建对齐 headDoc 后恢复干净', () => {
+    const head = rootDoc({ vault: baseVault })
+    const meta = docMeta(head)
+
+    const orderChanged = clone(head.vault)
+    orderChanged.entries[0]!.order = 9
+    expect(isDirty(head, meta, orderChanged)).toBe(true)
+    const afterOrder = buildLocalDoc({
+      id: 'r2',
+      createdAt: 0,
+      deviceId: 'dev-a',
+      headDoc: head,
+      workingMeta: meta,
+      vault: orderChanged,
+    })
+    expect(afterOrder.stamps.entries['e1']!.fields.order).toEqual(st(2, 'dev-a'))
+    expect(afterOrder.stamps.entries['e1']!.fields.note).toEqual(st(1, 'dev-a'))
+    expect(afterOrder.stamps.entries['e2']!.fields.order).toEqual(st(1, 'dev-a'))
+    const alignedOrderVault = clone(afterOrder.vault)
+    alignedOrderVault.rev = 77
+    expect(isDirty(afterOrder, docMeta(afterOrder), alignedOrderVault)).toBe(false)
+
+    const updatedAtChanged = clone(head.vault)
+    updatedAtChanged.entries[0]!.updatedAt = 999
+    expect(isDirty(head, meta, updatedAtChanged)).toBe(true)
+    const afterUpdatedAt = buildLocalDoc({
+      id: 'r3',
+      createdAt: 0,
+      deviceId: 'dev-a',
+      headDoc: head,
+      workingMeta: meta,
+      vault: updatedAtChanged,
+    })
+    expect(afterUpdatedAt.stamps.entries['e1']!.fields.updatedAt).toEqual(st(2, 'dev-a'))
+    expect(afterUpdatedAt.stamps.entries['e1']!.fields.order).toEqual(st(1, 'dev-a'))
+    const alignedUpdatedVault = clone(afterUpdatedAt.vault)
+    alignedUpdatedVault.rev = 88
+    expect(isDirty(afterUpdatedAt, docMeta(afterUpdatedAt), alignedUpdatedVault)).toBe(false)
   })
 })
 
@@ -890,15 +866,53 @@ describe('buildLocalDoc：以 headDoc 为父的增量提交（B-03 / B-06 / I-02
       vault: vault(entries, [], 10),
     })
     expect(doc.vault.entries.map((e) => e.uuid)).toEqual(['nan', 'undef', 'a', 'z'])
-    expect(doc.conflicts.map((c) => c.field)).toEqual(
-      [c1, c2]
-        .sort((a, b) => {
-          const ca = canonicalJson(a)
-          const cb = canonicalJson(b)
-          return ca < cb ? -1 : ca > cb ? 1 : 0
-        })
-        .map((c) => c.field),
-    )
+    expect(doc.conflicts.map((c) => c.field)).toEqual(['note', 'label'])
+  })
+
+  it('headDoc 存在时合入 workingMeta 较新的字段/present/name 戳，但变化字段仍用提交戳', () => {
+    const head = seedHead()
+    const working = clone(head.vault)
+    working.entries[0]!.note = 'changed'
+    const newer = st(8, 'newer-dev')
+    const older = st(0, 'older-dev')
+    const headMeta = docMeta(head)
+    const workingMeta: SyncMetaState = {
+      ...headMeta,
+      stamps: {
+        entries: {
+          ...clone(headMeta.stamps.entries),
+          e1: {
+            present: newer,
+            fields: {
+              ...clone(headMeta.stamps.entries['e1']!.fields),
+              label: newer,
+              note: st(9, 'stale-newer'),
+              issuer: older,
+            },
+          },
+        },
+        tags: {
+          ...clone(headMeta.stamps.tags),
+          t1: { present: newer, name: newer },
+        },
+      },
+    }
+    const doc = buildLocalDoc({
+      id: 'r2',
+      createdAt: 0,
+      deviceId: 'dev-a',
+      headDoc: head,
+      workingMeta,
+      vault: working,
+    })
+    const commit = st(2, 'dev-a')
+    expect(doc.stamps.entries['e1']!.fields.note).toEqual(commit)
+    expect(doc.stamps.entries['e1']!.fields.label).toEqual(newer)
+    expect(doc.stamps.entries['e1']!.fields.issuer).toEqual(st(1, 'dev-a'))
+    expect(doc.stamps.entries['e1']!.present).toEqual(newer)
+    expect(doc.stamps.entries['e2']!.fields.label).toEqual(st(1, 'dev-a'))
+    expect(doc.stamps.tags['t1']).toEqual({ present: newer, name: newer })
+    expect(doc.stamps.tags['t2']).toEqual({ present: st(1, 'dev-a'), name: st(1, 'dev-a') })
   })
 
   it('workingMeta 中已解决冲突但字段值未变时提交仍包含更新后的冲突记录（B-04 / I-03）', () => {

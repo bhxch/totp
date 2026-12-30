@@ -1,80 +1,12 @@
 // packages/core/test/versionedSync/conflictResolution.test.ts
 // Task 3：resolveConflict 纯函数（I-01..I-08 相关纯函数行为）
 import { describe, expect, it } from 'vitest'
-import type { OtpEntry, Tag, Vault } from '../../src/model'
-import {
-  type ConflictRecord,
-  type Stamp,
-  type SyncMetaState,
-} from '../../src/sync/versioned/types'
+import { clone, conflict, deepFreeze, entry, st, tag, vault } from './helpers/task3Fixtures'
+import type { OtpEntry } from '../../src/model'
+import { type ConflictRecord, type SyncMetaState } from '../../src/sync/versioned/types'
 import { emptyMeta } from '../../src/sync/versioned/stamps'
 import { buildLocalDoc, docMeta, isDirty } from '../../src/sync/versioned/localCommit'
 import { resolveConflict } from '../../src/sync/versioned/conflictResolution'
-
-function deepFreeze<T>(value: T): T {
-  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-    Object.freeze(value)
-    for (const v of Object.values(value as Record<string, unknown>)) deepFreeze(v)
-  }
-  return value
-}
-
-function clone<T>(value: T): T {
-  return structuredClone(value)
-}
-
-function st(logicalTime: number, deviceId = 'dev-a'): Stamp {
-  return { logicalTime, deviceId }
-}
-
-function entry(overrides: Partial<OtpEntry> = {}): OtpEntry {
-  return {
-    uuid: 'e1',
-    type: 'totp',
-    issuer: 'GitHub',
-    label: 'alice',
-    secret: 'JBSWY3DPEHPK3PXP',
-    algorithm: 'SHA1',
-    digits: 6,
-    period: 30,
-    tagIds: [],
-    order: 1,
-    createdAt: 100,
-    updatedAt: 200,
-    ...overrides,
-  }
-}
-
-function tag(id: string, name: string): Tag {
-  return { id, name }
-}
-
-function vault(entries: OtpEntry[] = [], tags: Tag[] = [], updatedAt = 1000, rev?: number): Vault {
-  return {
-    version: 2,
-    entries,
-    tags,
-    updatedAt,
-    ...(rev !== undefined ? { rev } : {}),
-  }
-}
-
-function conflict(overrides: Partial<ConflictRecord> & { id: string }): ConflictRecord {
-  return {
-    kind: 'entry',
-    targetId: 'e1',
-    field: 'note',
-    base: 'base',
-    sides: [
-      { value: 'left', stamp: st(1, 'dev-a') },
-      { value: 'right', stamp: st(2, 'dev-b') },
-    ],
-    winner: 1,
-    resolved: false,
-    resolvedStamp: null,
-    ...overrides,
-  }
-}
 
 function metaWith(conflictRecord: ConflictRecord, overrides: Partial<SyncMetaState> = {}): SyncMetaState {
   return {
@@ -243,6 +175,7 @@ describe('resolveConflict：字段冲突取边', () => {
       5000,
     )
     expect(resolved.vault.entries[0]!.note).toBe('right')
+    expect(resolved.meta.stamps.entries['e1']!.fields.note).toEqual(stamp)
     expect(resolved.meta.conflicts[0]!.resolved).toBe(true)
     expect(resolved.meta.conflicts[0]!.resolvedStamp).toEqual(stamp)
     expect(isDirty(headWithConflict, resolved.meta, resolved.vault)).toBe(true)
@@ -404,10 +337,51 @@ describe('resolveConflict：额外边界', () => {
       fields: { note: stamp },
     })
   })
+
+  it('cloneMeta 对稀疏条目/标签 stamp 记录兜底（缺 present/name 不抛错）', () => {
+    const v = vault([entry()], [tag('t1', 'Work')])
+    const stamp = st(4, 'dev-r')
+    const meta: SyncMetaState = {
+      tombstones: [],
+      conflicts: [conflict({ id: 'c-sparse-stamps', field: 'note' })],
+      stamps: {
+        entries: {
+          e1: { present: st(1, 'dev-a'), fields: { note: st(1, 'dev-a') } },
+          eNoPresent: {
+            fields: { label: st(2, 'x') },
+          } as unknown as SyncMetaState['stamps']['entries'][string],
+        },
+        tags: {
+          t1: { present: st(1, 'dev-a'), name: st(1, 'dev-a') },
+          tNoName: {
+            present: st(3, 'only-present'),
+          } as unknown as SyncMetaState['stamps']['tags'][string],
+          tNoPresent: {
+            name: st(5, 'only-name'),
+          } as unknown as SyncMetaState['stamps']['tags'][string],
+          tEmpty: {} as unknown as SyncMetaState['stamps']['tags'][string],
+        },
+      },
+    }
+    const res = resolveConflict(v, meta, 'c-sparse-stamps', 0, stamp, 9900)
+    expect(res.meta.stamps.entries['eNoPresent']).toEqual({
+      present: stamp,
+      fields: { label: st(2, 'x') },
+    })
+    expect(res.meta.stamps.tags['tNoName']).toEqual({
+      present: st(3, 'only-present'),
+      name: st(3, 'only-present'),
+    })
+    expect(res.meta.stamps.tags['tNoPresent']).toEqual({
+      present: st(5, 'only-name'),
+      name: st(5, 'only-name'),
+    })
+    expect(res.meta.stamps.tags['tEmpty']).toEqual({ present: stamp, name: stamp })
+  })
 })
 
-describe('resolveConflict：删除冲突', () => {
-  it('条目字段冲突选到 null 侧时删除条目并移除 stamp 记录', () => {
+describe('resolveConflict：present 冲突与字段删除', () => {
+  it('条目普通字段冲突选到 null 侧只删除该字段并盖字段戳，不删除整个条目', () => {
     const v = deepFreeze(vault([entry({ note: 'alive' }), entry({ uuid: 'e2', order: 2 })], [tag('t1', 'T')]))
     const c = conflict({
       id: 'c-null',
@@ -420,10 +394,15 @@ describe('resolveConflict：删除冲突', () => {
     const meta = deepFreeze(metaWith(c))
     const stamp = st(8, 'dev-r')
     const { vault: outVault, meta: outMeta } = resolveConflict(v, meta, 'c-null', 1, stamp, 9000)
-    expect(outVault.entries.map((e) => e.uuid)).toEqual(['e2'])
+    expect(outVault.entries.map((e) => e.uuid)).toEqual(['e1', 'e2'])
+    expect('note' in outVault.entries[0]!).toBe(false)
+    expect(outVault.entries[0]!.updatedAt).toBe(9000)
+    expect(outVault.entries[1]).toEqual(v.entries[1])
     expect(outVault.tags).toEqual(v.tags)
     expect(outVault.updatedAt).toBe(9000)
-    expect(outMeta.stamps.entries['e1']).toBeUndefined()
+    expect(outMeta.stamps.entries['e1']!.present).toEqual(st(1, 'dev-a'))
+    expect(outMeta.stamps.entries['e1']!.fields.note).toEqual(stamp)
+    expect(outMeta.stamps.entries['e1']!.fields.label).toEqual(st(1, 'dev-a'))
     expect(outMeta.stamps.entries['e2']).toBeUndefined()
     expect(outMeta.stamps.tags['t1']).toEqual(meta.stamps.tags['t1'])
     expect(outMeta.conflicts[0]!.resolved).toBe(true)
@@ -431,50 +410,141 @@ describe('resolveConflict：删除冲突', () => {
     expect(outMeta.tombstones).toEqual(meta.tombstones)
   })
 
-  it('field=present 冲突无论选择哪一侧均删除目标条目（按 brief 条件）', () => {
+  it('field=present 冲突选非空侧保留/恢复实体并全字段盖戳，选 null 侧删除条目', () => {
     const alive = entry({ note: 'alive' })
-    for (const pick of [0, 1] as const) {
-      const v = vault([alive, entry({ uuid: 'e2', order: 2 })], [tag('t1', 'T')])
-      const c = conflict({
-        id: 'c-present',
+    const stamp = st(8, 'dev-r')
+    const makePresentConflict = (id: string, entity: OtpEntry) =>
+      conflict({
+        id,
         field: 'present',
-        base: alive,
+        base: entity,
         sides: [
-          { value: alive, stamp: st(2, 'dev-b') },
+          { value: entity, stamp: st(2, 'dev-b') },
           { value: null, stamp: st(1, 'dev-a') },
         ],
       })
-      const meta = metaWith(c)
-      const stamp = st(8, 'dev-r')
-      const { vault: outVault, meta: outMeta } = resolveConflict(v, meta, 'c-present', pick, stamp, 9100)
-      expect(outVault.entries.map((e) => e.uuid)).toEqual(['e2'])
-      expect(outVault.updatedAt).toBe(9100)
-      expect(outMeta.stamps.entries['e1']).toBeUndefined()
-      expect(outMeta.conflicts[0]!.resolved).toBe(true)
+
+    // 选非空侧：目标已存在 → 保留/替换为 side.value 实体，移除目标墓碑并全字段盖戳
+    const vHave = vault([alive, entry({ uuid: 'e2', order: 2 })], [tag('t1', 'T')])
+    const metaHave = metaWith(makePresentConflict('c-present-keep', alive), {
+      tombstones: [
+        { kind: 'entry', id: 'e1', stamp: st(1, 'old') },
+        { kind: 'tag', id: 'gone', stamp: st(1, 'old') },
+      ],
+    })
+    const kept = resolveConflict(vHave, metaHave, 'c-present-keep', 0, stamp, 9100)
+    expect(kept.vault.entries.map((e) => e.uuid)).toEqual(['e1', 'e2'])
+    expect(kept.vault.entries[0]).toEqual({ ...alive, updatedAt: 9100 })
+    expect(kept.vault.entries[0]).not.toBe(alive)
+    expect(kept.vault.updatedAt).toBe(9100)
+    expect(kept.meta.tombstones).toEqual([{ kind: 'tag', id: 'gone', stamp: st(1, 'old') }])
+    expect(kept.meta.stamps.entries['e1']!.present).toEqual(stamp)
+    for (const f of Object.keys(kept.meta.stamps.entries['e1']!.fields)) {
+      expect(kept.meta.stamps.entries['e1']!.fields[f as keyof typeof kept.meta.stamps.entries['e1']['fields']]).toEqual(stamp)
     }
+    expect(kept.meta.stamps.entries['e1']!.fields.note).toEqual(stamp)
+    expect(kept.meta.stamps.entries['e2']).toBeUndefined()
+    expect(kept.meta.stamps.tags['t1']).toEqual(metaHave.stamps.tags['t1'])
+    expect(kept.meta.conflicts[0]!.resolved).toBe(true)
+    expect(kept.meta.conflicts[0]!.resolvedStamp).toEqual(stamp)
+
+    // 选非空侧：目标缺失 → 从 side.value 恢复实体（深拷贝）并全字段盖戳
+    const vMissing = vault([entry({ uuid: 'e2', order: 2 })], [tag('t1', 'T')])
+    const metaMissing = metaWith(makePresentConflict('c-present-restore', alive), {
+      tombstones: [{ kind: 'entry', id: 'e1', stamp: st(1, 'old') }],
+    })
+    const restored = resolveConflict(vMissing, metaMissing, 'c-present-restore', 0, stamp, 9150)
+    expect(restored.vault.entries.map((e) => e.uuid)).toEqual(['e2', 'e1'])
+    expect(restored.vault.entries[1]).toEqual({ ...alive, updatedAt: 9150 })
+    expect(restored.vault.entries[1]).not.toBe(alive)
+    expect(restored.vault.updatedAt).toBe(9150)
+    expect(restored.meta.tombstones).toEqual([])
+    expect(restored.meta.stamps.entries['e1']!.present).toEqual(stamp)
+    expect(restored.meta.stamps.entries['e1']!.fields.note).toEqual(stamp)
+    expect(restored.meta.stamps.entries['e1']!.fields.tagIds).toEqual(stamp)
+    expect(restored.meta.conflicts[0]!.resolved).toBe(true)
+
+    // 选 null 侧：删除整个条目并移除 stamp 记录，保留其它墓碑
+    const deleted = resolveConflict(vHave, metaHave, 'c-present-keep', 1, stamp, 9200)
+    expect(deleted.vault.entries.map((e) => e.uuid)).toEqual(['e2'])
+    expect(deleted.vault.tags).toEqual(vHave.tags)
+    expect(deleted.vault.updatedAt).toBe(9200)
+    expect(deleted.meta.stamps.entries['e1']).toBeUndefined()
+    expect(deleted.meta.stamps.tags['t1']).toEqual(metaHave.stamps.tags['t1'])
+    expect(deleted.meta.tombstones).toEqual(metaHave.tombstones)
+    expect(deleted.meta.conflicts[0]!.resolved).toBe(true)
   })
 
-  it('标签删除冲突移除标签与 stamp 记录，vault.updatedAt 更新', () => {
-    for (const field of ['present', 'name'] as const) {
-      const v = vault([entry()], [tag('t1', 'Work'), tag('t2', 'Keep')])
-      const c = conflict({
-        id: 'c-tag-del',
-        kind: 'tag',
-        targetId: 't1',
-        field,
-        sides: [
-          { value: field === 'present' ? { id: 't1', name: 'Work' } : 'Work', stamp: st(1, 'dev-a') },
-          { value: null, stamp: st(2, 'dev-b') },
-        ],
-      })
-      const meta = metaWith(c)
-      const res = resolveConflict(v, meta, 'c-tag-del', 1, st(6, 'dev-r'), 9200)
-      expect(res.vault.tags).toEqual([tag('t2', 'Keep')])
-      expect(res.vault.entries).toEqual(v.entries)
-      expect(res.vault.updatedAt).toBe(9200)
-      expect(res.meta.stamps.tags['t1']).toBeUndefined()
-      expect(res.meta.conflicts[0]!.resolved).toBe(true)
-    }
+  it('标签 present 冲突选非空侧保留/恢复标签并盖戳，选 null 侧删除标签', () => {
+    const stamp = st(8, 'dev-r')
+    const sideTag = tag('t1', 'FromSide')
+    const c = conflict({
+      id: 'c-tag-present',
+      kind: 'tag',
+      targetId: 't1',
+      field: 'present',
+      base: sideTag,
+      sides: [
+        { value: sideTag, stamp: st(2, 'dev-b') },
+        { value: null, stamp: st(1, 'dev-a') },
+      ],
+    })
+    const vExisting = vault([entry()], [tag('t1', 'Old'), tag('t2', 'Keep')])
+    const metaExisting = metaWith(c, {
+      tombstones: [
+        { kind: 'tag', id: 't1', stamp: st(1, 'old') },
+        { kind: 'entry', id: 'gone', stamp: st(1, 'old') },
+      ],
+    })
+    const kept = resolveConflict(vExisting, metaExisting, 'c-tag-present', 0, stamp, 9400)
+    expect(kept.vault.tags).toEqual([tag('t1', 'FromSide'), tag('t2', 'Keep')])
+    expect('updatedAt' in kept.vault.tags[0]!).toBe(false)
+    expect(kept.vault.updatedAt).toBe(9400)
+    expect(kept.meta.stamps.tags['t1']).toEqual({ present: stamp, name: stamp })
+    expect(kept.meta.tombstones).toEqual([{ kind: 'entry', id: 'gone', stamp: st(1, 'old') }])
+    expect(kept.meta.conflicts[0]!.resolved).toBe(true)
+
+    const vMissing = vault([entry()], [tag('t2', 'Keep')])
+    const metaMissing = metaWith(c, {
+      tombstones: [],
+      stamps: { entries: {}, tags: {} },
+    })
+    const restored = resolveConflict(vMissing, metaMissing, 'c-tag-present', 0, stamp, 9500)
+    expect(restored.vault.tags).toEqual([tag('t2', 'Keep'), tag('t1', 'FromSide')])
+    expect(restored.vault.updatedAt).toBe(9500)
+    expect(restored.meta.stamps.tags['t1']).toEqual({ present: stamp, name: stamp })
+    expect(restored.meta.conflicts[0]!.resolved).toBe(true)
+
+    const deleted = resolveConflict(vExisting, metaExisting, 'c-tag-present', 1, stamp, 9600)
+    expect(deleted.vault.tags).toEqual([tag('t2', 'Keep')])
+    expect(deleted.vault.entries).toEqual(vExisting.entries)
+    expect(deleted.vault.updatedAt).toBe(9600)
+    expect(deleted.meta.stamps.tags['t1']).toBeUndefined()
+  })
+
+  it('标签普通字段 name 冲突选 null 侧只删除 name 字段并盖 name 戳，不删除标签', () => {
+    const v = vault([entry()], [tag('t1', 'Work'), tag('t2', 'Keep')])
+    const c = conflict({
+      id: 'c-tag-null-name',
+      kind: 'tag',
+      targetId: 't1',
+      field: 'name',
+      sides: [
+        { value: 'Work', stamp: st(1, 'dev-a') },
+        { value: null, stamp: st(2, 'dev-b') },
+      ],
+    })
+    const meta = metaWith(c)
+    const stamp = st(7, 'dev-r')
+    const res = resolveConflict(v, meta, 'c-tag-null-name', 1, stamp, 9700)
+    expect(res.vault.tags).toEqual([{ id: 't1' }, tag('t2', 'Keep')])
+    expect('name' in res.vault.tags[0]!).toBe(false)
+    expect('updatedAt' in res.vault.tags[0]!).toBe(false)
+    expect(res.vault.entries).toEqual(v.entries)
+    expect(res.vault.updatedAt).toBe(9700)
+    expect(res.meta.stamps.tags['t1']).toEqual({ present: st(1, 'dev-a'), name: stamp })
+    expect(res.meta.conflicts[0]!.resolved).toBe(true)
+    expect(res.meta.conflicts[0]!.resolvedStamp).toEqual(stamp)
   })
 
   it('删除目标不存在时不抛错，仍刷新 vault.updatedAt 与冲突状态', () => {
@@ -489,9 +559,9 @@ describe('resolveConflict：删除冲突', () => {
         tags: { t1: { present: st(1), name: st(1) } },
       },
     }
-    const res = resolveConflict(v, meta, 'c-del-missing', 0, st(3, 'r'), 9300)
+    const res = resolveConflict(v, meta, 'c-del-missing', 0, st(3, 'r'), 9800)
     expect(res.vault.entries.map((e) => e.uuid)).toEqual(['e2'])
-    expect(res.vault.updatedAt).toBe(9300)
+    expect(res.vault.updatedAt).toBe(9800)
     expect(res.meta.conflicts[0]!.resolved).toBe(true)
   })
 })
