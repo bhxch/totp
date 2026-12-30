@@ -11,10 +11,7 @@ import type { WebdavCred } from '../../../src/cloud/backend'
 import { resolveSyncRoot } from '../../../src/cloud/syncStore'
 import { createWebdavSyncStore } from '../../../src/cloud/syncStores/webdavSyncStore'
 import { canonicalJson } from '../../../src/cloud/canonical'
-import {
-  DEFAULT_KDF_PROFILE,
-  type KdfProfile,
-} from '../../../src/crypto/kdfProfile'
+import type { KdfProfile } from '../../../src/crypto/kdfProfile'
 import { runVersionedSync, type VersionedSyncResult, type VersionedSyncSourceOpts } from '../../../src/sync/versioned/engine'
 import { MemorySyncLease } from '../../../src/sync/versioned/lease'
 import {
@@ -183,9 +180,11 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
     const makeStore = (): SyncStore => createWebdavSyncStore({ ...cred, serverUrl: server.url() })
     let store = makeStore()
 
-    if (peerOpts.vault) {
-      storage.set(VAULT_KEY, JSON.stringify(peerOpts.vault))
-    }
+    // 初始 vault 写入可能是异步适配器：记录 ready promise，所有 peer 操作前先 await，避免竞态。
+    const ready: Promise<void> =
+      peerOpts.vault !== undefined
+        ? storage.set(VAULT_KEY, JSON.stringify(peerOpts.vault))
+        : Promise.resolve()
 
     const peer: SyncPeer = {
       name,
@@ -203,16 +202,19 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
       newId,
       vaultTransform: peerOpts.vaultTransform,
       async readVaultJson() {
+        await ready
         const raw = await storage.get(VAULT_KEY)
         return raw ?? JSON.stringify(createVault())
       },
       async writeVaultJson(json: string) {
+        await ready
         await storage.set(VAULT_KEY, json)
       },
       async readVault() {
         return JSON.parse(await peer.readVaultJson()) as Vault
       },
       async writeVault(vault: Vault) {
+        await ready
         await storage.set(VAULT_KEY, JSON.stringify(vault))
       },
       async edit(fn) {
@@ -221,9 +223,11 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
         await peer.writeVault(next)
       },
       async readState() {
+        await ready
         return loadVersionedSyncState(storage, peerSourceId)
       },
       async writeState(state: VersionedSyncState) {
+        await ready
         await saveVersionedSyncState(storage, peerSourceId, state)
       },
       async editState(fn) {
@@ -232,6 +236,7 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
         await peer.writeState(next)
       },
       async sync(overrides: SyncCallOverrides = {}) {
+        await ready
         const sid = overrides.sourceId ?? peer.sourceId
         const defaults: VersionedSyncSourceOpts = {
           sourceId: sid,
@@ -257,6 +262,7 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
         return runVersionedSync({ ...defaults, ...overrides })
       },
       async restart() {
+        await ready
         store = makeStore()
       },
       makeStore,

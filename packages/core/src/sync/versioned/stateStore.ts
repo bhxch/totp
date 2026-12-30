@@ -51,6 +51,9 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
     }
   }
 
+  // localHead 与 headDoc 必须一致：不一致视为损坏状态（load 回落空状态，不静默接受错配基线）
+  if (localHead !== (headDoc ? headDoc.id : null)) return null
+
   const rawMeta = x.workingMeta === undefined ? emptyMeta() : x.workingMeta
   let workingMeta: SyncMetaState
   try {

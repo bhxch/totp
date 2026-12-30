@@ -2,7 +2,8 @@
 // Task 7：引擎单端基础（B-01..B-08）、租约、错误零破坏、快进/应用失败与孤儿保护（G-08）。
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OtpEntry, Tag, Vault } from '../../src/model'
-import type { SyncLease, SyncLeaseHandle, SyncStore } from '../../src/sync/versioned/types'
+import type { SyncLease, SyncLeaseHandle, SyncStore, VersionedSyncState } from '../../src/sync/versioned/types'
+import type { StorageAdapter } from '../../src/storage/adapter'
 import { snapshotFromVault } from '../../src/sync/versioned/stamps'
 import { decodeRevisionDoc, encodeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
 import { docMeta } from '../../src/sync/versioned/localCommit'
@@ -21,7 +22,6 @@ import {
   edit,
   sync,
   converged,
-  drain,
   type SyncEnv,
 } from './helpers/syncFixture'
 import { expectZeroWrite, putCounts } from './helpers/webdavAssertions'
@@ -120,6 +120,31 @@ describe('withSyncLease / MemorySyncLease', () => {
     }
     await expect(withSyncLease(throwing, 'x', async () => 'value')).resolves.toEqual({ acquired: true, value: 'value' })
     await expect(withSyncLease(throwing, 'x', async () => { throw new Error('fn boom') })).rejects.toThrow('fn boom')
+  })
+})
+
+describe('夹具：异步 storage 初始 vault 写入不竞态', () => {
+  it('addPeer({vault}) 对延迟 set 的适配器在首次同步前完成写入', async () => {
+    const env = await makeEnv()
+    const base = createMemoryStorage()
+    let setCalls = 0
+    const delayed: StorageAdapter = {
+      get: async (k) => {
+        await Promise.resolve()
+        return base.get(k)
+      },
+      set: async (k, v) => {
+        setCalls++
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        await base.set(k, v)
+      },
+      delete: (k) => base.delete(k),
+    }
+    const a = env.addPeer('a', { storage: delayed, vault: mkVault([mkEntry('x1')]) })
+    const res = await sync(a)
+    expect(res.action).toBe('uploaded')
+    expect(findEntry(await a.readVault(), 'x1').uuid).toBe('x1')
+    expect(setCalls).toBeGreaterThan(0)
   })
 })
 
@@ -517,6 +542,84 @@ describe('租约 busy 与错误零破坏', () => {
     expect(await converged([a, b])).toBe(true)
   })
 
+  it('脏本地 + 远端损坏修订 / 错误口令：零 PUT/DELETE，本地状态与 vault 不变', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const b = env.addPeer('b')
+    await a.writeVault(mkVault([mkEntry('x1', { note: 'base' })]))
+    await sync(a)
+    await sync(b)
+    await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
+    const rb = await sync(b)
+    if (rb.action === 'busy') throw new Error('unexpected busy')
+    const bHead = rb.newRevisionId!
+    // A 本地有未发布改动（dirty），但尚未同步
+    await edit(a, (v) => { findEntry(v, 'x1').note = 'local-edit'; v.updatedAt = 2002 })
+    const stateBefore = await a.readState()
+    const vaultBefore = await a.readVaultJson()
+    expect(stateBefore.localHead).toBe(stateBefore.headDoc!.id)
+
+    const snap = env.server.snapshot()
+    env.server.corruptObject(`${env.root}/revisions/${bHead}.rev`, (d) => {
+      d[0] = d[0]! ^ 0xff
+      return d
+    })
+    let mark = env.server.mark()
+    await expect(sync(a)).rejects.toThrow()
+    expectZeroWrite(env.server, mark)
+    expect(await a.readState()).toEqual(stateBefore)
+    expect(await a.readVaultJson()).toBe(vaultBefore)
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(stateBefore.localHead)
+    expect(env.server.readObject(`${env.root}/revisions/${bHead}.rev`)).not.toBeNull()
+    env.server.restore(snap)
+
+    // 损坏修复后换错误口令：同样零写、本地改动保留
+    mark = env.server.mark()
+    await expect(a.sync({ password: '错误口令' })).rejects.toThrow()
+    expectZeroWrite(env.server, mark)
+    expect(await a.readState()).toEqual(stateBefore)
+    expect(await a.readVaultJson()).toBe(vaultBefore)
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(stateBefore.localHead)
+
+    // 正常口令重试：脏本地改动与远端改动都保留并收敛
+    const ok = await sync(a)
+    expect(ok.action).toBe('merged')
+    await sync(b)
+    expect(await converged([a, b])).toBe(true)
+    const va = await a.readVault()
+    expect(findEntry(va, 'x1').note).toBe('local-edit')
+    expect(findEntry(va, 'y1').order).toBe(1)
+  })
+
+  it('mode:pull / legacy 未实现时显式抛错，不静默走 apply 且零云请求', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(mkVault([mkEntry('x1')]))
+    const mark = env.server.mark()
+    await expect(a.sync({ mode: 'pull' })).rejects.toThrow('pull 模式尚未实现')
+    await expect(a.sync({ legacy: { load: async () => null } })).rejects.toThrow('旧格式导入尚未实现')
+    expect(env.server.since(mark)).toEqual([])
+    expect((await a.readState()).localHead).toBeNull()
+    expect((await a.sync()).action).toBe('uploaded')
+  })
+
+  it('localHead 与 headDoc 不一致：按损坏状态抛错、零云请求、状态与 vault 不变', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(mkVault([mkEntry('x1')]))
+    const stateBefore = await a.readState()
+    const vaultBefore = await a.readVaultJson()
+    const mark = env.server.mark()
+    await expect(
+      a.sync({
+        loadState: async () => ({ ...emptyVersionedSyncState(), localHead: 'ghost-head' }),
+      }),
+    ).rejects.toThrow('版本化同步状态损坏：localHead 与 headDoc 不一致')
+    expect(env.server.since(mark)).toEqual([])
+    expect(await a.readState()).toEqual(stateBefore)
+    expect(await a.readVaultJson()).toBe(vaultBefore)
+  })
+
   it('修订上传回读不一致（字节翻转/长度不符/回读缺失）：抛错且不写 ref、状态不前移，重试成功', async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
@@ -568,7 +671,8 @@ describe('租约 busy 与错误零破坏', () => {
     const wrapped: SyncStore = {
       list: async (p) => {
         const keys = await a.store.list(p)
-        return keys.length > 0 ? ['refs/vanished.json', keys[0]!, ...keys] : ['refs/vanished.json']
+        const vanished = ['refs/vanished.json', 'refs/vanished.json']
+        return keys.length > 0 ? [...vanished, keys[0]!, ...keys] : vanished
       },
       get: (k) => a.store.get(k),
       put: (k, d) => a.store.put(k, d),
@@ -595,17 +699,18 @@ describe('租约 busy 与错误零破坏', () => {
     }
     await storage.set(VAULT_KEY, JSON.stringify(mkVault([mkEntry('x1')])))
     const before = Date.now()
-    const result = await runVersionedSync({
+    const makeOpts = () => ({
       sourceId: 's1',
       store,
       lease,
       password: 'pw',
       deviceId: 'dev-direct',
       loadState: () => loadVersionedSyncState(storage, 's1'),
-      saveState: (st) => saveVersionedSyncState(storage, 's1', st),
+      saveState: (st: VersionedSyncState) => saveVersionedSyncState(storage, 's1', st),
       loadVaultJson: async () => (await storage.get(VAULT_KEY))!,
-      applyVaultJson: async (json) => { await storage.set(VAULT_KEY, json) },
+      applyVaultJson: async (json: string) => { await storage.set(VAULT_KEY, json) },
     })
+    const result = await runVersionedSync(makeOpts())
     expect(result.action).toBe('uploaded')
     if (result.action === 'busy') throw new Error('unexpected busy')
     const headId = result.newRevisionId!
@@ -619,6 +724,9 @@ describe('租约 busy 与错误零破坏', () => {
     const ref = parseRef(objects.get('refs/dev-direct.json')!)!
     expect(ref.head).toBe(headId)
     expect(ref.updatedAt).toBeGreaterThanOrEqual(before)
+    // 稳定态再同步：list 返回重复 key 亦安全，判定 in-sync
+    const again = await runVersionedSync(makeOpts())
+    expect(again.action).toBe('in-sync')
     // 默认 lease key 为 sourceId：仍被占用时返回 busy
     const held = await lease.acquire('s1')
     expect(await runVersionedSync({
@@ -764,9 +872,18 @@ describe('无效 ref、孤儿修订与错误隔离', () => {
     expect(rb.action).toBe('uploaded')
     if (rb.action === 'busy') throw new Error('unexpected busy')
     expect(warn).toHaveBeenCalled()
-    // 无效 ref 对象保留
+    const warnTexts = warn.mock.calls.map((args) => args.map(String).join(' '))
+    expect(warnTexts.some((m) => m.includes('weird.txt'))).toBe(true) // 畸形 key 告警
+    expect(warnTexts.some((m) => m.includes('sub/nested.json'))).toBe(true)
+    expect(warnTexts.some((m) => m.includes('bad.json'))).toBe(true) // 解析失败告警
+    expect(warnTexts.some((m) => m.includes('ghost.json'))).toBe(true) // 缺失目标告警
+    // 无效 ref 对象保留（不删除/不覆盖）
     expect(env.server.readObject(`${env.root}/refs/ghost.json`)).not.toBeNull()
     expect(env.server.readObject(`${env.root}/refs/bad.json`)).not.toBeNull()
+    expect(env.server.readObject(`${env.root}/refs/weird.txt`)).not.toBeNull()
+    expect(env.server.readObject(`${env.root}/refs/sub/nested.json`)).not.toBeNull()
+    // 畸形 key 不发 GET
+    expect(env.server.log.some((e) => e.method === 'GET' && (e.path.endsWith('/refs/weird.txt') || e.path.endsWith('/refs/sub/nested.json')))).toBe(false)
     // A 快进 B 的合法头（忽略无效 ref）
     const ra = await sync(a)
     expect(ra.action).toBe('downloaded')

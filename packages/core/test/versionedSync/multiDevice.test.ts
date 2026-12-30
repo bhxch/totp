@@ -75,18 +75,20 @@ async function setupPeers(
   return { env, peers }
 }
 
-/** 注入 refs 列表 PROPFIND 500：local commit 已上传/保存，随后 list refs 失败（用于产生互不可见的独立头）。 */
-async function publishWithListFailure(
+/** 独立发布一个本地头：本次 list refs 暂时隐藏其他 peer 的 ref，使本端只看到自己的旧头（不合并他人）。 */
+async function syncIsolated(
   env: SyncEnv,
   peer: SyncPeer,
-  overrides?: { newId?: () => string },
-): Promise<void> {
-  const rule = env.server.control.inject({
-    match: { method: 'PROPFIND', path: /\/refs$/, client: peer.name },
-    action: { type: 'status', status: 500 },
-  })
-  await expect(peer.sync(overrides)).rejects.toThrow()
-  rule.dispose()
+  overrides?: Parameters<SyncPeer['sync']>[0],
+): Promise<Awaited<ReturnType<SyncPeer['sync']>>> {
+  for (const other of env.peers) {
+    if (other !== peer) env.server.hideFromList(`${env.root}/refs/${other.deviceId}.json`, 1)
+  }
+  try {
+    return await peer.sync(overrides)
+  } finally {
+    env.server.clearHidden()
+  }
 }
 
 describe('D-01 三方离线改不同条目/字段', () => {
@@ -191,23 +193,34 @@ describe('D-02 三方含冲突/删改/标签：同步顺序无关且三方收敛
     await runSequential('a')
     await runSequential('c')
 
-    // 并发：barrier 等三端都完成本地提交/写 ref 并到达 refs 列表请求后一起放行
+    // 并发：第一轮 barrier(afterRead) 确保三端都在本地提交前读到旧 refs → 各自独立发布头；
+    // 第二轮 barrier(afterRead) 让三端同时读到三头并各自合并出等价合并修订，再排空去重
     {
       const { env, peers } = await setupPeers(base, ['a', 'b', 'c'])
       const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
       await edit(a, editA)
       await edit(b, editB)
       await edit(c, editC)
-      const barrier = env.server.control.barrier({
+      const barrier1 = env.server.control.barrier({
         match: { method: 'PROPFIND', path: /\/refs$/ },
         count: 3,
+        phase: 'afterRead',
       })
-      await Promise.all([sync(a), sync(b), sync(c)])
+      const round1 = await Promise.all([sync(a), sync(b), sync(c)])
+      barrier1.dispose()
+      expect(round1.every((r) => r.action === 'uploaded')).toBe(true)
+      const barrier2 = env.server.control.barrier({
+        match: { method: 'PROPFIND', path: /\/refs$/ },
+        count: 3,
+        phase: 'afterRead',
+      })
+      const round2 = await Promise.all([sync(a), sync(b), sync(c)])
+      barrier2.dispose()
+      expect(round2.every((r) => r.action === 'merged')).toBe(true)
       await drain([a, b, c])
       expect(await converged([a, b, c])).toBe(true)
       const snap = await convergenceSnapshot(a)
       snapshots.push({ vault: snap.vault, meta: snap.meta })
-      barrier.dispose()
     }
     expect(snapshots[1]).toEqual(snapshots[0])
     expect(snapshots[2]).toEqual(snapshots[0])
@@ -232,25 +245,25 @@ describe('D-03 三方并发改同字段为不同值（logicalTime 依次不同�
       const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
       // 私有链把各端头逻辑时钟分别推高：A→A1(LT2)，B→B2(LT3)，C→C3(LT4)
       await edit(a, (v) => { findEntry(v, 'ua').note = 'a1'; v.updatedAt = 2001 })
-      await publishWithListFailure(env, a)
+      await syncIsolated(env, a)
       await edit(b, (v) => { findEntry(v, 'ub').note = 'b1'; v.updatedAt = 2001 })
-      await publishWithListFailure(env, b)
+      await syncIsolated(env, b)
       await edit(b, (v) => { findEntry(v, 'ub').note = 'b2'; v.updatedAt = 2002 })
-      await publishWithListFailure(env, b)
+      await syncIsolated(env, b)
       await edit(c, (v) => { findEntry(v, 'uc').note = 'c1'; v.updatedAt = 2001 })
-      await publishWithListFailure(env, c)
+      await syncIsolated(env, c)
       await edit(c, (v) => { findEntry(v, 'uc').note = 'c2'; v.updatedAt = 2002 })
-      await publishWithListFailure(env, c)
+      await syncIsolated(env, c)
       await edit(c, (v) => { findEntry(v, 'uc').note = 'c3'; v.updatedAt = 2003 })
-      await publishWithListFailure(env, c)
+      await syncIsolated(env, c)
 
       // 各端再改 X.note：stamp 依次 (LT3,dev-a) / (LT4,dev-b) / (LT5,dev-c)，基线均为 R 的 'base'
       await edit(a, (v) => { findEntry(v, 'x1').note = 'vA'; v.updatedAt = 2010 })
-      await publishWithListFailure(env, a)
+      await syncIsolated(env, a)
       await edit(b, (v) => { findEntry(v, 'x1').note = 'vB'; v.updatedAt = 2020 })
-      await publishWithListFailure(env, b)
+      await syncIsolated(env, b)
       await edit(c, (v) => { findEntry(v, 'x1').note = 'vC'; v.updatedAt = 2030 })
-      await publishWithListFailure(env, c)
+      await syncIsolated(env, c)
 
       // 三端头均已发布；按指定顺序开始正常同步并排空
       const order = { a, b, c }
@@ -427,10 +440,10 @@ describe('D-06 三端各自新头时仅同步 A：合并修订父集与代数正
     const rootId = (await a.readState()).localHead!
 
     await edit(b, (v) => { v.entries.push(mkEntry('b1', { order: 1 })); v.updatedAt = 2001 })
-    await publishWithListFailure(env, b)
+    await syncIsolated(env, b)
     const headB = (await b.readState()).localHead!
     await edit(c, (v) => { v.entries.push(mkEntry('c1', { order: 2 })); v.updatedAt = 2002 })
-    await publishWithListFailure(env, c)
+    await syncIsolated(env, c)
     const headC = (await c.readState()).localHead!
 
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 3 })); v.updatedAt = 2003 })
@@ -499,7 +512,6 @@ describe('D-07 历史清理后缺失祖先：降级合并不失败、墓碑生�
       v.updatedAt = 2004
     })
     const ra = await sync(a)
-    const gdbg = await env.loadGraph()
     expect(ra.action).toBe('merged')
     if (ra.action === 'busy') throw new Error('unexpected busy')
     expect(ra.applied).toBe(true)
@@ -544,11 +556,11 @@ describe('补充：新空实例首次同步并入多个独立远端头（无本�
     const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
     await edit(a, (v) => { v.entries.push(mkEntry('x1', { order: 1 })); v.updatedAt = 2001 })
     // 令 A 的本地提交修订 id 恰为 pending-merge-0，迫使新实例 fold 时临时节点避让
-    await publishWithListFailure(env, a, { newId: () => 'pending-merge-0' })
+    await syncIsolated(env, a, { newId: () => 'pending-merge-0' })
     await edit(b, (v) => { v.entries.push(mkEntry('x2', { order: 2 })); v.updatedAt = 2002 })
-    await publishWithListFailure(env, b)
+    await syncIsolated(env, b)
     await edit(c, (v) => { v.entries.push(mkEntry('x3', { order: 3 })); v.updatedAt = 2003 })
-    await publishWithListFailure(env, c)
+    await syncIsolated(env, c)
     const headA = (await a.readState()).localHead!
     const headB = (await b.readState()).localHead!
     const headC = (await c.readState()).localHead!

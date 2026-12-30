@@ -134,14 +134,8 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       legacyImportedHash: null,
       pendingPublish: false,
     })
-    expect(await loadVersionedSyncState(adapter, 'old2')).toEqual({
-      format: 1,
-      localHead: 'r1',
-      headDoc: null,
-      workingMeta: emptyMeta(),
-      legacyImportedHash: null,
-      pendingPublish: false,
-    })
+    // old2：localHead 非空但 headDoc 缺失 → 错配按损坏状态回落空状态
+    expect(await loadVersionedSyncState(adapter, 'old2')).toEqual(emptyVersionedSyncState())
     expect(await loadVersionedSyncState(adapter, 'old3')).toEqual(emptyVersionedSyncState())
   })
 
@@ -244,6 +238,10 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       { ...good, localHead: '' },
       { ...good, localHead: 5 },
       { ...good, headDoc: { format: 1 } },
+      // localHead 与 headDoc 不一致视为损坏状态
+      { ...good, localHead: 'r2' },
+      { ...good, headDoc: null },
+      { ...good, localHead: null },
       { ...good, workingMeta: null },
       { ...good, workingMeta: { tombstones: 'x', conflicts: [], stamps: { entries: {}, tags: {} } } },
       { ...good, workingMeta: { tombstones: [], conflicts: [], stamps: null } },
@@ -259,6 +257,22 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
     for (let i = 0; i < badStates.length; i++) {
       expect(await loadVersionedSyncState(adapter, `bad${i}`)).toEqual(emptyVersionedSyncState())
     }
+  })
+
+  it('localHead 与 headDoc 不一致（单向/双向错配）按损坏状态回落空状态', async () => {
+    const adapter = createMemoryStorage()
+    const doc = makeDoc({ id: 'r1' })
+    await adapter.set(
+      VERSIONED_SYNC_STATE_KEY,
+      JSON.stringify({
+        a: makeState({ localHead: 'r2', headDoc: doc }),
+        b: makeState({ localHead: null, headDoc: doc }),
+        c: makeState({ localHead: 'r1', headDoc: null }),
+      }),
+    )
+    expect(await loadVersionedSyncState(adapter, 'a')).toEqual(emptyVersionedSyncState())
+    expect(await loadVersionedSyncState(adapter, 'b')).toEqual(emptyVersionedSyncState())
+    expect(await loadVersionedSyncState(adapter, 'c')).toEqual(emptyVersionedSyncState())
   })
 
   it('save 保留其它源（含非法条目），仅替换当前源', async () => {
@@ -277,24 +291,25 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
 
   it('save 时旧包损坏/非对象/unseal 失败/get 抛错 → 从空重建并写入当前源', async () => {
     const plain = createMemoryStorage()
+    const s9 = makeState({ localHead: 'r9', headDoc: makeDoc({ id: 'r9' }) })
     for (const raw of ['{corrupted', '[]']) {
       await plain.set(VERSIONED_SYNC_STATE_KEY, raw)
-      await saveVersionedSyncState(plain, 's1', makeState({ localHead: 'r9' }))
-      expect(await loadVersionedSyncState(plain, 's1')).toEqual(makeState({ localHead: 'r9' }))
+      await saveVersionedSyncState(plain, 's1', s9)
+      expect(await loadVersionedSyncState(plain, 's1')).toEqual(s9)
     }
 
     const { seal } = makeSeal()
     const sealed = createMemoryStorage()
     await sealed.set(VERSIONED_SYNC_STATE_KEY, 'ENC[old]')
     const badSeal = { ...seal, unseal: async () => { throw new Error('no') } }
-    const s2 = makeState({ localHead: 'r2' })
+    const s2 = makeState({ localHead: 'r2', headDoc: makeDoc({ id: 'r2' }) })
     await saveVersionedSyncState(sealed, 's2', s2, badSeal)
     // 保存时用正常 seal 无法解开旧 raw 会被重置，再写密文；此处仅验证写入成功且可解
     const { seal: seal2 } = makeSeal()
     await saveVersionedSyncState(sealed, 's3', s2, seal2)
     expect(await loadVersionedSyncState(sealed, 's3', seal2)).toEqual(s2)
 
-    const s4 = makeState({ localHead: 'r4' })
+    const s4 = makeState({ localHead: 'r4', headDoc: makeDoc({ id: 'r4' }) })
     let stored: string | null = null
     const io = {
       get: async () => {

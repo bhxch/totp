@@ -1,5 +1,5 @@
 // packages/core/src/sync/versioned/engine.ts
-// Task 7：版本化同步引擎主路径（apply 模式：本地提交 / 快进 / 合并 / 等价去重 / 应用落地）
+// Task 7：版本化同步引擎主路径（apply 模式：解码预检 / 本地提交 / 快进 / 合并 / 等价去重 / 应用落地）
 import { canonicalJson } from '../../cloud/canonical'
 import { DEFAULT_KDF_PROFILE, type KdfProfile } from '../../crypto/kdfProfile'
 import type { Vault } from '../../model'
@@ -105,6 +105,9 @@ async function putRevisionVerified(store: SyncStore, key: string, bytes: Uint8Ar
 }
 
 export async function runVersionedSync(opts: VersionedSyncSourceOpts): Promise<VersionedSyncResult> {
+  const mode = opts.mode ?? 'apply'
+  if (mode !== 'apply') throw new Error('版本化同步 pull 模式尚未实现')
+  if (opts.legacy !== undefined) throw new Error('版本化同步旧格式导入尚未实现')
   const leased = await withSyncLease(opts.lease, opts.sourceId, () => runVersionedSyncLocked(opts))
   if (!leased.acquired) return { action: 'busy' }
   return leased.value
@@ -116,32 +119,24 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
   const profile = opts.profile ?? DEFAULT_KDF_PROFILE
 
   const initialState = await opts.loadState()
+  const expectedLocalHead = initialState.headDoc ? initialState.headDoc.id : null
+  if (initialState.localHead !== expectedLocalHead) {
+    throw new Error('版本化同步状态损坏：localHead 与 headDoc 不一致')
+  }
   const vault = JSON.parse(await opts.loadVaultJson()) as Vault
   const dirty = isDirty(initialState.headDoc, initialState.workingMeta, vault)
 
-  // ---- 1. 本地提交（脏判定成立时）：写修订→回读校验→写本端 ref→更新并保存本地状态 ----
-  let state = initialState
-  let headDoc: RevisionDoc | null = initialState.headDoc
-  let newRevisionId: string | undefined
-  let localCommit = false
+  // ---- 1. 解码预检：脏判定成立时先在内存构建本地提交文档（暂不写盘/写云） ----
+  let pendingLocalDoc: RevisionDoc | null = null
   if (dirty) {
-    const createdAt = now()
-    const doc = buildLocalDoc({
+    pendingLocalDoc = buildLocalDoc({
       id: newId(),
-      createdAt,
+      createdAt: now(),
       deviceId: opts.deviceId,
       headDoc: initialState.headDoc,
       workingMeta: initialState.workingMeta,
       vault,
     })
-    const bytes = await encodeRevisionDoc(doc, opts.password, profile)
-    await putRevisionVerified(opts.store, revisionKey(doc.id), bytes)
-    await opts.store.put(refKey(opts.deviceId), serializeRef(doc.id, createdAt))
-    state = stateWithHead(initialState, doc)
-    await opts.saveState(state)
-    headDoc = doc
-    newRevisionId = doc.id
-    localCommit = true
   }
 
   // ---- 2. 读 refs（忽略畸形 key/ref 与指向缺失修订的 ref；损坏修订/口令错误直接抛出） ----
@@ -152,9 +147,9 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     graph.add(initialState.headDoc)
     localKnownIds.add(initialState.headDoc.id)
   }
-  if (headDoc) {
-    graph.add(headDoc)
-    localKnownIds.add(headDoc.id)
+  if (pendingLocalDoc) {
+    graph.add(pendingLocalDoc)
+    localKnownIds.add(pendingLocalDoc.id)
   }
   const missingRevisions = new Set<string>()
   const getRevision = async (id: string): Promise<RevisionDoc | null> => {
@@ -175,11 +170,17 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
   let ownRefHead: string | null = null
   for (const key of refKeys) {
     const deviceId = refDeviceOf(key)
-    if (deviceId === null) continue
+    if (deviceId === null) {
+      console.warn(`[versionedSync] 忽略畸形 ref key：${key}`)
+      continue
+    }
     const bytes = await opts.store.get(key)
     if (bytes === null) continue
     const ref = parseRef(bytes)
-    if (ref === null) continue
+    if (ref === null) {
+      console.warn(`[versionedSync] 忽略无法解析的 ref：${key}`)
+      continue
+    }
     if (deviceId === opts.deviceId) ownRefHead = ref.head
     const head = await getRevision(ref.head)
     if (head === null) {
@@ -191,7 +192,7 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
 
   // 沿 parents 向上 BFS 补齐祖先：仅当存在非本地已知的 ref 头（远端有新头/自己 ref 前移）时才需要；
   // 稳态（所有 ref 头均为本地已知头）不发起任何 revisions GET（INV-4）。远端头分支与本地头分支
-  // 双向补齐，直到触达已入图节点或历史截断（缺父容忍）。
+  // 双向补齐，直到触达已入图节点或历史截断（缺父容忍）。任何解码错误在本地提交前抛出。
   const hasExternalHead = [...refHeadDocs.keys()].some((id) => !localKnownIds.has(id))
   if (hasExternalHead) {
     const queue: string[] = []
@@ -203,7 +204,7 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     }
     for (const doc of refHeadDocs.values()) enqueueParents(doc)
     if (initialState.headDoc) enqueueParents(initialState.headDoc)
-    if (headDoc) enqueueParents(headDoc)
+    if (pendingLocalDoc) enqueueParents(pendingLocalDoc)
     while (queue.length > 0) {
       const id = queue.pop()!
       if (graph.get(id) !== undefined) continue
@@ -213,7 +214,24 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     }
   }
 
-  // ---- 3. 判定：未包含的远端头（去掉本端头祖先/等同者，再剪掉互为祖先的冗余头） ----
+  // ---- 3. 本地提交（预检全部通过后才执行）：写修订→回读校验→写本端 ref→保存状态 ----
+  let state = initialState
+  let headDoc: RevisionDoc | null = initialState.headDoc
+  let newRevisionId: string | undefined
+  let localCommit = false
+  if (pendingLocalDoc !== null) {
+    const doc = pendingLocalDoc
+    const bytes = await encodeRevisionDoc(doc, opts.password, profile)
+    await putRevisionVerified(opts.store, revisionKey(doc.id), bytes)
+    await opts.store.put(refKey(opts.deviceId), serializeRef(doc.id, doc.createdAt))
+    state = stateWithHead(initialState, doc)
+    await opts.saveState(state)
+    headDoc = doc
+    newRevisionId = doc.id
+    localCommit = true
+  }
+
+  // ---- 4. 判定：未包含的远端头（去掉本端头祖先/等同者，再剪掉互为祖先的冗余头） ----
   const localHeadId = headDoc ? headDoc.id : null
   const candidates = [...refHeadDocs.keys()]
     .filter((id) => localHeadId === null || !graph.isAncestor(id, localHeadId))
@@ -223,7 +241,7 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
   )
   const localClean = !dirty && !initialState.pendingPublish
 
-  // ---- 4a. 无未合并远端头 ----
+  // ---- 5a. 无未合并远端头 ----
   if (remoteIds.length === 0) {
     const result: VersionedSyncResult = {
       action: localCommit ? 'uploaded' : 'in-sync',
@@ -235,7 +253,7 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     return result
   }
 
-  // ---- 4b. 快进：单远端头、本地干净且本端头为其祖先（或无本地头） ----
+  // ---- 5b. 快进：单远端头、本地干净且本端头为其祖先（或无本地头） ----
   if (
     remoteIds.length === 1 &&
     localClean &&
@@ -257,43 +275,31 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     }
   }
 
-  // ---- 5. 合并：按远端头 id 升序逐个三方合并（中间态以临时修订节点进入图以支持后续 LCA） ----
-  const remoteDocs = remoteIds.map((id) => graph.get(id)!)
+  // ---- 6. 合并：本地头与全部未包含远端头去重后按修订 id 升序逐项 fold ----
+  // （临时修订节点的 parents 取已处理前缀；最终合并修订 parents 为全部头去重排序）
   const equalityDocs = new Map<string, RevisionDoc>()
   if (headDoc) equalityDocs.set(headDoc.id, headDoc)
   for (const [id, doc] of refHeadDocs) equalityDocs.set(id, doc)
 
-  let accDoc: RevisionDoc | null = headDoc
-  let mergedSnapshot: SyncSnapshot
-  let maxGeneration = headDoc?.generation ?? 0
-  let maxLogicalTime = headDoc?.logicalTime ?? 0
+  const headIds = sortedUniqueStrings([...(headDoc ? [headDoc.id] : []), ...remoteIds])
+  const heads = headIds.map((id) => graph.get(id)!)
+  const maxGeneration = Math.max(...heads.map((d) => d.generation))
+  const maxLogicalTime = Math.max(...heads.map((d) => d.logicalTime))
+  let accDoc: RevisionDoc = heads[0]!
+  let mergedSnapshot: SyncSnapshot = docToSnapshot(accDoc)
   let provisionalCounter = 0
-  if (accDoc === null) {
-    const first = remoteDocs[0]!
-    accDoc = first
-    mergedSnapshot = docToSnapshot(first)
-  } else {
-    mergedSnapshot = docToSnapshot(accDoc)
-  }
-  for (let i = 0; i < remoteDocs.length; i++) {
-    const remoteDoc = remoteDocs[i]!
-    maxGeneration = Math.max(maxGeneration, remoteDoc.generation)
-    maxLogicalTime = Math.max(maxLogicalTime, remoteDoc.logicalTime)
-    if (accDoc === remoteDoc) continue // 无本地头时首个远端头直接作为累加起点
-    const lcaIds = graph.lowestCommonAncestors(accDoc.id, remoteDoc.id)
+  for (let i = 1; i < heads.length; i++) {
+    const nextDoc = heads[i]!
+    const lcaIds = graph.lowestCommonAncestors(accDoc.id, nextDoc.id)
     const base = synthesizeBaseSnapshot(graph, lcaIds)
-    mergedSnapshot = mergeState(base, docToSnapshot(accDoc), docToSnapshot(remoteDoc)).snapshot
-    if (i < remoteDocs.length - 1) {
+    mergedSnapshot = mergeState(base, docToSnapshot(accDoc), docToSnapshot(nextDoc)).snapshot
+    if (i < heads.length - 1) {
       let pid = `pending-merge-${provisionalCounter++}`
       while (graph.get(pid) !== undefined) pid = `pending-merge-${provisionalCounter++}`
-      const parents = sortedUniqueStrings([
-        ...(headDoc ? [headDoc.id] : []),
-        ...remoteDocs.slice(0, i + 1).map((d) => d.id),
-      ])
       const provisional: RevisionDoc = {
         format: 1,
         id: pid,
-        parents,
+        parents: sortedUniqueStrings(heads.slice(0, i + 1).map((d) => d.id)),
         deviceId: opts.deviceId,
         generation: maxGeneration + 1,
         logicalTime: maxLogicalTime + 1,
@@ -308,7 +314,7 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     }
   }
 
-  // ---- 6a. 等价去重：结果与已读头内容相同 → 不自造修订，指向内容相同的头中 id 最小者 ----
+  // ---- 7a. 等价去重：结果与已读头内容相同 → 不自造修订，指向内容相同的头中 id 最小者 ----
   const mergedKey = snapshotContentKey(mergedSnapshot)
   let adopted: RevisionDoc | null = null
   for (const id of [...equalityDocs.keys()].sort(compareString)) {
@@ -334,12 +340,11 @@ async function runVersionedSyncLocked(opts: VersionedSyncSourceOpts): Promise<Ve
     }
   }
 
-  // ---- 6b. 发布合并修订：parents 去重排序 [localHead, ...未包含远端头]，先修订后 ref，再落地并保存 ----
-  const parents = sortedUniqueStrings([...(headDoc ? [headDoc.id] : []), ...remoteIds])
+  // ---- 7b. 发布合并修订：parents 为全部头去重排序，先修订后 ref，再落地并保存 ----
   const mergeDoc: RevisionDoc = {
     format: 1,
     id: newId(),
-    parents,
+    parents: headIds,
     deviceId: opts.deviceId,
     generation: maxGeneration + 1,
     logicalTime: maxLogicalTime + 1,

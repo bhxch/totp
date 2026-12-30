@@ -92,7 +92,16 @@ function refsBarrier(env: SyncEnv, count: number, autoRelease = true) {
     match: { method: 'PROPFIND', path: /\/refs$/ },
     count,
     autoRelease,
+    phase: 'afterRead',
   })
+}
+
+/** 一轮并发同步：所有 peer 在 refs 列表读完（afterRead）后一起放行，保证读到同一快照后再提交/合并。 */
+async function concurrentRound(env: SyncEnv, peers: readonly SyncPeer[]) {
+  const barrier = refsBarrier(env, peers.length)
+  const results = await Promise.all(peers.map((p) => sync(p)))
+  barrier.dispose()
+  return results
 }
 
 describe('E-01 并发无改动：零写收敛', () => {
@@ -138,10 +147,12 @@ describe('E-02 并发各有本地修改：不丢改动、不覆盖、冲突确�
         await edit(a, (v) => { findEntry(v, 'x1').label = 'from-a'; v.updatedAt = 2001 })
         await edit(b, (v) => { findEntry(v, 'x1').label = 'from-b'; v.updatedAt = 2002 })
       }
-      const barrier = refsBarrier(env, 2)
-      const results = await Promise.all([sync(a), sync(b)])
-      barrier.dispose()
-      expect(results.every((r) => r.action !== 'busy')).toBe(true)
+      // 第一轮：双方都在本地提交前读到旧 refs → 各自独立发布本地头
+      const round1 = await concurrentRound(env, [a, b])
+      expect(round1.map((r) => r.action)).toEqual(['uploaded', 'uploaded'])
+      // 第二轮：双方同时读到两个新头 → 基于同一头集合按 id 排序 fold，各自产出等价合并修订
+      const round2 = await concurrentRound(env, [a, b])
+      expect(round2.map((r) => r.action)).toEqual(['merged', 'merged'])
       await drain([a, b])
       expect(await converged([a, b])).toBe(true)
       const va = await a.readVault()
@@ -265,11 +276,13 @@ describe('E-05 三端并发与等价去重（无合并提交风暴）', () => {
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 1 })); v.updatedAt = 2001 })
     await edit(b, (v) => { v.entries.push(mkEntry('b1', { order: 2 })); v.updatedAt = 2002 })
     await edit(c, (v) => { v.entries.push(mkEntry('c1', { order: 3 })); v.updatedAt = 2003 })
-    const barrier = refsBarrier(env, 3)
-    const round1 = await Promise.all([sync(a), sync(b), sync(c)])
-    barrier.dispose()
-    expect(round1.every((r) => r.action === 'merged')).toBe(true)
-    const mergeIds = round1.map((r) => (r.action === 'merged' ? r.newRevisionId! : ''))
+    // 第一轮：三端在本地提交前读到同一旧快照 → 各自发布本地头
+    const round1 = await concurrentRound(env, [a, b, c])
+    expect(round1.every((r) => r.action === 'uploaded')).toBe(true)
+    // 第二轮：三端同时读到 3 个新头 → 各自合并出等价合并修订
+    const round2 = await concurrentRound(env, [a, b, c])
+    expect(round2.every((r) => r.action === 'merged')).toBe(true)
+    const mergeIds = round2.map((r) => (r.action === 'merged' ? r.newRevisionId! : ''))
     expect(mergeIds.every((id) => id !== '')).toBe(true)
     const expectedHead = [...mergeIds].sort()[0]!
     // 新空实例 D 面对 3 个等价合并头：本地无头 fold 创建临时节点后去重 adopt 最小 id，不新建修订
@@ -291,9 +304,7 @@ describe('E-05 三端并发与等价去重（无合并提交风暴）', () => {
     expect(graph1.nodes.has(headIds[0]!)).toBe(true)
     // 再并发一轮 + 排空：修订数不变、无风暴、零写
     const mark = env.server.mark()
-    const barrier2 = refsBarrier(env, 3)
-    const r2 = await Promise.all([sync(a), sync(b), sync(c)])
-    barrier2.dispose()
+    const r2 = await concurrentRound(env, [a, b, c])
     expect(r2.every((r) => r.action === 'in-sync')).toBe(true)
     await drain(all)
     expectZeroWrite(env.server, mark)
@@ -337,19 +348,28 @@ describe('E-06 修订 PUT 后 ref PUT 前被挂起，对端完成同步推进头
 
     barrier.releaseAll()
     const ra = await pA
-    expect(ra.action).toBe('merged')
+    // 新顺序：A 在本地提交前已读完 refs（当时仅见旧头 R），放行后只发布自己的本地头
+    expect(ra.action).toBe('uploaded')
     if (ra.action === 'busy') throw new Error('unexpected busy')
-    const mrA = ra.newRevisionId!
-    expect(ra.state.headDoc!.parents).toContain(headB)
+    const headA = ra.newRevisionId!
+    expect(ra.state.localHead).toBe(headA)
     // B ref 未被 A 覆盖
     expect(JSON.parse(new TextDecoder().decode(env.server.readObject(`${env.root}/refs/${b.deviceId}.json`)!)).head).toBe(headB)
     barrier.dispose()
 
-    const graphMid = await env.loadGraph()
-    for (const [deviceId, ref] of graphMid.refs) {
-      expect(graphMid.nodes.has(ref.head), `${deviceId} ref 指向存在修订`).toBe(true)
+    const graphMid1 = await env.loadGraph()
+    for (const [deviceId, ref] of graphMid1.refs) {
+      expect(graphMid1.nodes.has(ref.head), `${deviceId} ref 指向存在修订`).toBe(true)
     }
-    expect(graphMid.nodes.has(mrA)).toBe(true)
+    // 下一轮 A 读到 B 头并以 B 头为父合并收敛
+    const ra2 = await sync(a)
+    expect(ra2.action).toBe('merged')
+    if (ra2.action === 'busy') throw new Error('unexpected busy')
+    const mrA = ra2.newRevisionId!
+    expect(mrA).toBeDefined()
+    expect(ra2.state.localHead).toBe(mrA)
+    expect(ra2.state.headDoc!.parents).toEqual([headA, headB].sort())
+    expect(ra2.state.headDoc!.parents).toContain(headB)
     await sync(b)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
@@ -374,9 +394,11 @@ describe('E-08 两端独立产生同一碰撞 RC：并集去重与解决状态�
     const [a, b] = peers as [SyncPeer, SyncPeer]
     await edit(a, (v) => { findEntry(v, 'x1').label = 'from-a'; v.updatedAt = 2001 })
     await edit(b, (v) => { findEntry(v, 'x1').label = 'from-b'; v.updatedAt = 2002 })
-    const barrier = refsBarrier(env, 2)
-    await Promise.all([sync(a), sync(b)])
-    barrier.dispose()
+    // 第一轮各自独立发布本地头；第二轮双方同时读到两头并各自合并出同一冲突的合并修订
+    const round1 = await concurrentRound(env, [a, b])
+    expect(round1.map((r) => r.action)).toEqual(['uploaded', 'uploaded'])
+    const round2 = await concurrentRound(env, [a, b])
+    expect(round2.map((r) => r.action)).toEqual(['merged', 'merged'])
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
 
@@ -437,18 +459,60 @@ describe('E-08 两端独立产生同一碰撞 RC：并集去重与解决状态�
   })
 })
 
+describe('三端并发同字段冲突：头集合按 id 排序 fold，三方 RC 集合完全一致', () => {
+  it('两轮并发后三端各自合并同一组 3 个头，冲突集合逐字相等且三个值均可追溯', { timeout: 20_000 }, async () => {
+    const { env, peers } = await setupBase(mkVault([mkEntry('x1', { label: 'base' })]), ['a', 'b', 'c'])
+    const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
+    await edit(a, (v) => { findEntry(v, 'x1').label = 'from-a'; v.updatedAt = 2001 })
+    await edit(b, (v) => { findEntry(v, 'x1').label = 'from-b'; v.updatedAt = 2002 })
+    await edit(c, (v) => { findEntry(v, 'x1').label = 'from-c'; v.updatedAt = 2003 })
+    const round1 = await concurrentRound(env, [a, b, c])
+    expect(round1.map((r) => r.action)).toEqual(['uploaded', 'uploaded', 'uploaded'])
+    const round2 = await concurrentRound(env, [a, b, c])
+    expect(round2.map((r) => r.action)).toEqual(['merged', 'merged', 'merged'])
+    const states = await Promise.all(peers.map((p) => p.readState()))
+    const metas = states.map((st) => canonicalMeta(st.workingMeta))
+    // 三方各自独立合并同一组头（按修订 id 排序 fold）得到完全相同的 RC 集合
+    expect(new Set(metas).size).toBe(1)
+    for (const st of states) {
+      const vault = st.headDoc!.vault
+      expect(findEntry(vault, 'x1').label).toBe('from-c') // 全序最大 stamp (LT2, dev-c)
+      const conflicts = st.workingMeta.conflicts
+      expect(conflicts.map((rc) => `${rc.kind}:${rc.targetId}:${rc.field}`)).toEqual([
+        'entry:x1:label',
+        'entry:x1:label',
+      ])
+      const values = new Set<string>(['from-c'])
+      for (const rc of conflicts) {
+        expect(rc.kind).toBe('entry')
+        expect(rc.targetId).toBe('x1')
+        expect(rc.field).toBe('label')
+        expect(rc.base).toBe('base')
+        for (const side of rc.sides) if (typeof side.value === 'string') values.add(side.value)
+      }
+      expect([...values].sort()).toEqual(['from-a', 'from-b', 'from-c'])
+    }
+    // 排空后仍保持同一 RC 集合与内容
+    await drain([a, b, c])
+    expect(await converged([a, b, c])).toBe(true)
+    const metasAfter = await Promise.all(peers.map(async (p) => canonicalMeta((await p.readState()).workingMeta)))
+    expect(new Set(metasAfter).size).toBe(1)
+    expect(metasAfter[0]).toBe(metas[0])
+  })
+})
+
 describe('G-09 等价合并提交去重与修订数有界', () => {
   it('两端基于同一组头各自合并出等价 MR：去重到最小 id，修订数不增长', { timeout: 20_000 }, async () => {
     const { env, peers } = await setupBase(mkVault([mkEntry('base')]))
     const [a, b] = peers as [SyncPeer, SyncPeer]
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 1 })); v.updatedAt = 2001 })
     await edit(b, (v) => { v.entries.push(mkEntry('b1', { order: 2 })); v.updatedAt = 2002 })
-    const barrier = refsBarrier(env, 2)
-    const round1 = await Promise.all([sync(a), sync(b)])
-    barrier.dispose()
-    expect(round1.every((r) => r.action === 'merged')).toBe(true)
-    const ma = (round1[0] as { newRevisionId?: string }).newRevisionId!
-    const mb = (round1[1] as { newRevisionId?: string }).newRevisionId!
+    const round1 = await concurrentRound(env, [a, b])
+    expect(round1.map((r) => r.action)).toEqual(['uploaded', 'uploaded'])
+    const round2 = await concurrentRound(env, [a, b])
+    expect(round2.map((r) => r.action)).toEqual(['merged', 'merged'])
+    const ma = (round2[0] as { newRevisionId?: string }).newRevisionId!
+    const mb = (round2[1] as { newRevisionId?: string }).newRevisionId!
     expect(ma).not.toBe(mb)
     const graph1 = await env.loadGraph()
     const docA = graph1.nodes.get(ma)!
@@ -485,11 +549,11 @@ describe('G-09 等价合并提交去重与修订数有界', () => {
     const [a, b] = peers as [SyncPeer, SyncPeer]
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 1 })); v.updatedAt = 2001 })
     await edit(b, (v) => { v.entries.push(mkEntry('b1', { order: 2 })); v.updatedAt = 2002 })
-    const barrier = refsBarrier(env, 2)
-    const round1 = await Promise.all([sync(a), sync(b)])
-    barrier.dispose()
-    const ma = (round1[0] as { newRevisionId?: string }).newRevisionId!
-    const mb = (round1[1] as { newRevisionId?: string }).newRevisionId!
+    await concurrentRound(env, [a, b])
+    const round2 = await concurrentRound(env, [a, b])
+    expect(round2.map((r) => r.action)).toEqual(['merged', 'merged'])
+    const ma = (round2[0] as { newRevisionId?: string }).newRevisionId!
+    const mb = (round2[1] as { newRevisionId?: string }).newRevisionId!
     const expectedHead = ma < mb ? ma : mb
     const revCountBefore = (await env.loadGraph()).nodes.size
 
@@ -535,9 +599,8 @@ describe('合并元数据变更（vault 不变）：applied false 且不调用 a
       findEntry(v, 'y1').label = 'from-b'
       v.updatedAt = 2002
     })
-    const barrier = refsBarrier(env, 2)
-    await Promise.all([sync(a), sync(b)])
-    barrier.dispose()
+    await concurrentRound(env, [a, b])
+    await concurrentRound(env, [a, b])
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
     const conflicts = (await a.readState()).workingMeta.conflicts
