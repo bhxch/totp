@@ -39,6 +39,35 @@ function transparentPixels(text: string, px = 8, logoFrac = 0): ImagePixels {
   return { data: out, width: total, height: total }
 }
 
+/** 模拟浏览器按展示尺寸缩放（双线性点采样）后的像素：target 为整图边长，含 4 模块白边 */
+function scaledPixels(text: string, target: number): ImagePixels {
+  const { size, data } = encode(text, { ecc: 'H', border: 4 })
+  const total = size + 8
+  const out = new Uint8ClampedArray(target * target * 4)
+  const modPx = target / total
+  const val = (mx: number, my: number): number =>
+    mx >= 4 && my >= 4 && mx < 4 + size && my < 4 + size ? (data[my - 4]![mx - 4] ? 0 : 1) : 1
+  for (let y = 0; y < target; y++) {
+    for (let x = 0; x < target; x++) {
+      const fx = x / modPx - 0.5
+      const fy = y / modPx - 0.5
+      const x0 = Math.floor(fx)
+      const y0 = Math.floor(fy)
+      const tx = fx - x0
+      const ty = fy - y0
+      const v =
+        val(x0, y0) * (1 - tx) * (1 - ty) +
+        val(x0 + 1, y0) * tx * (1 - ty) +
+        val(x0, y0 + 1) * (1 - tx) * ty +
+        val(x0 + 1, y0 + 1) * tx * ty
+      const g = Math.round(v * 255)
+      const i = (y * target + x) * 4
+      out[i] = g; out[i + 1] = g; out[i + 2] = g; out[i + 3] = 255
+    }
+  }
+  return { data: out, width: target, height: target }
+}
+
 function gridToPixels(text: string, margin = 4): ImagePixels {
   const g = qrMatrix(text)
   const w = g.size + margin * 2
@@ -78,5 +107,11 @@ describe('decodeQrPixels 透明底图片（canvas 取像素后透明处 RGB 为 
   })
   it('带中心 logo 的透明底二维码（Cloudflare 风格）：白底合成后可解码', () => {
     expect(decodeQrPixels(transparentPixels(CF_URI, 8, 0.2))).toBe(CF_URI)
+  })
+})
+
+describe('decodeQrPixels 常见展示尺寸（缩放过的高版本二维码）', () => {
+  it('200px 整图原尺度 jsQR 解不出：缩小重试可解码', () => {
+    expect(decodeQrPixels(scaledPixels(CF_URI, 200))).toBe(CF_URI)
   })
 })
