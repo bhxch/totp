@@ -17,7 +17,8 @@
     "test:coverage": "pnpm -r --no-bail run test:coverage",
     "typecheck": "pnpm -r run typecheck",
     "check:i18n": "node scripts/check-i18n-keys.mjs",
-    "bump": "node scripts/bump.mjs"
+    "bump": "node scripts/bump.mjs",
+    "mock:webdav": "node --experimental-strip-types scripts/mock-webdav.ts"
   },
   "devDependencies": {
     "@types/node": "~26.6.12",
