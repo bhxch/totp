@@ -14,7 +14,7 @@ GitHub Release 说明的开头（其后附自动生成的提交列表）。
 
 ### 修复
 
-- **新增/编辑 TOTP 页从图片识别二维码：透明底与圆点样式图片此前识别失败**。jsQR 忽略 alpha，浏览器 canvas 取像素后透明处为 RGBA(0,0,0,0)，会被当成纯黑导致整张图无法定位（透明底 PNG/SVG 导出的 otpauth 图片必现），现解码前先把透明像素合成到白底；另 jsQR 只尝试原始分辨率，Cloudflare 验证器二维码（圆点模块 + 中心云朵 logo，497×468 JPEG）原尺度定位失败，现按 Aegis `QrCodeHelper` 同款策略追加 1/2、1/4 缩小重试，实测该图可正常识别并回填表单
+- **新增/编辑 TOTP 页从图片识别二维码：解码器由 jsQR 换为 `@zxing/library`（ZXing 纯 JS 移植，与 Aegis 同源），并补透明底合成与多尺度重试**。此前 jsQR 忽略 alpha，浏览器 canvas 取像素后透明处为 RGBA(0,0,0,0)，会被当成纯黑导致整张图无法定位（透明底 PNG/SVG 导出的 otpauth 图片必现）；且只尝试原始分辨率，Cloudflare 验证器二维码（圆点模块 + 中心云朵 logo，497×468 JPEG）原尺度定位失败。现解码前先把透明像素合成到白底，ZXing 原尺度即可解出该图（反色码正反各试一次），失败时再按 Aegis `QrCodeHelper` 同款策略追加 1/2、1/4 缩小重试；扩展 background 体积约 390KB→725KB，仍远低于 5MB 上限
 - **发布流水线（nightly）：无变更门禁失效导致同一提交每夜被重复构建发布**。`git.getRef` 对全限定名 `refs/tags/nightly` 恒返回 404，被错误处理吞成「无 tag」，门禁每夜误判有新提交（连续四夜日志 `prev=(no tag)`），2026-12-17 夜因此重复构建并撞上 macOS runner 容量不足而判红；改回短形式 `tags/nightly`（与删除 tag、发布末校验步骤一致）后恢复
 
 ## [1.0.4] - 2026-11-28
