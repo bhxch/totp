@@ -39,9 +39,16 @@ function transparentPixels(text: string, px = 8, logoFrac = 0): ImagePixels {
   return { data: out, width: total, height: total }
 }
 
-/** 模拟浏览器按展示尺寸缩放（双线性点采样）后的像素：target 为整图边长，含 4 模块白边 */
-function scaledPixels(text: string, target: number): ImagePixels {
-  const { size, data } = encode(text, { ecc: 'H', border: 4 })
+/**
+ * 模拟浏览器按展示尺寸缩放（双线性点采样）后的像素：target 为整图边长，含 4 模块白边；
+ * 可选叠加确定性噪点（像素质心 ±noise，模拟低质量截图/压缩）
+ */
+function scaledPixels(
+  text: string,
+  target: number,
+  opts: { ecc?: 'M' | 'Q' | 'H'; noise?: number } = {},
+): ImagePixels {
+  const { size, data } = encode(text, { ecc: opts.ecc ?? 'H', border: 4 })
   const total = size + 8
   const out = new Uint8ClampedArray(target * target * 4)
   const modPx = target / total
@@ -63,6 +70,18 @@ function scaledPixels(text: string, target: number): ImagePixels {
       const g = Math.round(v * 255)
       const i = (y * target + x) * 4
       out[i] = g; out[i + 1] = g; out[i + 2] = g; out[i + 3] = 255
+    }
+  }
+  if (opts.noise) {
+    const noise = opts.noise
+    let seed = 12345
+    const rnd = (): number => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff
+      return seed / 0x7fffffff
+    }
+    for (let i = 0; i < out.length; i += 4) {
+      const v = Math.min(255, Math.max(0, Math.round(out[i]! + (rnd() * 2 - 1) * noise)))
+      out[i] = v; out[i + 1] = v; out[i + 2] = v; out[i + 3] = 255
     }
   }
   return { data: out, width: target, height: target }
@@ -95,7 +114,7 @@ describe('decodeQrPixels', () => {
     const r = decodeQrToUri({ data: new Uint8ClampedArray(100 * 100 * 4).fill(255), width: 100, height: 100 })
     expect(r).toEqual({ error: '未识别到二维码' })
   })
-  // 注：'hello world' 生成版本 1 最小矩阵，jsQR 识别不出（实测 null），故用可解码的较长非 otpauth 文本
+  // 注：内容可被解码器识出、但 parseOtpUri 校验失败（非 otpauth 链接）
   it('解码成功但非 otpauth 内容：精确中文错误', () => {
     expect(decodeQrToUri(gridToPixels('otpauth-x: //not-valid'))).toEqual({ error: '二维码内容不是有效的 otpauth 链接' })
   })
@@ -111,7 +130,27 @@ describe('decodeQrPixels 透明底图片（canvas 取像素后透明处 RGB 为 
 })
 
 describe('decodeQrPixels 常见展示尺寸（缩放过的高版本二维码）', () => {
-  it('200px 整图原尺度 jsQR 解不出：缩小重试可解码', () => {
+  it('200px 整图原尺度解不出：缩小重试可解码', () => {
     expect(decodeQrPixels(scaledPixels(CF_URI, 200))).toBe(CF_URI)
+  })
+})
+
+describe('decodeQrPixels 带噪点的降质图片（ZXing 解码器）', () => {
+  it('200px + ±40 噪点：jsQR 全尺度失败，ZXing 原尺度可解', () => {
+    expect(decodeQrPixels(scaledPixels(CF_URI, 200, { ecc: 'M', noise: 40 }))).toBe(CF_URI)
+  })
+})
+
+describe('decodeQrPixels 反色二维码', () => {
+  it('黑底白码（反色）可解码', () => {
+    const uri = 'otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&issuer=GitHub'
+    const p = gridToPixels(uri)
+    const inv = p.data.slice()
+    for (let i = 0; i < inv.length; i += 4) {
+      inv[i] = 255 - inv[i]!
+      inv[i + 1] = 255 - inv[i + 1]!
+      inv[i + 2] = 255 - inv[i + 2]!
+    }
+    expect(decodeQrPixels({ data: inv, width: p.width, height: p.height })).toBe(uri)
   })
 })

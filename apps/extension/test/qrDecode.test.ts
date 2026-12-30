@@ -1,6 +1,6 @@
 /**
  * decodeImageBytesToUri 三分支（盘点 B5-27）：图片字节 → 解码 → otpauth 校验 → uri|null。
- * @totp/ui 的 blobToPixels/decodeQrToUri 以替身注入（canvas/jsQR 依赖在 node 不可用，且
+ * @totp/ui 的 blobToPixels/decodeQrToUri 以替身注入（canvas 依赖在 node 不可用，且
  * 分支归属：本模块只负责编排与 otpauth 白名单校验，解码本体归 ui 包测试）；
  * parseOtpUri 走 @totp/core 真实实现。
  */
