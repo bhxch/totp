@@ -15,7 +15,7 @@ import { createSecretBagStore } from './store/secretBagStore'
  *  initStore/commit/lock 编排——加密会话（store/encryptionSession）、保管区（store/secretBagStore）、
  *  合并冲突账本（store/conflictLedger）各持其态。装配序与回指：bag/conflicts 先建，其 deps 内
  *  方法经闭包延迟回指后建的 encryption；applyDekAndUnlock/lock 跨子工厂的编排各自收口。
- *  硬约束：返回对象形状不变（两端宿主零改动，test/store.shape.test.ts 守卫） */
+ *  硬约束：返回对象形状受 test/store.shape.test.ts 守卫（新增成员需同步更新快照与两端宿主类型） */
 export function createVueStore(
   adapter: StorageAdapter,
   opts: {
@@ -397,7 +397,8 @@ export function createVueStore(
    *  注意：security.value 不在此清空 — 锁定态下 LockScreen 仍需枚举 kekSources 渲染
    *  解锁按钮（passkey/DPAPI 静默解锁），security 本身不包含敏感运行时数据。
    *  R6②：清理账目收敛为「encryption.lockWindow() 复位一个会话对象 + bag/mergeConflicts
-   *  两类单例清空」——bag.clear() 内含会话口令清空（与保管区同生命周期） */
+   *  两类单例清空」——bag.clear() 内含会话口令清空（与保管区同生命周期）；v2 冲突镜像
+   *  随冲突账本同生命周期清空 */
   function lock(): void {
     encryption.lockWindow()
     bagStore.clear() // 保管区缓存与 DEK 同生命周期：锁定即清（密文仍留盘，解锁后重装载）
@@ -430,8 +431,14 @@ export function createVueStore(
     /** 条目级合并冲突记录（spec §3/§4；解锁自动装载、锁定清空；追加走 addMergeConflictsOp，
      *  裁决走 resolveMergeConflictOp） */
     mergeConflicts: conflicts.conflicts,
-    /** 未裁决合并冲突计数（badge/横幅源） */
+    /** 未裁决条目级（legacy）合并冲突计数；合计未裁决数见 UI 侧 conflictCount + versionedConflictCount
+     *  （badge/横幅 runner 以 legacy conflictCount + 账本 versionedConflictCount 对账，避免双计） */
     conflictCount: conflicts.count,
+    /** v2 字段级冲突账本镜像（VersionedConflictEntry[]，带 sourceId；解锁自动装载、锁定清空；
+     *  镜像写入走 addVersionedConflictsOp，裁决走 resolveVersionedConflictOp） */
+    versionedConflicts: conflicts.versionedConflicts,
+    /** 未裁决 v2 字段级冲突计数（open = !record.resolved；宿主 runner 轮末 onConflicts 即读此账本值） */
+    versionedConflictCount: conflicts.versionedCount,
     /** DEK seal 助手（spec §1.2 静态保护：syncState.baseSnapshot/mergeConflicts 等秘密载体落盘）：
      *  未启用加密返回 null（宿主按明文回落）；加密启用但锁定抛 'vault locked'（在途锁定不得明文
      *  落盘，宿主让落盘整体失败按下轮重做处理） */
@@ -439,6 +446,12 @@ export function createVueStore(
     /** 合并冲突追加（runner onMergeConflicts 桥）/落盘/裁决（T11 冲突列表消费） */
     addMergeConflictsOp: conflicts.add, saveMergeConflictsOp: conflicts.save,
     resolveMergeConflictOp: conflicts.resolve,
+    /** v2 字段级冲突镜像写入（runner onVersionedConflicts 桥：按 sourceId 整体替换 open 记录） */
+    addVersionedConflictsOp: conflicts.addVersioned,
+    /** v2 字段级冲突裁决（CloudCard VersionedConflictList 消费）：经宿主注入解决器持久化 state/vault */
+    resolveVersionedConflictOp: conflicts.resolveVersioned,
+    /** 注册 v2 冲突解决器（宿主 runner 工厂装配时注入；传 null 注销） */
+    setVersionedConflictResolver: conflicts.setVersionedResolver,
     /** 远端保管区变更重读（审查 I7）：解锁态从盘重读前进内存视图；锁定/无 DEK 忽略。宿主 registerSync 透传 secretBag 键时由 registerStorageSync 自动调用 */
     reloadBagFromDisk: bagStore.reloadFromDisk,
     setBackupSecret: bagStore.setBackupSecret, forgetBackupSecret: bagStore.forgetBackupSecret,

@@ -8,7 +8,7 @@
  * - area !== 'local'（如 session 区 DEK 写入）→ 整体忽略
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { sealSecretBag, SECRET_BAG_KEY, type CloudCred, type EntryConflict, type OtpEntry } from '@totp/core'
+import { sealSecretBag, SECRET_BAG_KEY, type CloudCred, type ConflictRecord, type EntryConflict, type OtpEntry } from '@totp/core'
 import { createExtensionStore } from '../src/store'
 import { installChromeShim } from './helpers/chromeShim'
 
@@ -130,6 +130,39 @@ describe('extension store 冲突裁决 badge 即时对账（badge 滞后修复�
     expect(c.setBadgeText).toHaveBeenLastCalledWith({ text: '' })
     await vi.waitFor(() => expect(c.local.data['cloudConflictCount']).toBe('0'))
     expect(s.conflictCount.value).toBe(0)
+  })
+
+  it('resolveVersionedConflictOp 成功 → 移除镜像条目，cloudConflictCount/badge 按 legacy+v2 合计即时更新', async () => {
+    const c = installChrome()
+    const s = createExtensionStore('test')
+    await s.initStore()
+    await s.enableEncryption('masterpw')
+    await s.addMergeConflictsOp([conflict('e1')])
+    const vRec = (id: string): ConflictRecord => ({
+      id, kind: 'entry', targetId: 'e1', field: 'label', base: 'base',
+      sides: [
+        { value: 'a', stamp: { logicalTime: 1, deviceId: 'dev-a' } },
+        { value: 'b', stamp: { logicalTime: 2, deviceId: 'dev-b' } },
+      ],
+      winner: 1, resolved: false, resolvedStamp: null,
+    })
+    await s.addVersionedConflictsOp('s1', [vRec('vc1'), vRec('vc2')])
+    expect(s.conflictCount.value).toBe(1) // legacy 独立计数
+    expect(s.versionedConflictCount.value).toBe(2)
+    const resolver = vi.fn(async () => {})
+    s.setVersionedConflictResolver(resolver)
+    await s.resolveVersionedConflictOp('vc1', 1)
+    expect(resolver).toHaveBeenCalledWith('vc1', 1, 's1')
+    expect(s.versionedConflictCount.value).toBe(1)
+    await vi.waitFor(() => expect(c.local.data['cloudConflictCount']).toBe('2')) // legacy 1 + v2 1
+    expect(c.setBadgeText).toHaveBeenLastCalledWith({ text: '!' })
+    await s.resolveVersionedConflictOp('vc2', 0)
+    await vi.waitFor(() => expect(c.local.data['cloudConflictCount']).toBe('1'))
+    await s.resolveMergeConflictOp('e1', 'ours')
+    await vi.waitFor(() => expect(c.local.data['cloudConflictCount']).toBe('0'))
+    expect(c.setBadgeText).toHaveBeenLastCalledWith({ text: '' })
+    expect(s.conflictCount.value).toBe(0)
+    expect(s.versionedConflictCount.value).toBe(0)
   })
 })
 

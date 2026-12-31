@@ -1,6 +1,7 @@
 import {
   createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
-  loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState, saveSyncState, saveVersionedSyncState,
+  isVersionedPrimaryCandidate, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState,
+  resolveConflict, saveSyncState, saveVersionedSyncState, withSyncLease,
   type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease, type SyncStore,
   type Vault,
 } from '@totp/core'
@@ -27,8 +28,12 @@ import { createRevSeal } from './revSeal'
  *  首推 fileId/轮转 token),其余 provider 走 core createSyncStore);makeBackend 同透传 onCredChange
  *  (旧单对象/legacy reader/旧 replica 路径 GDrive/OneDrive 轮转与 fileId、Gist public 回写);
  *  loadVersionedState/saveVersionedState(core stateStore
- *  + 与旧 rev 基线同款 createRevSeal,分键 cloudSyncStateV2 旧键保留)、onVersionedConflicts(Task 15 接
- *  冲突账本镜像,当前透传可选宿主回调/缺省 no-op)。makeSyncLease 为可选 overrides 注入(扩展 Web Locks /
+ *  + 与旧 rev 基线同款 createRevSeal,分键 cloudSyncStateV2 旧键保留)、onVersionedConflicts(按 primary
+ *  sourceId 整体替换镜像入 store 冲突账本 addVersionedConflictsOp,另透传可选宿主回调)、
+ *  versionedConflictCount(读账本 versionedConflictCount 作为 v2 计数源,与 legacy conflictCount 相加
+ *  不双计)、setVersionedConflictResolver(注册真实解决器:租约内加载 v2 状态+vault → core resolveConflict
+ *  → replaceAllOp + saveVersionedSyncState;下一轮同步提交 resolved 修订)。makeSyncLease 为可选 overrides
+ *  注入(扩展 Web Locks /
  *  桌面 Tauri),缺省不传 → runner v2 不 eligible 回退旧同步路径。createCloudSyncRunnerForStore 返回
  *  { run, runVersionedManual, isVersionedPrimarySource }(后两项供 CloudCard 版本化手动入口与重置判定)。
  * 注入差异(6 必选 + 1 可选 + 1 标志,全部已核实):
@@ -75,8 +80,9 @@ export interface CloudRunnerOverrides {
    *  缺省不传或宿主锁 API 不可用返回 null → runner v2 不 eligible 回退旧路径；租约 acquire 失败时由
    *  SyncLease.isAvailable()（正式可选接口）区分「后端不可用→本轮回退旧路径」与「被占用→busy 跳过态」 */
   makeSyncLease?(sourceId: string): SyncLease | null
-  /** [可选·版本化同步] primary v2 未裁决冲突记录回调（Task 15 在此接入冲突账本镜像；缺省 no-op） */
-  onVersionedConflicts?(records: ConflictRecord[]): void
+  /** [可选·版本化同步] primary v2 未裁决冲突记录回调（Task 15:默认镜像入 store 冲突账本；
+   *  本回调为宿主额外观测通道，缺省 no-op） */
+  onVersionedConflicts?(records: ConflictRecord[], sourceId?: string): void
 }
 
 /**
@@ -141,6 +147,47 @@ export function createCloudSyncRunnerForStore(
     return createSyncStore(cred)
   }
   const makeSyncStore = o.makeSyncStore ?? defaultMakeSyncStore
+  /** v2 字段级冲突解决（Task 15）：在 primary 源租约内加载 v2 状态 + 当前 vault，core resolveConflict
+   *  计算新 vault/meta；vault 经 store.replaceAllOp 走主提交队列持久化（推进 rev/加密/水位），
+   *  state.workingMeta 经 core saveVersionedSyncState 密封落盘（保留 localHead/headDoc/pendingPublish）。
+   *  新戳取 headDoc.logicalTime+1 与本机 deviceId；不在此触发同步——本地 dirty 由下一轮同步提交为
+   *  含 resolved 记录的新修订（含「仅确认胜者值不变」的解决：vault/meta 仍相对 head 变化 → 脏）。
+   *  源不再 active（缺失/禁用/非 primary/非 v2 候选/无凭据/无租约）或冲突已不在 open 集合 →
+   *  抛「版本化冲突不存在」；租约被占用 → 抛可重试错误。 */
+  async function resolveVersionedConflict(conflictId: string, pick: 0 | 1, sourceId: string): Promise<void> {
+    const s = requireStore()
+    if (s.locked.value) throw new Error('vault locked')
+    if (o.makeSyncLease === undefined) throw new Error('版本化冲突不存在')
+    const adapter = requireAdapter()
+    const all = await loadSources(adapter)
+    const source = all.find((x) => x.id === sourceId)
+    if (
+      source === undefined || !source.enabled || source.role !== 'primary' ||
+      !isVersionedPrimaryCandidate(source, source.kind) ||
+      s.credsCache.value[sourceId] === undefined
+    ) {
+      throw new Error('版本化冲突不存在')
+    }
+    let lease: SyncLease | null
+    try {
+      lease = o.makeSyncLease(sourceId)
+    } catch {
+      lease = null
+    }
+    if (lease === null) throw new Error('版本化冲突不存在')
+    const leased = await withSyncLease(lease, sourceId, async () => {
+      const state = await loadVersionedSyncState(adapter, sourceId, createRevSeal(s))
+      const conflict = state.workingMeta.conflicts.find((c) => c.id === conflictId)
+      if (conflict === undefined || conflict.resolved) throw new Error('版本化冲突不存在')
+      const vault = JSON.parse(JSON.stringify(s.vault)) as Vault
+      const deviceId = await loadDeviceId(adapter)
+      const stamp = { logicalTime: (state.headDoc?.logicalTime ?? 0) + 1, deviceId }
+      const resolved = resolveConflict(vault, state.workingMeta, conflictId, pick, stamp, Date.now())
+      await s.replaceAllOp(resolved.vault)
+      await saveVersionedSyncState(adapter, sourceId, { ...state, workingMeta: resolved.meta }, createRevSeal(s))
+    })
+    if (!leased.acquired) throw new Error('另一上下文正在同步，请稍后重试')
+  }
   const runner = createCloudSyncRunner({
     isLocked: () => storeOf()?.locked.value ?? true,
     getSecret: () => storeOf()?.backupSecret.value ?? null,
@@ -197,10 +244,19 @@ export function createCloudSyncRunnerForStore(
     loadVersionedState: (id) => loadVersionedSyncState(requireAdapter(), id, createRevSeal(requireStore())),
     saveVersionedState: (id, state) => saveVersionedSyncState(requireAdapter(), id, state, createRevSeal(requireStore())),
     ...(o.makeSyncLease ? { makeSyncLease: (id: string) => o.makeSyncLease!(id) } : {}),
-    // Task 15:此处桥接冲突账本镜像;Task 14 仅透传可选宿主回调(缺省 no-op)
-    onVersionedConflicts: (records) => { o.onVersionedConflicts?.(records) },
-    // 未裁决冲突计数(宿主闭包读 store.conflictCount;未就绪按 0 上报;runner 另加 v2 open 计数)
+    // 版本化冲突账本镜像（Task 15）：按 primary 源整体替换 open 记录（空数组=该源已无未裁决冲突）；
+    // fire-and-forget，入库失败不影响同步结果（下轮重报）；另透传可选宿主观测回调
+    onVersionedConflicts: (records, sourceId) => {
+      const s = storeOf()
+      if (sourceId !== undefined && s !== null && typeof s.addVersionedConflictsOp === 'function') {
+        void s.addVersionedConflictsOp(sourceId, records).catch((err) => console.warn('[cloudAutoSync] 版本化冲突记录入库失败', err))
+      }
+      o.onVersionedConflicts?.(records, sourceId)
+    },
+    // 未裁决冲突计数（legacy + v2 分源口径）：conflictCount=宿主持久 legacy；versionedConflictCount=
+    // 宿主冲突账本 v2 open 计数（镜像后账本即计数源，runner 不再叠加内存计数，杜绝双计）
     conflictCount: () => storeOf()?.conflictCount.value ?? 0,
+    versionedConflictCount: () => storeOf()?.versionedConflictCount?.value ?? 0,
     // 冲突强提示(spec §4):console 留痕两端逐字内置;badge/横幅通道经 overrides(extension)
     onConflicts: (count) => {
       console.info('[cloudAutoSync] 未裁决同步冲突:', count)
@@ -221,6 +277,16 @@ export function createCloudSyncRunnerForStore(
         }
       : {}),
   })
+
+  // 冲突账本解决器注册（Task 15）：CloudCard VersionedConflictList 裁决经 store.resolveVersionedConflictOp
+  // 调此处注入的真实解决器（宿主 store 单例；重复装配覆盖为最新闭包）
+  {
+    const s0 = storeOf()
+    if (s0 !== null && typeof s0.setVersionedConflictResolver === 'function') {
+      s0.setVersionedConflictResolver((conflictId, pick, sourceId) =>
+        resolveVersionedConflict(conflictId, pick, sourceId))
+    }
+  }
 
   /** 兼容 mock runner（既有测试只实现 run）：缺失的新版方法按「不 eligible/未处理」安全降级 */
   const runVersionedManual = async (pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) =>

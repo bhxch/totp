@@ -11,8 +11,10 @@ const EXPECTED_KEYS = [
   'securitySettings', 'prfSources', 'dpapiSource', 'abeSource',
   'backupSecret', 'bagStored', 'credsCache',
   'mergeConflicts', 'conflictCount',
+  'versionedConflicts', 'versionedConflictCount',
   'sealWithDek', 'unsealWithDek',
   'addMergeConflictsOp', 'saveMergeConflictsOp', 'resolveMergeConflictOp',
+  'addVersionedConflictsOp', 'resolveVersionedConflictOp', 'setVersionedConflictResolver',
   'reloadBagFromDisk', 'setBackupSecret', 'forgetBackupSecret',
   'saveSourceCredOp', 'removeSourceCredOp', 'migrateLegacySecrets',
   'getCurrentDek',
@@ -23,9 +25,9 @@ const EXPECTED_KEYS = [
 
 /** 只读/缓存视图成员（computed 或 ref，读 .value）；store.ts:55-58 注释：类型须为非 undefined 的
  *  Ref/ComputedRef——宿主 SecurityPlatform 等接口要求非 undefined */
-const VIEW_KEYS = ['locked', 'hasEncryption', 'prfSources', 'dpapiSource', 'abeSource', 'backupSecret', 'bagStored', 'conflictCount', 'securitySettings']
+const VIEW_KEYS = ['locked', 'hasEncryption', 'prfSources', 'dpapiSource', 'abeSource', 'backupSecret', 'bagStored', 'conflictCount', 'versionedConflictCount', 'securitySettings']
 /** reactive/ref 数据成员（非函数，供组件渲染/直接读写） */
-const DATA_KEYS = ['vault', 'settings', 'credsCache', 'mergeConflicts']
+const DATA_KEYS = ['vault', 'settings', 'credsCache', 'mergeConflicts', 'versionedConflicts']
 
 describe('createVueStore 返回对象形状（R6 硬约束守卫）', () => {
   it('成员集合精确不变（键名快照）', () => {

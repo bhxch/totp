@@ -10,6 +10,7 @@
  */
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ref } from 'vue'
 import { emptyVersionedSyncState, loadDeviceId, loadSources, loadSyncState, saveSources, SYNC_STATE_KEY, VERSIONED_SYNC_STATE_KEY, type BackupSource, type CloudCred } from '@totp/core'
 import { tauriMock } from '../test/mocks/tauri'
 import { echoTr, fakeStore, memoryAdapter } from '../test/helpers/fakes'
@@ -409,5 +410,22 @@ describe('createDesktopCloudSync：版本化同步装配（Task 14）', () => {
     expect(raw).not.toContain('pendingPublish')
     expect(await adapter.get(SYNC_STATE_KEY)).toBeNull() // 旧 rev 基线键不受影响
     expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
+  })
+
+  it('版本化冲突账本/计数接线（Task 15）：versionedConflictCount 独立透传；镜像桥 addVersionedConflictsOp；注册解决器', async () => {
+    const adapter = memoryAdapter()
+    const store = fakeStore({ conflictCount: ref(1), versionedConflictCount: ref(2) })
+    createDesktopCloudSync({ getStore: () => store, getAdapter: () => adapter, tr: echoTr })
+    expect(deps().conflictCount!()).toBe(1) // legacy 独立
+    expect(deps().versionedConflictCount!()).toBe(2) // v2 账本独立
+    // onConflicts 汇总口径 = legacy + v2 账本（runner 侧以 versionedConflictCount 为准，不双计）
+    expect(store.setVersionedConflictResolver).toHaveBeenCalledWith(expect.any(Function))
+    const recs = [{ id: 'c1' }] as never
+    expect(() => deps().onVersionedConflicts!(recs, 'w1')).not.toThrow()
+    expect(store.addVersionedConflictsOp).toHaveBeenCalledWith('w1', recs)
+    // 未就绪（store=null）兜底 0
+    createDesktopCloudSync({ getStore: () => null, getAdapter: () => adapter, tr: echoTr })
+    expect(deps().versionedConflictCount!()).toBe(0)
+    expect(deps().conflictCount!()).toBe(0)
   })
 })

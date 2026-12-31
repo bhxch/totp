@@ -39,8 +39,9 @@ function onRememberSecret(pw: string): void {
 }
 
 // ---------- 同步健康摘要条（spec §5 ⑤，T11）：两通道状态 + 冲突计数（30s 轻轮询自愈） ----------
-/** 未裁决条目冲突数（store.conflictCount；锁定态 store 清空 → 0，与 CloudCard 区块同源） */
-const conflicts = computed(() => props.store.conflictCount.value)
+/** 未裁决冲突合计（legacy conflictCount + v2 账本 versionedConflictCount；锁定态 store 清空 → 0，
+ *  与 CloudCard 区块同源口径，legacy 与 v2 互不重复计数） */
+const conflicts = computed(() => props.store.conflictCount.value + props.store.versionedConflictCount.value)
 /** 云通道摘要（宿主 loadAutoStatus 已格式化文本；null=无云平台/无能力/读取失败，不渲染该通道） */
 const cloudText = ref<string | null>(null)
 /** 浏览器通道摘要（状态快照短文案；null=无 syncPlatform（desktop），不渲染该通道） */

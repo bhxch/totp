@@ -7,11 +7,11 @@
  * - 真实 ui runner 经 host 装配跑通 v2 上传/合并冲突回调（mock 仅替换 createCloudBackend 防真网）。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import {
   MemorySyncLease, createMemoryStorage, saveSources,
   type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type SyncStore,
-  type VersionedSyncState,
+  type VersionedConflictEntry, type VersionedSyncState,
 } from '@totp/core'
 import { createCloudBackend } from '@totp/ui'
 import { createCloudSyncRunnerForStore, type CloudRunnerOverrides } from '../src/host/cloudRunner'
@@ -104,6 +104,8 @@ beforeEach(() => {
 
 /** host 工厂消费的最小 VueStore 替身（ref 语义成员 + 密封/seal 与冲突 op） */
 function makeStore(vaultJson: string, over: Record<string, unknown> = {}) {
+  const versionedConflicts = ref<VersionedConflictEntry[]>([])
+  const versionedConflictCount = computed(() => versionedConflicts.value.filter((e) => !e.record.resolved).length)
   const s = {
     locked: ref(false),
     backupSecret: ref<string | null>(PW),
@@ -111,10 +113,20 @@ function makeStore(vaultJson: string, over: Record<string, unknown> = {}) {
     credsCache: ref<Record<string, CloudCred>>({ s1: WEBDAV_CRED }),
     settings: { backupKdfProfile: 'fast' as const },
     conflictCount: ref(0),
+    versionedConflicts,
+    versionedConflictCount,
     replaceAllOp: vi.fn(async (v: unknown) => {
       s.vault = v
     }),
     addMergeConflictsOp: vi.fn(async () => {}),
+    addVersionedConflictsOp: vi.fn(async (sourceId: string, records: ConflictRecord[]) => {
+      versionedConflicts.value = [
+        ...versionedConflicts.value.filter((e) => e.sourceId !== sourceId),
+        ...records.filter((r) => !r.resolved).map((record) => ({ sourceId, record })),
+      ]
+    }),
+    resolveVersionedConflictOp: vi.fn(async () => {}),
+    setVersionedConflictResolver: vi.fn(),
     sealWithDek: vi.fn(async (_plain: string): Promise<string | null> => null),
     unsealWithDek: vi.fn(async (_sealed: string): Promise<string | null> => null),
     ...over,
@@ -168,7 +180,8 @@ describe('host createCloudSyncRunnerForStore 版本化装配', () => {
     expect(raw).toContain('"s1"')
     expect(raw).toContain('localHead')
     expect(await adapter.get('cloudSyncState')).toBeNull() // 旧 SourceSyncState 键不写（保留供回退）
-    expect(onVersionedConflicts).toHaveBeenCalledWith([])
+    expect(onVersionedConflicts).toHaveBeenCalledWith([], 's1')
+    expect(store.setVersionedConflictResolver).toHaveBeenCalledWith(expect.any(Function))
     expect(o.recordStatus).toHaveBeenCalledWith(true, 's1: 已上传', [])
 
     // 加密库（sealWithDek 非空）：整状态以 DEK 密文落盘，明文不落盘；unseal 可读回并继续续用
@@ -306,11 +319,17 @@ describe('host createCloudSyncRunnerForStore 版本化装配', () => {
     devA.store.vault = JSON.parse(vault([entry('a', { label: 'A-change', updatedAt: 1 })]))
     await devA.runner.run('auto') // A 分叉合并 → 字段冲突
     expect(devA.onVersionedConflicts).toHaveBeenCalledTimes(2) // 首轮 [] + 合并轮 open 记录
+    expect(devA.onVersionedConflicts.mock.calls.at(-1)![1]).toBe('s1') // primary 源 id 随回调传递（账本隔离）
     const records = devA.onVersionedConflicts.mock.calls.at(-1)![0] as ConflictRecord[]
     expect(records).toHaveLength(1)
     expect(records[0]).toMatchObject({ targetId: 'a', field: 'label', resolved: false })
+    // 账本镜像：按 primary 源整体替换 open 记录；onConflicts 以账本计数（legacy 0 + v2 1，无双计）
+    expect(devA.store.addVersionedConflictsOp).toHaveBeenLastCalledWith('s1', records)
+    expect(devA.store.versionedConflicts.value).toHaveLength(1)
+    expect(devA.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    expect(devA.store.versionedConflictCount.value).toBe(1)
     expect(devA.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已合并', [])
-    expect(devA.onConflicts).toHaveBeenLastCalledWith(1) // legacy conflictCount 0 + v2 open 1
+    expect(devA.onConflicts).toHaveBeenLastCalledWith(1) // legacy conflictCount 0 + 账本 v2 open 1
     expect(devA.store.addMergeConflictsOp).not.toHaveBeenCalled()
   })
 })

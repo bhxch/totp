@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { BackupSource, CloudCred, EntryConflict, SourceSyncState } from '@totp/core'
+import type { BackupSource, CloudCred, EntryConflict, OtpEntry, SourceSyncState, Tag, VersionedConflictEntry } from '@totp/core'
 import { BACKEND_LABEL, contentHashVault, openBackupEnvelope, pushEnvelope, resolveObjectPath, resolveTimestampPath, syncMultipleTargets } from '@totp/core'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -14,6 +14,7 @@ import { actionStatusLabelKey, allTargetsSettled, buildSyncTargets, errorDigest,
 import { pendingMergeConfirm, requestMergeConfirm, settleMergeConfirm, syncProgressState } from './cloudSyncBridge'
 import CloudCredFields from './CloudCredFields.vue'
 import MergeConflictList from './MergeConflictList.vue'
+import VersionedConflictList from './VersionedConflictList.vue'
 import MergePreviewDialog from './MergePreviewDialog.vue'
 import { parseVaultJson } from './parseVaultJson'
 import { displaySourceName } from './sourceDisplayNames'
@@ -89,9 +90,18 @@ function statusFor(id: string): string {
 // ---------- T11 冲突裁决面（spec §3/§4 冲突强提示）：条目冲突列表 + extension 冲突副本入口 ----------
 /** 未裁决条目冲突（store.mergeConflicts 只读消费；锁定态 store 已清空 → 区块自然隐藏） */
 const mergeConflicts = computed<EntryConflict[]>(() => props.store?.mergeConflicts.value ?? [])
-const conflictCount = computed(() => props.store?.conflictCount.value ?? 0)
+/** v2 字段级冲突镜像（只渲染未裁决 open 条目；缺省旧 store 替身无该成员 → 空列表） */
+const versionedConflicts = computed<VersionedConflictEntry[]>(() =>
+  (props.store?.versionedConflicts?.value ?? []).filter((e) => !e.record.resolved))
+/** 合计未裁决数（legacy conflictCount + 账本 versionedConflictCount，无重复计数） */
+const conflictCount = computed(() =>
+  (props.store?.conflictCount.value ?? 0) + (props.store?.versionedConflictCount?.value ?? 0))
+/** 当前 vault 条目/标签：用于 VersionedConflictList 按 targetId 解析 issuer/label/标签名 */
+const vaultEntries = computed<OtpEntry[]>(() => props.store?.vault?.entries ?? [])
+const vaultTags = computed<Tag[]>(() => props.store?.vault?.tags ?? [])
 /** 裁决写回在途（期间全列表按钮禁用防重入；单条 op 含 commit 推进与落盘） */
 const resolvingConflict = ref(false)
+const resolvingVersionedConflict = ref(false)
 async function onResolveConflict(entryId: string, pick: 'ours' | 'theirs'): Promise<void> {
   const s = props.store
   if (!s || resolvingConflict.value) return
@@ -104,6 +114,20 @@ async function onResolveConflict(entryId: string, pick: 'ours' | 'theirs'): Prom
     fail(e)
   } finally {
     resolvingConflict.value = false
+  }
+}
+async function onResolveVersionedConflict(conflictId: string, pick: 0 | 1): Promise<void> {
+  const s = props.store
+  if (!s || resolvingVersionedConflict.value) return
+  resolvingVersionedConflict.value = true
+  try {
+    await s.resolveVersionedConflictOp(conflictId, pick)
+    msg.value = t('cloudCard.conflictResolvedMsg')
+    msgKind.value = 'ok'
+  } catch (e) {
+    fail(e)
+  } finally {
+    resolvingVersionedConflict.value = false
   }
 }
 
@@ -863,6 +887,16 @@ const hasDuplicateNames = computed(() => {
       <p class="block-title">{{ t('cloudCard.conflictTitle') }}</p>
       <p class="conflict-banner">{{ t('cloudCard.conflictBanner', { count: conflictCount }) }}</p>
       <MergeConflictList :conflicts="mergeConflicts" :disabled="resolvingConflict" @resolve="onResolveConflict" />
+      <template v-if="versionedConflicts.length > 0">
+        <p class="conflict-subtitle">{{ t('cloudCard.versionedConflictTitle') }}</p>
+        <VersionedConflictList
+          :conflicts="versionedConflicts"
+          :entries="vaultEntries"
+          :tags="vaultTags"
+          :disabled="resolvingVersionedConflict"
+          @resolve="onResolveVersionedConflict"
+        />
+      </template>
     </div>
     <div v-if="conflictCopies.length > 0" class="copies-block">
       <p class="block-title">{{ t('cloudCard.copiesTitle') }}</p>

@@ -117,8 +117,12 @@ function makeStore(over: Partial<Record<string, unknown>> = {}): Parameters<type
     },
     settings: { backupKdfProfile: 'fast' },
     conflictCount: { value: 3 },
+    versionedConflictCount: { value: 0 },
     replaceAllOp: vi.fn(async () => {}),
     addMergeConflictsOp: vi.fn(async () => {}),
+    addVersionedConflictsOp: vi.fn(async () => {}),
+    resolveVersionedConflictOp: vi.fn(async () => {}),
+    setVersionedConflictResolver: vi.fn(),
     saveSourceCredOp: vi.fn(async () => {}),
     removeSourceCredOp: vi.fn(async () => {}),
     sealWithDek: vi.fn(async () => null as string | null),
@@ -461,6 +465,39 @@ describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调
       expect(typeof s2.put).toBe('function')
     }
     expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
+  })
+
+  it('版本化冲突账本接线（Task 15）：镜像桥 addVersionedConflictsOp、versionedConflictCount 独立计数、注册解决器', async () => {
+    const addVersionedConflictsOp = vi.fn(async () => {})
+    const setVersionedConflictResolver = vi.fn()
+    const store = makeStore({
+      conflictCount: { value: 1 },
+      versionedConflictCount: { value: 2 },
+      addVersionedConflictsOp,
+      setVersionedConflictResolver,
+    })
+    createExtensionCloudRunner({ store, t })
+    expect(setVersionedConflictResolver).toHaveBeenCalledWith(expect.any(Function))
+    const recs = [{ id: 'c1' }] as never
+    expect(() => deps().onVersionedConflicts!(recs as never, 'webdav')).not.toThrow()
+    expect(addVersionedConflictsOp).toHaveBeenCalledWith('webdav', recs)
+    // legacy 与 v2 分源计数：legacy conflictCount 不被 versionedConflictCount 污染
+    expect(deps().conflictCount!()).toBe(1)
+    expect(deps().versionedConflictCount!()).toBe(2)
+    // 注册的解决器：源不存在（adapter 无 backupSources）→ 抛「版本化冲突不存在」
+    const resolver = setVersionedConflictResolver.mock.calls[0]![0] as (id: string, pick: 0 | 1, sourceId: string) => Promise<void>
+    await expect(resolver('c1', 0, 'webdav')).rejects.toThrow('版本化冲突不存在')
+    // 镜像入库失败仅告警不扩散（fire-and-forget）
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const failing = makeStore({ addVersionedConflictsOp: vi.fn(async () => { throw new Error('vault locked') }) })
+      createExtensionCloudRunner({ store: failing, t })
+      expect(() => deps().onVersionedConflicts!(recs as never, 'webdav')).not.toThrow()
+      await new Promise((r) => setTimeout(r, 0))
+      expect(warnSpy).toHaveBeenCalledWith('[cloudAutoSync] 版本化冲突记录入库失败', expect.any(Error))
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
   it('锁定/缺租约新用例零网络：不触达 storageAdapter/fetch，构造租约不发起 Web Locks request', async () => {

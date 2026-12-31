@@ -2,14 +2,14 @@
   同步健康摘要条（spec §5 ⑤ 配置归位/强提示，T11）：SyncPage 顶部两通道状态汇总。
   展示性组件（VTU 契约=字符串/数字入参）：云通道与浏览器通道摘要文本由 SyncPage 采集
   （cloudPlatform.loadAutoStatus / syncPlatform.readStatus，null=通道未配置不渲染）；
-  冲突计数来自 store.conflictCount——>0 渲染高亮徽标（desktop 横幅强提示即此，托盘 tooltip 记 backlog；
-  extension 弹层横幅同源语义）。
+  冲突计数来自 store.conflictCount + store.versionedConflictCount（legacy + v2 合计，SyncPage 汇总）
+  ——>0 渲染高亮徽标（desktop 横幅强提示即此，托盘 tooltip 记 backlog；extension 弹层横幅同源语义）。
 -->
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 
 defineProps<{
-  /** 未裁决条目冲突数（store.conflictCount） */
+  /** 未裁决冲突合计（store.conflictCount + store.versionedConflictCount） */
   conflicts: number
   /** 云同步通道摘要文本（宿主 loadAutoStatus 已格式化）；null=通道未配置/无数据，不渲染 */
   cloudText: string | null

@@ -115,6 +115,10 @@ export interface CloudRunnerDeps {
   onConflicts?(count: number): void
   /** 未裁决冲突数读取器（宿主自 store conflictCount 闭包提供；缺省按 0 上报） */
   conflictCount?(): number
+  /** [可选·版本化同步] v2 未裁决冲突数读取器（宿主自 store.versionedConflictCount 账本闭包提供）。
+   *  提供时 onConflicts 以账本值为准（镜像完成后宿主账本即计数源，裁决后即时反映）；缺省沿用
+   *  最近一轮 v2 结果内存计数 versionedOpenConflictCount（独立 runner/测试场景） */
+  versionedConflictCount?(): number
   /** apply 轮产出的条目冲突入库（宿主桥 store.addMergeConflictsOp 持久化，T11 裁决列表消费）；
    *  fire-and-forget：入库失败不影响同步结果（下轮合并重报） */
   onMergeConflicts?(conflicts: EntryConflict[]): void
@@ -134,9 +138,9 @@ export interface CloudRunnerDeps {
   loadVersionedState?(sourceId: string): Promise<VersionedSyncState>
   /** [可选·版本化同步] 该源 v2 持久状态回写（core saveVersionedSyncState） */
   saveVersionedState?(sourceId: string, state: VersionedSyncState): Promise<void>
-  /** [可选·版本化同步] primary v2 未裁决冲突记录（open ConflictRecord[]）回调（fire-and-forget；
-   *  Task 15 接入宿主冲突账本镜像；缺省 no-op） */
-  onVersionedConflicts?(records: ConflictRecord[]): void
+  /** [可选·版本化同步] primary v2 未裁决冲突记录（open ConflictRecord[]）+ 所属 primary 源 id 回调
+   *  （fire-and-forget；Task 15 接入宿主冲突账本镜像；缺省 no-op） */
+  onVersionedConflicts?(records: ConflictRecord[], sourceId?: string): void
 }
 
 function errMsg(err: unknown): string {
@@ -271,7 +275,11 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     versionedPrimaryId = sourceId
     versionedOpenConflictCount = 0
   }
-  const onConflictsCount = (): number => (deps.conflictCount?.() ?? 0) + versionedOpenConflictCount
+  // 合计未裁决数 = legacy conflictCount + v2 计数：宿主提供 versionedConflictCount（账本闭包）时以
+  // 账本为计数源（after mirror / 裁决后即时准确，且不再叠加内存计数防双计）；缺省用内存跟踪值
+  const v2ConflictCount = (): number =>
+    deps.versionedConflictCount !== undefined ? deps.versionedConflictCount() : versionedOpenConflictCount
+  const onConflictsCount = (): number => (deps.conflictCount?.() ?? 0) + v2ConflictCount()
 
   const versionedDepsReady = (): boolean =>
     deps.makeSyncStore !== undefined &&
@@ -456,7 +464,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     // v2 primary 未裁决冲突（open）→ 宿主镜像回调（Task 15 接入冲突账本；fire-and-forget）
     if (primaryResult !== null) {
       versionedOpenConflictCount = primaryResult.conflicts.length
-      safeNotify(() => deps.onVersionedConflicts?.(primaryResult.conflicts))
+      safeNotify(() => deps.onVersionedConflicts?.(primaryResult.conflicts, primary.source.id))
     }
     // replica 旧路径条目冲突入库（与 legacy 通道同口径；fire-and-forget，回调抛错不中断后续回写）
     if (replica !== null && replica.conflicts.length > 0) safeNotify(() => deps.onMergeConflicts?.(replica.conflicts))

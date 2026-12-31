@@ -219,7 +219,7 @@ describe('版本化 primary 路由（Task 14）', () => {
     expect(h.saveContentHash).toHaveBeenLastCalledWith(await contentHashVault(VA))
     expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
     expect(h.onProgress).toHaveBeenCalledWith(1, 1)
-    expect(h.onVersionedConflicts).toHaveBeenCalledWith([])
+    expect(h.onVersionedConflicts).toHaveBeenCalledWith([], 's1')
     expect(h.onConflicts).toHaveBeenCalledWith(0)
   })
 
@@ -232,7 +232,7 @@ describe('版本化 primary 路由（Task 14）', () => {
     expect(h.persistAdopted).not.toHaveBeenCalled()
     expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已是最新')
     expect(h.saveContentHash).toHaveBeenLastCalledWith(await contentHashVault(empty))
-    expect(h.onVersionedConflicts).toHaveBeenCalledWith([])
+    expect(h.onVersionedConflicts).toHaveBeenCalledWith([], 's1')
     expect(h.onProgress).toHaveBeenCalledWith(1, 1)
   })
 
@@ -893,6 +893,7 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     })
     await createCloudSyncRunner(a2.deps).run()
     expect(a2.onVersionedConflicts).toHaveBeenCalledTimes(1)
+    expect(a2.onVersionedConflicts.mock.calls[0]![1]).toBe('s1')
     const records = a2.onVersionedConflicts.mock.calls[0]![0] as ConflictRecord[]
     expect(records).toHaveLength(1)
     expect(records[0]).toMatchObject({ kind: 'entry', targetId: 'a', field: 'label', resolved: false })
@@ -904,6 +905,17 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     a2.deps.makeSyncLease = () => ({ acquire: async () => null, isAvailable: () => false })
     await createCloudSyncRunner(a2.deps).run()
     expect(a2.onConflicts).toHaveBeenLastCalledWith(2)
+    // 宿主提供 versionedConflictCount 账本读取器时以账本为准：不再叠加内存计数（镜像后账本即计数源，
+    // 避免 legacy + v2 双计）；回退旧路径时 legacy 计数不变
+    const ledgerCount = vi.fn(() => 1)
+    const a3 = makeVersionedDeps({
+      store: shared, states: statesA, lease: new MemorySyncLease(),
+      getVaultJson: () => vaultA, deviceId: async () => 'dev-a', persistAdopted: persistAdoptedA,
+      conflictCount: () => 2, versionedConflictCount: ledgerCount,
+    })
+    await createCloudSyncRunner(a3.deps).run()
+    expect(ledgerCount).toHaveBeenCalled()
+    expect(a3.onConflicts).toHaveBeenLastCalledWith(3) // legacy 2 + 账本 v2 open 1（非 2+2）
   })
 
   it('runVersionedManual / isVersionedPrimarySource：eligible 走 v2 无确认门；ineligible/busy/不可用语义正确', async () => {

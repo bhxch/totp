@@ -27,6 +27,11 @@ export function fakeStore(overrides: Record<string, unknown> = {}): any {
     // I2 终审：ABE 标记源（至多一个、无载荷；securityPlatform 服务密文联动判定用）
     abeSource: ref<{ kind: 'abe' } | null>(null),
     conflictCount: ref(0),
+    versionedConflicts: ref([]),
+    versionedConflictCount: computed(() => 0),
+    addVersionedConflictsOp: vi.fn(async () => {}),
+    resolveVersionedConflictOp: vi.fn(async () => {}),
+    setVersionedConflictResolver: vi.fn(),
     initStore: vi.fn(async () => {}),
     commitSettings: vi.fn(async () => {}),
     lock: vi.fn(),
