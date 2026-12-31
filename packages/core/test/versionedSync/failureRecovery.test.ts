@@ -484,7 +484,7 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
       expect(afterFail.localHead).not.toBe(stateBefore.localHead)
       expect(afterFail.headDoc!.parents).toEqual([stateBefore.localHead])
       expect(await a.readVaultJson()).toBe(vaultBefore)
-      // 云端允许已有合并修订（无本端 ref 指向亦无害），不得指向缺失修订
+      // 合并修订与 own ref 已发布（仅本地状态停在本地提交头）；任何 ref 不得指向缺失修订
       assertNoRefToMissing(env)
       expect(env.server.since(mark).some((e) => e.method === 'DELETE')).toBe(false)
       const retry = notBusy(await sync(a))
@@ -496,28 +496,28 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
     }
     // pull 合并：零云写、状态/vault 不前移，重试成功
     {
-    const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
-    await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
-    await sync(b)
-    await edit(a, (v) => { findEntry(v, 'x1').note = 'local-edit'; v.updatedAt = 2002 })
-    const stateBefore = await a.readState()
-    const vaultBefore = await a.readVaultJson()
-    const mark = env.server.mark()
-    await expect(
-      a.sync({ mode: 'pull', applyVaultJson: async () => { throw new Error('apply boom') } }),
-    ).rejects.toThrow('apply boom')
-    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
-    expect(await a.readState()).toEqual(stateBefore)
-    expect(await a.readVaultJson()).toBe(vaultBefore)
-    const pulled = notBusy(await a.sync({ mode: 'pull' }))
-    expect(pulled.action).toBe('merged')
-    expect(pulled.state.pendingPublish).toBe(true)
-    const applied = notBusy(await sync(a))
-    expect(applied.action).toBe('uploaded')
-    expect(applied.state.pendingPublish).toBe(false)
-    await sync(b)
-    expect(await converged([a, b])).toBe(true)
-    expect(findEntry(await b.readVault(), 'x1').note).toBe('local-edit')
+      const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+      await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
+      await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'local-edit'; v.updatedAt = 2002 })
+      const stateBefore = await a.readState()
+      const vaultBefore = await a.readVaultJson()
+      const mark = env.server.mark()
+      await expect(
+        a.sync({ mode: 'pull', applyVaultJson: async () => { throw new Error('apply boom') } }),
+      ).rejects.toThrow('apply boom')
+      expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+      expect(await a.readState()).toEqual(stateBefore)
+      expect(await a.readVaultJson()).toBe(vaultBefore)
+      const pulled = notBusy(await a.sync({ mode: 'pull' }))
+      expect(pulled.action).toBe('merged')
+      expect(pulled.state.pendingPublish).toBe(true)
+      const applied = notBusy(await sync(a))
+      expect(applied.action).toBe('uploaded')
+      expect(applied.state.pendingPublish).toBe(false)
+      await sync(b)
+      expect(await converged([a, b])).toBe(true)
+      expect(findEntry(await b.readVault(), 'x1').note).toBe('local-edit')
     }
   })
 

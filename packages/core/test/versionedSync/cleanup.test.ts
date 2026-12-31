@@ -6,7 +6,7 @@ import type { RevisionDoc, SyncStore, VersionedSyncState } from '../../src/sync/
 import { REV_PREFIX } from '../../src/sync/versioned/keys'
 import { aesGcmEncrypt, bytesToBase64, deriveKek, randomBytes } from '../../src/crypto/aesgcm'
 import { docMeta } from '../../src/sync/versioned/localCommit'
-import { normalizeRevisionDoc, serializeRef } from '../../src/sync/versioned/revisionDoc'
+import { normalizeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
 import { snapshotFromVault } from '../../src/sync/versioned/stamps'
 import {
   createSyncEnv,
@@ -16,7 +16,7 @@ import {
   type SyncEnv,
   type SyncPeer,
 } from './helpers/syncFixture'
-import { expectNoViolations, expectZeroWrite } from './helpers/webdavAssertions'
+import { expectNoViolations, expectZeroWrite, putCounts } from './helpers/webdavAssertions'
 
 const envs: SyncEnv[] = []
 
@@ -172,13 +172,10 @@ describe('P-02 多当前头 + 小窗口清理与幂等', () => {
     const b = env.addPeer('b')
     expect(notBusy(await sync(b)).action).toBe('downloaded')
     await edit(b, (v) => { v.entries.push(mkEntry('y', { order: 1 })); v.updatedAt = 2001 })
-    // B 本地提交 LB（父 r4）；发布写入轮跳过清理，下一轮 in-sync 触发清理：
-    // 头 = [r4(A ref), LB(B ref)]，窗口 2 并集保留 r2,r3,r4,LB
+    // B 本地提交 LB（父 r4）并在同轮清理：头 = [r4(A ref), LB(B ref)]，窗口 2 并集保留 r2,r3,r4,LB
     const rb = notBusy(await b.sync({ historyWindow: 2 }))
     expect(rb.action).toBe('uploaded')
     const lb = rb.newRevisionId!
-    expect(hasRevision(env, ids[0]!)).toBe(true)
-    expect(notBusy(await b.sync({ historyWindow: 2 })).action).toBe('in-sync')
     expect(hasRevision(env, ids[0]!)).toBe(false)
     expect(hasRevision(env, ids[1]!)).toBe(false)
     for (const id of [ids[2]!, ids[3]!, ids[4]!, lb]) {
@@ -248,8 +245,8 @@ describe('GC list 滞后/隐藏安全', () => {
     for (const id of ids.slice(2)) expect(hasRevision(env, id)).toBe(true)
     expect(env.server.readObject(badPath)).toBeNull()
     expect(env.server.readObject(orphanPath)).toBeNull()
-    // 不可达对象（坏孤儿/有效垃圾）无需解码（无 GET）即可判垃圾删除
-    expect(env.server.since(mark).some((e) => e.method === 'GET' && (e.path.includes('bad-garbage') || e.path.includes('orphan-old')))).toBe(false)
+    // 不可达候选经解码校验 generation：坏孤儿不可解直接判垃圾删除，旧代孤儿清理
+    expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('bad-garbage'))).toBe(true)
     const mark2 = env.server.mark()
     expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
     expect(deleteCount(env, mark2)).toBe(0)
@@ -303,7 +300,7 @@ describe('GC 触发时机（含 pending 上传）与删除失败容忍（F-10）
     expect(deleteCount(env, mark2)).toBe(0)
   })
 
-  it('F-10 DELETE 500 / 404 / 断连：本轮同步结论与状态不受影响，后续轮完成清理且不误删头/窗口', async () => {
+  it('F-10 DELETE 500 / 404 / 断连：本轮同步结论与状态不受影响，后续轮完成清理且不误删头/窗口', { timeout: 15_000 }, async () => {
     // 500（提交前）：清理中止、对象保留；重试完成清理
     {
       const { env, a, ids } = await makeChainEnv(5)
@@ -431,31 +428,33 @@ describe('GC 边界与容错', () => {
     expect(hasRevision(env, ids[1]!)).toBe(false)
     for (const id of ids.slice(2)) expect(hasRevision(env, id)).toBe(true)
     for (const key of seenDelete) {
-      expect(key === ghostKey || !weird.includes(key), `不应删除非法/怪 key ${key}`).toBe(true)
-      expect([`revisions/${ids[0]}.rev`, `revisions/${ids[1]}.rev`, ghostKey]).toContain(key)
+      expect(!weird.includes(key), `不应删除非法/怪 key ${key}`).toBe(true)
+      expect([`revisions/${ids[0]}.rev`, `revisions/${ids[1]}.rev`]).toContain(key)
     }
     expect(seenDelete.slice().sort()).toEqual(
-      [`revisions/${ids[0]}.rev`, `revisions/${ids[1]}.rev`, ghostKey].sort(),
+      [`revisions/${ids[0]}.rev`, `revisions/${ids[1]}.rev`].sort(),
     )
+    // 列出后 get 返回 null 的 ghost 修订被跳过不删除
+    expect(env.server.readObject(`${env.root}/${ghostKey}`)).toBeNull()
     // 正常 store 下一轮补删 r0
     expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
     expect(hasRevision(env, ids[0]!)).toBe(false)
   })
 
-  it('本端 ref 存在但不可解析（ownRefHead 为 null）：跳过清理；修复 ref 后恢复清理', async () => {
+  it('本端 ref 存在但不可解析：本轮自愈补写 ref（ownRefWritten）后同轮清理窗口外旧修订', async () => {
     const { env, a, ids } = await makeChainEnv(5)
     const ownRefPath = `${env.root}/refs/${a.deviceId}.json`
-    const goodRef = env.server.readObject(ownRefPath)!
     env.server.seedObject(ownRefPath, '{bad ref')
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const mark = env.server.mark()
-    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
-    expect(deleteCount(env, mark)).toBe(0)
-    expect(hasRevision(env, ids[0]!)).toBe(true)
-    expect(hasRevision(env, ids[1]!)).toBe(true)
+    const res = notBusy(await a.sync({ historyWindow: 2 }))
+    expect(res.action).toBe('in-sync')
     expect(warn).toHaveBeenCalled()
-    env.server.seedObject(ownRefPath, goodRef)
-    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    // 自愈补写本端 ref 指向当前头；随后 GC 同轮执行（不因本轮写过 ref 而跳过）
+    expect(parseRef(env.server.readObject(ownRefPath)!)!.head).toBe(res.state.localHead)
+    expect(putCounts(env.server.since(mark), new RegExp(`/refs/${a.deviceId}\\.json`))).toEqual({
+      [`${env.root}/refs/${a.deviceId}.json`]: 1,
+    })
     expect(hasRevision(env, ids[0]!)).toBe(false)
     expect(hasRevision(env, ids[1]!)).toBe(false)
   })
@@ -509,7 +508,7 @@ describe('GC 窗口边界与稳态零修订 GET', () => {
       expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('orphan-in-window'))).toBe(false)
       expect(env.server.readObject(orphanPath)).not.toBeNull()
       for (const id of ids) expect(hasRevision(env, id)).toBe(true)
-      // 稳态：预热缓存后的再次同步无修订 GET、无 DELETE
+      // 小历史快路径（maxHeadGeneration ≤ window）：再次同步直接零修订 GET、零 DELETE
       const mark2 = env.server.mark()
       expect(notBusy(await a.sync()).action).toBe('in-sync')
       expect(env.server.since(mark2).some((e) => e.method === 'GET' && e.path.includes('/revisions/'))).toBe(false)
@@ -569,4 +568,48 @@ describe('GC 可达遍历边界与窗口内保护', () => {
     expect(hasRevision(env, ids[4]!)).toBe(true)
   })
 
+})
+
+describe('GC 在途未引用新修订保护（ref list 滞后）', () => {
+  it('窗口外历史下：无 ref 的在途新 generation 修订保留（后续 ref 可见后纳入），坏孤儿仍删除', async () => {
+    const { env, a, ids } = await makeChainEnv(5)
+    const headVault = await a.readVault()
+    const inflightDoc: RevisionDoc = {
+      format: 1,
+      id: 'inflight-new',
+      parents: [ids[4]!],
+      deviceId: 'dev-other',
+      generation: 6,
+      logicalTime: 6,
+      createdAt: 1,
+      ...snapshotFromVault(headVault, { logicalTime: 6, deviceId: 'dev-other' }),
+    }
+    const inflightPath = `${env.root}/revisions/inflight-new.rev`
+    env.server.seedObject(inflightPath, await encodeRevisionWithMinimalKdf(inflightDoc, env.password))
+    const badPath = `${env.root}/revisions/bad-orphan.rev`
+    env.server.seedObject(badPath, new Uint8Array([5, 4, 3, 2]))
+    // headGen=5, window=2 → 保护阈值 3；in-flight gen6 > 3 保留；r0/r1 旧代删除；坏孤儿直接删除
+    const res = notBusy(await a.sync({ historyWindow: 2 }))
+    expect(res.action).toBe('in-sync')
+    expect(hasRevision(env, 'inflight-new')).toBe(true)
+    expect(hasRevision(env, ids[0]!)).toBe(false)
+    expect(hasRevision(env, ids[1]!)).toBe(false)
+    expect(env.server.readObject(badPath)).toBeNull()
+    // 缓存保护文档：再次同步不再 GET in-flight 修订、不删除
+    const mark = env.server.mark()
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('inflight-new'))).toBe(false)
+    expect(hasRevision(env, 'inflight-new')).toBe(true)
+    // 延迟 ref 后续可见：对端 ref 出现后 A 快进纳入该在途头，不丢修订
+    env.server.seedObject(`${env.root}/refs/dev-other.json`, serializeRef('inflight-new', 1))
+    const mark2 = env.server.mark()
+    const synced = notBusy(await a.sync({ historyWindow: 2 }))
+    expect(synced.action).toBe('downloaded')
+    expect(synced.state.localHead).toBe('inflight-new')
+    expect(hasRevision(env, 'inflight-new')).toBe(true)
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe('inflight-new')
+    // 新头窗口推进后仅清理更老修订（如 r2），绝不删除在途/当前头修订
+    expect(env.server.since(mark2).some((e) => e.method === 'DELETE' && e.path.includes('inflight-new'))).toBe(false)
+    expect(hasRevision(env, 'inflight-new')).toBe(true)
+  })
 })

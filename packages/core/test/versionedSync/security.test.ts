@@ -472,4 +472,48 @@ describe('N-07 多源隔离与密封状态；错误消息不含明文/口令', (
     expect(msg).not.toContain('错误口令')
     expect(msg).not.toContain(p3.cred.password)
   })
+  it('同存储多 sourceId（同一密封域）按源隔离、互不污染；原始存储无明文', async () => {
+    const sharedState = createMemoryStorage()
+    const splitStorage = (vaultStore: StorageAdapter): StorageAdapter => ({
+      get: (key) => (key === VAULT_KEY ? vaultStore.get(key) : sharedState.get(key)),
+      set: (key, value) => (key === VAULT_KEY ? vaultStore.set(key, value) : sharedState.set(key, value)),
+      delete: (key) => (key === VAULT_KEY ? vaultStore.delete(key) : sharedState.delete(key)),
+    })
+    const envA = await makeEnv({ password: '口令甲' })
+    const envB = await makeEnv({ password: '口令乙' })
+    const pA = envA.addPeer('pa', {
+      storage: splitStorage(createMemoryStorage()),
+      sourceId: 'srcA',
+      deviceId: 'dev-a1',
+    })
+    const pB = envB.addPeer('pb', {
+      storage: splitStorage(createMemoryStorage()),
+      sourceId: 'srcB',
+      deviceId: 'dev-b1',
+    })
+    const sharedSeal = makeSeal('shared-dek')
+    const sentinel = 'SENTINEL-SHARED-BAG-ONLY'
+    await pA.writeVault(mkVault([mkEntry('a1', { issuer: sentinel })]))
+    await pB.writeVault(mkVault([mkEntry('b1', { issuer: 'source-b' })]))
+    const rA = notBusy(await pA.sync(sealedStateOverrides(pA, sharedSeal)))
+    const rB = notBusy(await pB.sync(sealedStateOverrides(pB, sharedSeal)))
+    const sA = await loadVersionedSyncState(sharedState, 'srcA', sharedSeal)
+    const sB = await loadVersionedSyncState(sharedState, 'srcB', sharedSeal)
+    expect(sA.localHead).toBe(rA.state.localHead)
+    expect(sB.localHead).toBe(rB.state.localHead)
+    expect(sA.headDoc!.vault.entries.map((e) => e.uuid)).toEqual(['a1'])
+    expect(sB.headDoc!.vault.entries.map((e) => e.uuid)).toEqual(['b1'])
+    await expect(loadVersionedSyncState(sharedState, 'missing', sharedSeal)).resolves.toEqual(
+      expect.objectContaining({ localHead: null }),
+    )
+    await expect(loadVersionedSyncState(sharedState, 'srcA', makeSeal('wrong-dek'))).resolves.toEqual(
+      expect.objectContaining({ localHead: null }),
+    )
+    const raw = await sharedState.get(VERSIONED_SYNC_STATE_KEY)
+    expect(raw).not.toBeNull()
+    for (const secret of [sentinel, '口令甲', '口令乙', 'JBSWY3DPEHPK3PXP', 'shared-dek']) {
+      expect(raw!).not.toContain(secret)
+    }
+  })
+
 })

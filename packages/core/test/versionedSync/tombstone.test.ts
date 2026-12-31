@@ -195,9 +195,6 @@ describe('H-04 墓碑随快照复制且清理不丢墓碑', () => {
       const r = notBusy(await sync(a, { historyWindow: 2 }))
       expect(r.state.headDoc!.tombstones).toContainEqual(tomb)
     }
-    // 发布写入轮跳过清理；稳态 in-sync 轮触发历史清理
-    const cleaned = notBusy(await sync(a, { historyWindow: 2 }))
-    expect(cleaned.action).toBe('in-sync')
     const graph = await env.loadGraph()
     expect(graph.nodes.size).toBeLessThan(7)
     // 最新头修订仍包含墓碑
