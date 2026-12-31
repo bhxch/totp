@@ -352,7 +352,7 @@ runGDriveContract(
 )
 
 describe('Google Drive SyncStore 工厂与 provider 白名单（O-13）', () => {
-  it('createSyncStore 分发 gdrive；isVersionedSyncProvider 放行 webdav/s3/gdrive/onedrive，gist 仍抛未实现', () => {
+  it('createSyncStore 分发 gdrive；isVersionedSyncProvider 放行全部五个 provider', () => {
     const store = createSyncStore(defaultCred())
     expect(typeof store.list).toBe('function')
     expect(typeof store.get).toBe('function')
@@ -360,11 +360,9 @@ describe('Google Drive SyncStore 工厂与 provider 白名单（O-13）', () => 
     expect(typeof store.delete).toBe('function')
     const direct = createGDriveSyncStore(defaultCred())
     expect(typeof direct.list).toBe('function')
-    for (const provider of ['webdav', 's3', 'gdrive', 'onedrive'] as const) {
+    for (const provider of ['webdav', 's3', 'gdrive', 'onedrive', 'gist'] as const) {
       expect(isVersionedSyncProvider(provider)).toBe(true)
     }
-    expect(isVersionedSyncProvider('gist')).toBe(false)
-    expect(() => createSyncStore({ backend: 'gist', token: 't', gistId: 'g' })).toThrow('同步适配器尚未实现')
     expect(() => createSyncStore({ backend: 'ftp' } as unknown as CloudCred)).toThrow('未知的同步 provider')
   })
 })

@@ -153,11 +153,12 @@ describe('SyncStore 工厂、同步根与 provider 白名单', () => {
     expect(() => resolveSyncRoot({ ...base, objectPath: '../x' })).toThrow('云端路径不允许相对段')
   })
 
-  it('createSyncStore：webdav/s3/gdrive/onedrive 返回适配器；gist 抛 同步适配器尚未实现', () => {
+  it('createSyncStore：webdav/s3/gdrive/onedrive/gist 返回适配器', () => {
     const s3Cred: CloudCred = { backend: 's3', region: 'us-east-1', bucket: 'b', accessKeyId: 'a', secretAccessKey: 's' }
     const gdriveCred: CloudCred = { backend: 'gdrive', accessToken: 't' }
     const onedriveCred: CloudCred = { backend: 'onedrive', accessToken: 't' }
-    for (const cred of [base, s3Cred, gdriveCred, onedriveCred]) {
+    const gistCred: CloudCred = { backend: 'gist', token: 't', gistId: 'g' }
+    for (const cred of [base, s3Cred, gdriveCred, onedriveCred, gistCred]) {
       const store = createSyncStore(cred)
       expect(typeof store.list).toBe('function')
       expect(typeof store.get).toBe('function')
@@ -165,19 +166,14 @@ describe('SyncStore 工厂、同步根与 provider 白名单', () => {
       expect(typeof store.delete).toBe('function')
     }
 
-    const unsupported: CloudCred[] = [{ backend: 'gist', token: 't', gistId: 'g' }]
-    for (const cred of unsupported) {
-      expect(() => createSyncStore(cred)).toThrow('同步适配器尚未实现')
-    }
     // 运行时未知 backend（绕过类型联合）
     expect(() => createSyncStore({ backend: 'ftp' } as unknown as CloudCred)).toThrow('未知的同步 provider')
   })
 
-  it('isVersionedSyncProvider 白名单放行 webdav/s3/gdrive/onedrive，gist 仍排除', () => {
-    for (const p of ['webdav', 's3', 'gdrive', 'onedrive'] as const) {
+  it('isVersionedSyncProvider 白名单放行 webdav/s3/gdrive/onedrive/gist', () => {
+    for (const p of ['webdav', 's3', 'gdrive', 'onedrive', 'gist'] as const) {
       expect(isVersionedSyncProvider(p)).toBe(true)
     }
-    expect(isVersionedSyncProvider('gist')).toBe(false)
   })
 
   it('createWebdavSyncStore 各方法经 cloudFetch 透传 cred.proxy', async () => {

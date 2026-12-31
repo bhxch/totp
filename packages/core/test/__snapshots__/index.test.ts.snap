@@ -107,6 +107,7 @@ exports[`@totp/core 桶导出面（防漏导出/改名破坏消费方） > 导�
   "createGDriveBackend",
   "createGDriveSyncStore",
   "createGistBackend",
+  "createGistSyncStore",
   "createMemoryStorage",
   "createOneDriveBackend",
   "createOneDriveSyncStore",
