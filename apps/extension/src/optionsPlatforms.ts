@@ -21,7 +21,7 @@ import {
 import {
   CLIPBOARD_CLEAR_DELAY_MS, normalizeAutoPrefs,
   type BackupPlatform, type CloudAutoPrefs, type CloudPlatform, type ImportSchemesApi, type SecurityPlatform,
-  type SyncPlatform, type VueStore,
+  type SyncPlatform, type VersionedManualSyncResult, type VueStore,
 } from '@totp/ui'
 // host 工厂经 '@totp/ui/host' 子出口导入(理由见 host/index.ts 头注释)
 import { createSecurityOpsFromStore, createStoreBackedCloudPlatform, downloadBlob } from '@totp/ui/host'
@@ -122,6 +122,10 @@ export interface OptionsCloudPlatformDeps {
   autoPrefs: CloudAutoPrefsChannel
   /** 审查 I1 恢复闭环:手动同步全部目标成功 → 复位凭据失效警示并重启跟随轮询 */
   onManualSynced?(): void
+  /** [可选·版本化同步] 手动同步入口(注入同一 runner 实例的 v2 manual 轮;CloudCard 优先经此入口) */
+  runVersionedManualSync?(): Promise<VersionedManualSyncResult | null>
+  /** [可选·版本化同步] 重置救济前置判定(该源是否 eligible v2 primary;true 时 CloudCard 拒绝旧式重置) */
+  isVersionedPrimarySource?(sourceId: string): Promise<boolean>
 }
 
 export function createOptionsCloudPlatform(deps: OptionsCloudPlatformDeps): CloudPlatform {
@@ -154,6 +158,9 @@ export function createOptionsCloudPlatform(deps: OptionsCloudPlatformDeps): Clou
       }
     },
     onManualSynced: deps.onManualSynced,
+    // 版本化同步手动入口/重置判定（Task 14 评审）：options App 注入同一 runner 实例回调
+    ...(deps.runVersionedManualSync ? { runVersionedManualSync: deps.runVersionedManualSync } : {}),
+    ...(deps.isVersionedPrimarySource ? { isVersionedPrimarySource: deps.isVersionedPrimarySource } : {}),
     // ③ 每源代理：浏览器无法 per-request 代理，扩展端不渲染代理控件（UI 提示走浏览器/系统代理）
     proxySupport: false,
   })

@@ -215,7 +215,10 @@ describe('host createCloudSyncRunnerForStore 版本化装配', () => {
     const makeSyncStore = vi.fn(() => fakeSyncStore())
     const { o } = makeOverrides({ makeSyncLease, makeSyncStore })
     const lockedStore = makeStore(vault([entry('a')]), { locked: ref(true) })
+    const adapterGet = vi.spyOn(adapter, 'get')
     await createCloudSyncRunnerForStore(lockedStore as never, adapter, o).run('auto')
+    expect(adapterGet).not.toHaveBeenCalled() // 锁定态零本地存储读取/零网络
+    adapterGet.mockRestore()
     expect(makeSyncLease).not.toHaveBeenCalled()
     expect(makeSyncStore).not.toHaveBeenCalled()
     expect(createCloudBackend).not.toHaveBeenCalled()
@@ -240,8 +243,31 @@ describe('host createCloudSyncRunnerForStore 版本化装配', () => {
     await createCloudSyncRunnerForStore(store as never, adapter, o).run('auto')
     expect(legacy.putCount).toBeGreaterThanOrEqual(1)
     expect(await adapter.get('cloudSyncStateV2')).toBeNull()
-    // 宿主工厂默认 makeSyncStore = core createSyncStore：经 deps 捕获验证为真实工厂（webdav cred 构造 SyncStore）
-    // 这里用 mock '@totp/ui' 捕获 deps 的方式另测（见 extension/desktop 工厂测试覆盖默认 createSyncStore 形状）
+  })
+
+  it('runVersionedManual/isVersionedPrimarySource 经 host 装配暴露：eligible 走 v2；缺租约返回 null/false 零旧写', async () => {
+    const adapter = await seededAdapter([src('s1')], 'dev-a')
+    const shared = fakeSyncStore()
+    const makeSyncLease = vi.fn(() => new MemorySyncLease())
+    const { o } = makeOverrides({ makeSyncStore: () => shared, makeSyncLease })
+    const store = makeStore(vault([entry('a', { label: 'A' })]))
+    const runner = createCloudSyncRunnerForStore(store as never, adapter, o)
+    await expect(runner.isVersionedPrimarySource('s1')).resolves.toBe(true)
+    await expect(runner.runVersionedManual()).resolves.toEqual({ ok: true })
+    expect(makeSyncLease).toHaveBeenCalledWith('s1')
+    expect(shared.puts).toBeGreaterThanOrEqual(2)
+    expect(shared.map.has('refs/dev-a.json')).toBe(true)
+    expect(await adapter.get('cloudSyncState')).toBeNull() // 旧 SourceSyncState 不写
+    expect(await adapter.get('cloudSyncStateV2')).toContain('"s1"')
+    // 缺租约（宿主锁 API 不可用）：入口返回 null、判定 false，不产生旧对象写入（交回调用方旧流程）
+    const legacy = fakeBackend()
+    mockState.backend = () => legacy
+    const adapter2 = await seededAdapter([src('s1')], 'dev-a')
+    const { o: o2 } = makeOverrides({ makeSyncLease: () => null })
+    const runner2 = createCloudSyncRunnerForStore(makeStore(vault([entry('a', { label: 'A' })])) as never, adapter2, o2)
+    await expect(runner2.isVersionedPrimarySource('s1')).resolves.toBe(false)
+    await expect(runner2.runVersionedManual()).resolves.toBeNull()
+    expect(legacy.putCount).toBe(0)
   })
 
   it('host 装配下 v2 两设备同字段冲突：onVersionedConflicts 收 open ConflictRecord，onConflicts=legacy+v2 open', async () => {

@@ -374,6 +374,7 @@
     "resetConfirm": "将用当前备份口令重新加密并覆盖云端源「{name}」的对象，云端旧数据将被替换。确认重置？",
     "confirmReset": "确认重置",
     "reset": "已重置",
+    "resetVersionedUnsupported": "该源使用版本化同步，不能用旧方式重置云端；请确认口令后重新同步",
     "removeConfirmUnlocked": "移除源「{name}」？已保存的凭据将从本机删除，云端对象不受影响。",
     "removeConfirmLocked": "移除源「{name}」？本机保存的凭据缓存暂不可用，将随下次解锁对账自动清理；云端对象不受影响。",
     "confirmRemove": "确认移除",

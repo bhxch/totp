@@ -9,7 +9,14 @@ export interface SyncStore {
   delete(key: string): Promise<void>
 }
 export interface SyncLeaseHandle { release(): Promise<void> }
-export interface SyncLease { acquire(key: string): Promise<SyncLeaseHandle | null> }
+export interface SyncLease {
+  acquire(key: string): Promise<SyncLeaseHandle | null>
+  /** [可选] 租约后端可用性探测：runner 在 acquire 返回 null 后以 try/catch 调用——false 或抛错 =
+   *  租约后端不可用/调用失败，本轮回退旧同步路径；true/缺省 = 租约被其他上下文占用（busy 跳过态）。
+   *  实现应区分「占用」与「命令/API 失败」：最近一次 acquire 因后端错误失败时返回 false，
+   *  下一次 acquire 开始/成功后恢复 true（不得因一次暂时失败永久判定不可用）。 */
+  isAvailable?(): boolean | Promise<boolean>
+}
 export interface Stamp { logicalTime: number; deviceId: string }
 export type TargetKind = 'entry' | 'tag'
 export const ENTRY_SEMANTIC_FIELDS = ['type', 'issuer', 'label', 'secret', 'algorithm', 'digits', 'period', 'counter', 'note', 'icon', 'matchRules', 'tagIds', 'pinned', 'pin'] as const

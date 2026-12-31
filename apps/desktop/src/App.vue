@@ -45,8 +45,13 @@ const getStore = (): VueStore | null => store.value
 const schemesApi = createImportSchemesApi({ getAdapter })
 const backupPlatform = createBackupPlatform({ getStore, getAdapter, tr })
 // 云平台与自动云 runner（revSeal 三态/retentionNotes 拼接后清空内聚工厂）抽至 cloudPlatforms.ts
-const cloudPlatform = createCloudPlatform({ getStore, getAdapter, tr })
+// cloudSync 先行创建：cloudPlatform 的版本化手动入口/重置判定闭包引用同一 runner 实例
 const cloudSync = createDesktopCloudSync({ getStore, getAdapter, tr })
+const cloudPlatform = createCloudPlatform({
+  getStore, getAdapter, tr,
+  runVersionedManualSync: () => cloudSync.runVersionedManual(),
+  isVersionedPrimarySource: (id) => cloudSync.isVersionedPrimarySource(id),
+})
 // 自动备份双通道装配抽至 autoBackup.ts：store 未就绪时 isLocked 兜底 true → decideAutoRun skip，
 // 保证锁定态/未初始化永不自动写
 const auto = createDesktopAutoChannels({ getStore, getAdapter, doCloudSync: () => cloudSync.run() })

@@ -1,6 +1,6 @@
 import {
-  createSyncStore, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState, saveSyncState,
-  saveVersionedSyncState,
+  createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
+  loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState, saveSyncState, saveVersionedSyncState,
   type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease, type SyncStore,
   type Vault,
 } from '@totp/core'
@@ -9,6 +9,7 @@ import {
 // 以桩捕获 runner deps 并直调接线成员;相对路径导入不命中 vi.mock,已实测);生产为无害 ESM
 // 循环(index 纯 re-export,此处仅函数体内解引 live binding)。
 import { createCloudBackend, createCloudSyncRunner, requestMergeConfirm, setSyncProgress } from '@totp/ui'
+import type { CloudSyncRunner } from '@totp/ui'
 import type { VueStore } from '../store'
 import { requireRef, toGetter, type HostRef } from './internal'
 import { createRevSeal } from './revSeal'
@@ -21,11 +22,13 @@ import { createRevSeal } from './revSeal'
  * (rev 基线 + DEK seal,与手动通道共用 createRevSeal)/deviceId/makeBackend(五后端 switch)/
  * persistAdopted(replaceAllOp)/kdfProfile/sourceName/onMergeConflicts(fire-and-forget)/
  * conflictCount/onManualConfirm/onProgress/onError/onAuthFailure(条件注册)/run 包装。
- * 版本化同步新增接线(Task 14):makeSyncStore(缺省 core createSyncStore;不转发 OAuth onCredChange
- * 轮转回调,适配器直造可补齐)、loadVersionedState/saveVersionedState(core stateStore + 与旧 rev 基线
- * 同款 createRevSeal,分键 cloudSyncStateV2 旧键保留)、onVersionedConflicts(Task 15 接冲突账本镜像,
- * 当前透传可选宿主回调/缺省 no-op)。makeSyncLease 为可选 overrides 注入(扩展 Web Locks / 桌面 Tauri),
- * 缺省不传 → runner v2 不 eligible 回退旧同步路径。
+ * 版本化同步新增接线(Task 14 + 评审修复):makeSyncStore 缺省直造 GDrive/OneDrive 适配器并转发 OAuth
+ *  onCredChange 轮转回调(按 credsCache 凭证对象反查 sourceId → saveSourceCredOp 回存首推 fileId/轮转
+ *  token),其余 provider 走 core createSyncStore);loadVersionedState/saveVersionedState(core stateStore
+ *  + 与旧 rev 基线同款 createRevSeal,分键 cloudSyncStateV2 旧键保留)、onVersionedConflicts(Task 15 接
+ *  冲突账本镜像,当前透传可选宿主回调/缺省 no-op)。makeSyncLease 为可选 overrides 注入(扩展 Web Locks /
+ *  桌面 Tauri),缺省不传 → runner v2 不 eligible 回退旧同步路径。createCloudSyncRunnerForStore 返回
+ *  { run, runVersionedManual, isVersionedPrimarySource }(后两项供 CloudCard 版本化手动入口与重置判定)。
  * 注入差异(6 必选 + 1 可选 + 1 标志,全部已核实):
  * - t(非差异、必选注入):runner 状态摘要/retention 提示记录时取词,两端签名同型但绑定各自 i18n;
  * - contentHash(存储通道):desktop=localStorage cloudContentHash;extension=storage.local 同名键;
@@ -63,26 +66,27 @@ export interface CloudRunnerOverrides {
   onConflicts?(count: number): void
   /** 凭据失效转 run reject(extension 独有,T4):见文件头 overrides 清单 */
   authFailureThrows?: boolean
-  /** [可选·版本化同步] 凭据 → 版本化 SyncStore（缺省 core createSyncStore；测试可注入 fake） */
+  /** [可选·版本化同步] 凭据 → 版本化 SyncStore（缺省直造 GDrive/OneDrive 转发 onCredChange + 其余 core
+   *  createSyncStore；测试可注入 fake） */
   makeSyncStore?(cred: CloudCred): SyncStore
   /** [可选·版本化同步] 按源跨上下文租约工厂（扩展=createWebLocksSyncLease；桌面=createTauriSyncLease）。
-   *  缺省不传 → runner v2 不 eligible 回退旧路径；宿主锁 API 不可用应返回 null（或挂 isAvailable=false
-   *  的租约，acquire 返回 null）→ 同样回退旧路径（区别于租约被占的 busy 跳过态） */
+   *  缺省不传或宿主锁 API 不可用返回 null → runner v2 不 eligible 回退旧路径；租约 acquire 失败时由
+   *  SyncLease.isAvailable()（正式可选接口）区分「后端不可用→本轮回退旧路径」与「被占用→busy 跳过态」 */
   makeSyncLease?(sourceId: string): SyncLease | null
   /** [可选·版本化同步] primary v2 未裁决冲突记录回调（Task 15 在此接入冲突账本镜像；缺省 no-op） */
   onVersionedConflicts?(records: ConflictRecord[]): void
 }
 
 /**
- * store 直驱云同步 runner 装配(R4 自两端收敛;返回 { run } 形状不变,ui createCloudSyncRunner
- * 同一编排,D6 共享实现)。锁定态零网络:runner 内部 isLocked/无 secret 直接 return,调用侧
- * 调度器 gate 双保险。
+ * store 直驱云同步 runner 装配(R4 自两端收敛;返回 CloudSyncRunner = run + 版本化手动入口/重置判定,
+ * ui createCloudSyncRunner 同一编排,D6 共享实现)。锁定态零网络:runner 内部 isLocked/无 secret
+ * 直接 return,调用侧调度器 gate 双保险。
  */
 export function createCloudSyncRunnerForStore(
   store: HostRef<VueStore>,
   adapter: HostRef<StorageAdapter>,
   overrides: CloudRunnerOverrides,
-): { run(mode?: 'auto' | 'manual' | 'pull'): Promise<void> } {
+): CloudSyncRunner {
   const o = overrides
   const storeOf = toGetter(store)
   const adapterOf = toGetter(adapter)
@@ -102,7 +106,40 @@ export function createCloudSyncRunnerForStore(
   let authError: string | null = null
   let authStatus: number | undefined
 
-  const makeSyncStore = o.makeSyncStore ?? createSyncStore
+  /** 凭据对象 → sourceId（versioned makeSyncStore 的 OAuth onCredChange 回存需要按源落保管区）：
+   *  先按 credsCache 引用身份，未命中（宿主传凭据副本）再按内容唯一匹配；无命中返回 undefined（不回存） */
+  const sourceIdForCred = (cred: CloudCred): string | undefined => {
+    const cache = storeOf()?.credsCache.value as Record<string, CloudCred> | undefined
+    if (!cache) return undefined
+    for (const [id, c] of Object.entries(cache)) if (c === cred) return id
+    const json = JSON.stringify(cred)
+    const hits = Object.entries(cache).filter(([, c]) => JSON.stringify(c) === json).map(([id]) => id)
+    return hits.length === 1 ? hits[0] : undefined
+  }
+  const persistRotatedCred = (sourceId: string | undefined, next: CloudCred): void => {
+    if (sourceId === undefined) return
+    try {
+      void requireStore().saveSourceCredOp(sourceId, next).catch((err) => {
+        console.warn('[cloudAutoSync] 同步适配器凭据回存失败', err)
+      })
+    } catch (err) {
+      console.warn('[cloudAutoSync] 同步适配器凭据回存失败', err)
+    }
+  }
+  /** 版本化 SyncStore 默认工厂：GDrive/OneDrive 直造适配器并转发 OAuth onCredChange（首推建文件 fileId /
+   *  refresh_token 轮转回存保管区）；其余 provider 走 core createSyncStore 单一分发 */
+  const defaultMakeSyncStore = (cred: CloudCred): SyncStore => {
+    if (cred.backend === 'gdrive') {
+      const sourceId = sourceIdForCred(cred)
+      return createGDriveSyncStore(cred, { onCredChange: (next) => persistRotatedCred(sourceId, next) })
+    }
+    if (cred.backend === 'onedrive') {
+      const sourceId = sourceIdForCred(cred)
+      return createOneDriveSyncStore(cred, { onCredChange: (next) => persistRotatedCred(sourceId, next) })
+    }
+    return createSyncStore(cred)
+  }
+  const makeSyncStore = o.makeSyncStore ?? defaultMakeSyncStore
   const runner = createCloudSyncRunner({
     isLocked: () => storeOf()?.locked.value ?? true,
     getSecret: () => storeOf()?.backupSecret.value ?? null,
@@ -145,8 +182,9 @@ export function createCloudSyncRunnerForStore(
       void requireStore().addMergeConflictsOp(conflicts).catch((err) => console.warn('[cloudAutoSync] 冲突记录入库失败', err))
     },
     // 版本化同步装配(Task 14):v2 状态密封与旧 rev 基线同款 createRevSeal(分键 cloudSyncStateV2,
-    // 旧 SourceSyncState 键保留);makeSyncStore 缺省 core createSyncStore(OAuth onCredChange 轮转
-    // 回调不转发,见文件头);makeSyncLease 由宿主 overrides 注入,缺省不传 → v2 不 eligible 回退旧路径
+    // 旧 SourceSyncState 键保留);makeSyncStore 缺省直造 GDrive/OneDrive 转发 OAuth onCredChange 回存
+    // (其余 provider core createSyncStore,见文件头);makeSyncLease 由宿主 overrides 注入,缺省不传 →
+    // v2 不 eligible 回退旧路径
     makeSyncStore,
     loadVersionedState: (id) => loadVersionedSyncState(requireAdapter(), id, createRevSeal(requireStore())),
     saveVersionedState: (id, state) => saveVersionedSyncState(requireAdapter(), id, state, createRevSeal(requireStore())),
@@ -176,19 +214,42 @@ export function createCloudSyncRunnerForStore(
       : {}),
   })
 
-  if (!o.authFailureThrows) return runner
+  /** 兼容 mock runner（既有测试只实现 run）：缺失的新版方法按「不 eligible/未处理」安全降级 */
+  const runVersionedManual = async () =>
+    typeof runner.runVersionedManual === 'function' ? runner.runVersionedManual() : null
+  const isVersionedPrimarySource = async (sourceId: string) =>
+    typeof runner.isVersionedPrimarySource === 'function' ? runner.isVersionedPrimarySource(sourceId) : false
+
+  const throwAuthFailure = (): void => {
+    if (authError === null) return
+    // T4:凭据失效上抛 → syncScheduler 分类停轮询;status 挂错误对象(审查 I2 结构化判定优先)
+    const err: Error & { status?: number } = new Error(authError)
+    if (authStatus !== undefined) err.status = authStatus
+    throw err
+  }
+
+  if (!o.authFailureThrows) {
+    return {
+      run: (mode?: 'auto' | 'manual' | 'pull') => runner.run(mode),
+      runVersionedManual,
+      isVersionedPrimarySource,
+    }
+  }
 
   return {
     async run(mode?: 'auto' | 'manual' | 'pull'): Promise<void> {
       authError = null
       authStatus = undefined
       await runner.run(mode)
-      if (authError !== null) {
-        // T4:凭据失效上抛 → syncScheduler 分类停轮询;status 挂错误对象(审查 I2 结构化判定优先)
-        const err: Error & { status?: number } = new Error(authError)
-        if (authStatus !== undefined) err.status = authStatus
-        throw err
-      }
+      throwAuthFailure()
     },
+    async runVersionedManual() {
+      authError = null
+      authStatus = undefined
+      const result = await runVersionedManual()
+      throwAuthFailure()
+      return result
+    },
+    isVersionedPrimarySource,
   }
 }

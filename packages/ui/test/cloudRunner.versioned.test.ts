@@ -287,16 +287,77 @@ describe('版本化 primary 路由（Task 14）', () => {
     expect(h.makeSyncStore).not.toHaveBeenCalled()
   })
 
-  it('ineligible：租约声明不可用（isAvailable=false，如扩展缺 Web Locks）→ 回退旧路径', async () => {
+  it('租约不可用（acquire 返回 null 且 isAvailable=false）→ 本轮回退旧路径（不记 busy）', async () => {
     const legacy = fakeBackend()
-    const unavailableLease = Object.assign(new MemorySyncLease(), { isAvailable: () => false })
-    const h = makeVersionedDeps({ makeBackend: () => legacy, lease: unavailableLease })
+    const h = makeVersionedDeps({
+      makeBackend: () => legacy,
+      lease: { acquire: async () => null, isAvailable: () => false },
+    })
     await createCloudSyncRunner(h.deps).run()
     expect(legacy.putCount).toBe(1)
     expect(legacy.store.has(PATH)).toBe(true)
+    expect(h.saveSyncState).toHaveBeenCalledWith('s1', expect.any(Object)) // 旧路径旧状态回写
     expect(h.states.save).not.toHaveBeenCalled()
-    expect(h.makeSyncStore).not.toHaveBeenCalled()
+    expect(h.makeSyncStore).not.toHaveBeenCalled() // busy/不可用判定先于 store 构造（零云请求）
+    expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传') // 旧路径真实结果，非 busy 跳过态
+  })
+
+  it('租约不可用（isAvailable 探测抛错）→ try/catch 视为不可用，本轮回退旧路径', async () => {
+    const legacy = fakeBackend()
+    const h = makeVersionedDeps({
+      makeBackend: () => legacy,
+      lease: {
+        acquire: async () => null,
+        isAvailable: () => {
+          throw new Error('probe failed')
+        },
+      },
+    })
+    await createCloudSyncRunner(h.deps).run()
+    expect(legacy.putCount).toBe(1)
     expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
+  })
+
+  it('租约 acquire 抛错 → 视为不可用，本轮回退旧路径', async () => {
+    const legacy = fakeBackend()
+    const h = makeVersionedDeps({
+      makeBackend: () => legacy,
+      lease: {
+        acquire: async () => {
+          throw new Error('ipc failed')
+        },
+      },
+    })
+    await createCloudSyncRunner(h.deps).run()
+    expect(legacy.putCount).toBe(1)
+    expect(h.onError).not.toHaveBeenCalled()
+    expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
+  })
+
+  it('busy 且租约可用（isAvailable=true）→ 跳过态零写 + 零后端/keep 名单请求（readPath 延迟至租约后）', async () => {
+    const busyLease: SyncLease = { acquire: vi.fn(async () => null), isAvailable: () => true }
+    const replicaBackend = fakeBackend()
+    replicaBackend.listBackups = vi.fn(async () => [])
+    const makeBackend = vi.fn(() => replicaBackend)
+    const h = makeVersionedDeps({
+      lease: busyLease,
+      loadSources: async () => [
+        { source: source('s1'), cred: WEBDAV_CRED },
+        {
+          source: source('s2', { role: 'replica', retention: { type: 'keep', n: 2 } }),
+          cred: { ...WEBDAV_CRED, objectPath: 'keepdir/totp-backup.totpbackup' },
+        },
+      ],
+      makeBackend,
+    })
+    await createCloudSyncRunner(h.deps).run()
+    expect(busyLease.acquire).toHaveBeenCalledWith('s1')
+    expect(makeBackend).not.toHaveBeenCalled() // 判忙先于 makeBackend（keep replica latestKeepPath 未触发）
+    expect(replicaBackend.listBackups).not.toHaveBeenCalled()
+    expect(h.store.puts).toBe(0)
+    expect(h.states.save).not.toHaveBeenCalled()
+    expect(h.recordStatus).toHaveBeenCalledWith(null, '另一上下文正在同步')
+    expect(h.onProgress).toHaveBeenCalledWith(2, 2)
   })
 
   it('ineligible：租约工厂抛错 → 视同无租约回退旧路径（不中断整轮）', async () => {
@@ -584,6 +645,26 @@ describe('版本化旧格式迁移与旧路径回归（R-05）', () => {
     expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
   })
 
+  it('旧对象错口令（英文底层错误）映射为既有中文「云端备份口令不匹配，无法合并——请确认口令或手动下载处理」', async () => {
+    const oldVault = vault([entry('old', { label: 'OLD' })])
+    const oldBytes = bytesOf(JSON.stringify(await createBackupEnvelope(oldVault, '另一个口令', 'fast')))
+    const legacy = fakeBackend(oldBytes)
+    const h = makeVersionedDeps({ makeBackend: () => legacy })
+    await createCloudSyncRunner(h.deps).run()
+    expect(legacy.putCount).toBe(0)
+    expect(h.states.save).not.toHaveBeenCalled()
+    const msg = '云端备份口令不匹配，无法合并——请确认口令或手动下载处理'
+    expect(h.recordStatus).toHaveBeenLastCalledWith(false, `s1: 失败（${msg}）`)
+    expect(h.onAuthFailure).not.toHaveBeenCalled()
+  })
+
+  it('旧对象非信封结构（valid JSON 但 invalid envelope）→ 原样上抛英文错误（非错口令不误映射）', async () => {
+    const legacy = fakeBackend(bytesOf('{}'))
+    const h = makeVersionedDeps({ makeBackend: () => legacy })
+    await createCloudSyncRunner(h.deps).run()
+    expect(h.recordStatus).toHaveBeenLastCalledWith(false, 's1: 失败（invalid backup envelope）')
+  })
+
   it('旧对象信封 JSON 损坏 → primary 失败不中断（状态不落盘、记录失败摘要、不吞错）', async () => {
     const legacy = fakeBackend(bytesOf('not-json'))
     const h = makeVersionedDeps({ makeBackend: () => legacy })
@@ -696,6 +777,46 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     expect(h.saveContentHash).toHaveBeenLastCalledWith(await contentHashVault(VA))
   })
 
+  it('primary 失败且 replica 收敛落盘失败 → 编排合并错误上抛：onError + 失败摘要 + 进度结清', async () => {
+    const store = fakeSyncStore()
+    store.list = async () => {
+      throw new Error('primary boom')
+    }
+    const replicaContent = vault([entry('b', { label: 'B' })])
+    const replicaBackend = fakeBackend(
+      bytesOf(JSON.stringify(await createSyncEnvelope(
+        replicaContent, PW, 'fast',
+        { rev: 2, deviceId: 'other', baseRev: 1, baseContentHash: await contentHashVault(VA) },
+      ))),
+      'r1.totpbackup',
+    )
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const h = makeVersionedDeps({
+        store,
+        loadSources: async () => [
+          { source: source('s1'), cred: WEBDAV_CRED },
+          { source: source('s2', { role: 'replica' }), cred: { ...WEBDAV_CRED, objectPath: 'r1.totpbackup' } },
+        ],
+        loadSyncState: async (id: string) => (id === 's2' ? { lastKnownRemoteRev: 1, baseSnapshot: VA } : { lastKnownRemoteRev: null, baseSnapshot: null }),
+        makeBackend: (cred) => (cred.objectPath === 'r1.totpbackup' ? replicaBackend : fakeBackend()),
+        persistAdopted: vi.fn(async () => {
+          throw new Error('apply boom')
+        }),
+      })
+      await expect(createCloudSyncRunner(h.deps).run()).resolves.toBeUndefined()
+      expect(h.onError).toHaveBeenCalledTimes(1)
+      expect((h.onError.mock.calls[0]![0] as Error).message).toContain('primary boom')
+      expect((h.onError.mock.calls[0]![0] as Error).message).toContain('apply boom')
+      const call = vi.mocked(h.recordStatus).mock.calls.at(-1)!
+      expect(call[0]).toBe(false)
+      expect(call[1]).toContain('primary boom')
+      expect(h.onProgress).toHaveBeenCalledWith(2, 2)
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
   it('replica 凭据失效 401 → onAuthFailure(消息, 401) 结构化透传（primary 成功仍上报）', async () => {
     const badReplica = fakeBackend()
     const origGet = badReplica.get.bind(badReplica)
@@ -779,6 +900,74 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     expect(a2.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已合并')
     expect(conflictCount).toHaveBeenCalled()
     expect(a2.onConflicts).toHaveBeenCalledWith(3) // legacy 2 + v2 open 1
+    // 回退旧路径（租约不可用）→ v2 open 计数归零：onConflicts 仅剩 legacy conflictCount，无残留双计
+    a2.deps.makeSyncLease = () => ({ acquire: async () => null, isAvailable: () => false })
+    await createCloudSyncRunner(a2.deps).run()
+    expect(a2.onConflicts).toHaveBeenLastCalledWith(2)
+  })
+
+  it('runVersionedManual / isVersionedPrimarySource：eligible 走 v2 无确认门；ineligible/busy/不可用语义正确', async () => {
+    // eligible：CloudCard 入口等价于 v2 manual apply（只写 SyncStore 命名空间、旧对象/旧状态不动）
+    const legacy = fakeBackend()
+    const h = makeVersionedDeps({ makeBackend: () => legacy })
+    const runner = createCloudSyncRunner(h.deps)
+    await expect(runner.isVersionedPrimarySource('s1')).resolves.toBe(true)
+    await expect(runner.isVersionedPrimarySource('s2')).resolves.toBe(false)
+    const res = await runner.runVersionedManual()
+    expect(res).toEqual({ ok: true })
+    expect(h.store.puts).toBeGreaterThanOrEqual(2)
+    expect(legacy.putCount).toBe(0) // 不写旧单对象
+    expect(h.saveSyncState).not.toHaveBeenCalled() // 不写旧 SourceSyncState
+    expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
+    expect(h.onConflicts).toHaveBeenCalledWith(0)
+    // ineligible（无租约）：返回 null，零写入零状态（调用方继续旧手动流程）
+    const legacy2 = fakeBackend()
+    const h2 = makeVersionedDeps({ makeBackend: () => legacy2, makeSyncLease: () => null })
+    const runner2 = createCloudSyncRunner(h2.deps)
+    await expect(runner2.isVersionedPrimarySource('s1')).resolves.toBe(false)
+    await expect(runner2.runVersionedManual()).resolves.toBeNull()
+    expect(legacy2.putCount).toBe(0)
+    expect(h2.store.puts).toBe(0)
+    expect(h2.recordStatus).not.toHaveBeenCalled()
+    // busy 且租约可用：handled（ok=false，不触发旧流程）
+    const h3 = makeVersionedDeps({ lease: { acquire: async () => null, isAvailable: () => true } })
+    await expect(createCloudSyncRunner(h3.deps).runVersionedManual()).resolves.toEqual({ ok: false })
+    expect(h3.recordStatus).toHaveBeenCalledWith(null, '另一上下文正在同步')
+    // busy 且租约不可用：回退返回 null，零云请求
+    const legacy4 = fakeBackend()
+    const h4 = makeVersionedDeps({ makeBackend: () => legacy4, lease: { acquire: async () => null, isAvailable: () => false } })
+    await expect(createCloudSyncRunner(h4.deps).runVersionedManual()).resolves.toBeNull()
+    expect(legacy4.putCount).toBe(0)
+    expect(h4.recordStatus).not.toHaveBeenCalled()
+    // 锁定/无口令/空源/缺 deps：入口直接 null（不读源/不写）
+    await expect(createCloudSyncRunner(makeVersionedDeps({ isLocked: () => true }).deps).runVersionedManual()).resolves.toBeNull()
+    const locked = makeVersionedDeps({ getSecret: () => null })
+    await expect(createCloudSyncRunner(locked.deps).runVersionedManual()).resolves.toBeNull()
+    expect(locked.loadSources).not.toHaveBeenCalled()
+    const empty = makeVersionedDeps({ loadSources: async () => [] })
+    await expect(createCloudSyncRunner(empty.deps).runVersionedManual()).resolves.toBeNull()
+    const noDeps = makeVersionedDeps()
+    delete (noDeps.deps as Partial<CloudRunnerDeps>).makeSyncStore
+    const rNo = createCloudSyncRunner(noDeps.deps)
+    await expect(rNo.runVersionedManual()).resolves.toBeNull()
+    await expect(rNo.isVersionedPrimarySource('s1')).resolves.toBe(false)
+    // 入口内异常（makeSyncStore 抛错）：按 runOnce 同口径 onError + 失败摘要，返回 ok:false（不再回退旧流程）
+    const boom = makeVersionedDeps({
+      makeSyncStore: () => {
+        throw new Error('store boom')
+      },
+    })
+    const rBoom = createCloudSyncRunner(boom.deps)
+    await expect(rBoom.runVersionedManual()).resolves.toEqual({ ok: false })
+    expect(boom.onError).toHaveBeenCalled()
+    expect(boom.recordStatus).toHaveBeenLastCalledWith(false, 'store boom')
+    // isVersionedPrimarySource：loadSources 抛错 → false（不抛）
+    const badLoad = makeVersionedDeps({
+      loadSources: async () => {
+        throw new Error('adapter failed')
+      },
+    })
+    await expect(createCloudSyncRunner(badLoad.deps).isVersionedPrimarySource('s1')).resolves.toBe(false)
   })
 
   it('v2 合并输出 replica 旧路径冲突记录 → onMergeConflicts 入库（fire-and-forget）', async () => {
@@ -808,7 +997,10 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
 })
 
 describe('版本化 deps 齐备但 primary 不 eligible 的旧路径回归（R-04）', () => {
-  it('manual：租约不可用回退旧 manual 预览+确认流（onManualConfirm 仍生效；确认后 apply 上传）', async () => {
+  it.each([
+    ['无租约（makeSyncLease→null）', () => null as SyncLease | null],
+    ['租约不可用（acquire null + isAvailable=false）', () => ({ acquire: async () => null, isAvailable: () => false }) as SyncLease],
+  ])('manual：%s 回退旧 manual 预览+确认流（onManualConfirm 仍生效；确认后 apply 上传）', async (_label, leaseFactory) => {
     const ac = vault([entry('a', { label: 'A' }), entry('c', { label: 'C', updatedAt: 5 })], { updatedAt: 5 })
     const AB = vault([entry('a', { label: 'A' }), entry('b', { label: 'B', updatedAt: 2 })], { updatedAt: 3 })
     const remote = bytesOf(JSON.stringify(await createSyncEnvelope(
@@ -821,7 +1013,7 @@ describe('版本化 deps 齐备但 primary 不 eligible 的旧路径回归（R-0
       loadSources: vi.fn(async () => [{ source: source('s1'), cred: WEBDAV_CRED }]),
       loadSyncState: async () => ({ lastKnownRemoteRev: 1, baseSnapshot: VA }),
       makeBackend: () => legacy,
-      makeSyncLease: () => null,
+      makeSyncLease: leaseFactory,
       onManualConfirm,
     })
     await createCloudSyncRunner(h.deps).run('manual')

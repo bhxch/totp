@@ -19,16 +19,32 @@ function defaultLockManager(): Pick<LockManager, 'request'> | null {
   return locks as Pick<LockManager, 'request'>
 }
 
+/** 宿主探测：当前环境是否具备 Web Locks API（与 acquire 缺省锁管理器同源判定）。宿主工厂据此决定
+ *  makeSyncLease 返回租约还是 null（null → 版本化同步不 eligible，回退旧同步路径）。 */
+export function webLocksAvailable(): boolean {
+  return defaultLockManager() !== null
+}
+
 export function createWebLocksSyncLease(
   locks?: LockManager | Pick<LockManager, 'request'> | null,
 ): SyncLease {
   const resolveManager = (): Pick<LockManager, 'request'> | null =>
     locks === undefined ? defaultLockManager() : locks
+  /** 最近一次 acquire 是否因后端不可用/request 失败（区别于 lock===null 被占用的 busy）：
+   *  runner 在 acquire 返回 null 后以 isAvailable() 区分回退旧路径 vs busy 跳过；下次 acquire 重置。 */
+  let backendFailed = false
 
   return {
+    isAvailable(): boolean {
+      return resolveManager() !== null && !backendFailed
+    },
     async acquire(key: string): Promise<SyncLeaseHandle | null> {
+      backendFailed = false
       const manager = resolveManager()
-      if (!manager) return null
+      if (!manager) {
+        backendFailed = true
+        return null
+      }
 
       let releasePromise: Promise<void> | null = null
       let requestDone: Promise<void> = Promise.resolve()
@@ -70,10 +86,12 @@ export function createWebLocksSyncLease(
           requestDone = Promise.resolve(request).then(
             () => undefined,
             () => {
+              backendFailed = true
               settle(null)
             },
           )
         } catch {
+          backendFailed = true
           settle(null)
         }
       })

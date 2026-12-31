@@ -2,7 +2,7 @@ import {
   loadDeviceId, loadSources, loadSyncState, saveSyncState,
   type BackupSource, type CloudCred, type Seal, type StorageAdapter, type Vault,
 } from '@totp/core'
-import type { CloudAutoPrefs, CloudPlatform } from '../components/cloudPlatform'
+import type { CloudAutoPrefs, CloudPlatform, VersionedManualSyncResult } from '../components/cloudPlatform'
 import type { VueStore } from '../store'
 import { requireRef, toGetter, type HostRef } from './internal'
 import { createRevSeal } from './revSeal'
@@ -48,6 +48,10 @@ export interface StoreBackedCloudPlatformOverrides {
   onManualSynced?(): void
   /** 每源网络代理能力声明(③):desktop true / extension false;缺省 false=CloudCredFields 不渲染代理控件 */
   proxySupport?: boolean
+  /** [可选·版本化同步] 手动同步入口(宿主注入同一 runner 实例的 v2 manual 轮;缺省走卡内旧流程) */
+  runVersionedManualSync?(): Promise<VersionedManualSyncResult | null>
+  /** [可选·版本化同步] 重置救济前置判定:该源是否 eligible v2 primary(缺省 false=旧式重置可用) */
+  isVersionedPrimarySource?(sourceId: string): Promise<boolean>
 }
 
 /**
@@ -95,6 +99,8 @@ export function createStoreBackedCloudPlatform(
     autoPrefs: overrides.autoPrefs,
     ...(overrides.loadAutoStatus ? { loadAutoStatus: overrides.loadAutoStatus } : {}),
     ...(overrides.onManualSynced ? { onManualSynced: overrides.onManualSynced } : {}),
+    ...(overrides.runVersionedManualSync ? { runVersionedManualSync: overrides.runVersionedManualSync } : {}),
+    ...(overrides.isVersionedPrimarySource ? { isVersionedPrimarySource: overrides.isVersionedPrimarySource } : {}),
     proxySupport: overrides.proxySupport,
   }
 }

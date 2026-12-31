@@ -87,6 +87,26 @@ beforeEach(() => {
 })
 
 describe('createCloudPlatform：源模型与凭据保管区', () => {
+  it('版本化手动入口/重置判定回调经 overrides 暴露到 CloudPlatform（App 注入同一 runner 实例）', async () => {
+    const runVersionedManualSync = vi.fn(async () => ({ ok: true }))
+    const isVersionedPrimarySource = vi.fn(async () => true)
+    const platform = createCloudPlatform({
+      getStore: () => fakeStore(),
+      getAdapter: () => memoryAdapter(),
+      tr: echoTr,
+      runVersionedManualSync,
+      isVersionedPrimarySource,
+    })
+    await expect(platform.runVersionedManualSync!()).resolves.toEqual({ ok: true })
+    await expect(platform.isVersionedPrimarySource!('w1')).resolves.toBe(true)
+    expect(runVersionedManualSync).toHaveBeenCalledTimes(1)
+    expect(isVersionedPrimarySource).toHaveBeenCalledWith('w1')
+    // 缺省不暴露（旧流程/旧行为不变）
+    const plain = createCloudPlatform({ getStore: () => fakeStore(), getAdapter: () => memoryAdapter(), tr: echoTr })
+    expect(plain.runVersionedManualSync).toBeUndefined()
+    expect(plain.isVersionedPrimarySource).toBeUndefined()
+  })
+
   it('loadSources 只返回云源（local 项归 BackupCard）', async () => {
     const adapter = memoryAdapter()
     await saveSources(adapter, [src(), localSrc(), src({ id: 'g1', kind: 'gdrive', name: 'G盘', role: 'replica' })])
@@ -304,25 +324,63 @@ describe('createDesktopCloudSync：runner deps 接线（类型视图直调）', 
 
 describe('createDesktopCloudSync：版本化同步装配（Task 14）', () => {
   it('makeSyncLease 注入 Tauri 进程级租约（acquire_sync_lease/release_sync_lease）；同 key 二次占用返回 null，释放后可重获', async () => {
-    const adapter = memoryAdapter()
-    createDesktopCloudSync({ getStore: () => fakeStore(), getAdapter: () => adapter, tr: echoTr })
-    const lease = deps().makeSyncLease!('w1')
-    expect(lease).not.toBeNull()
-    const h = await lease!.acquire('w1')
-    expect(h).not.toBeNull()
-    const acquireCalls = tauriMock.calls('acquire_sync_lease')
-    expect(acquireCalls).toHaveLength(1)
-    const args = acquireCalls[0]!.args as { key: string; owner: string }
-    expect(args.key).toBe('totp-sync:w1')
-    expect(typeof args.owner).toBe('string')
-    // 同 key 占用中 → Tauri 登记表拒（false）→ acquire 返回 null
-    expect(await lease!.acquire('w1')).toBeNull()
-    await h!.release()
-    expect(tauriMock.calls('release_sync_lease')).toHaveLength(1)
-    const again = await lease!.acquire('w1')
-    expect(again).not.toBeNull()
-    await again!.release()
-    expect(tauriMock.calls('acquire_sync_lease').at(-1)!.args).toMatchObject({ key: 'totp-sync:w1' })
+    const w = window as unknown as { __TAURI_INTERNALS__?: unknown }
+    w.__TAURI_INTERNALS__ = { invoke: vi.fn() } // 同步探测：Tauri IPC 运行时可用
+    try {
+      const adapter = memoryAdapter()
+      createDesktopCloudSync({ getStore: () => fakeStore(), getAdapter: () => adapter, tr: echoTr })
+      const lease = deps().makeSyncLease!('w1')
+      expect(lease).not.toBeNull()
+      const h = await lease!.acquire('w1')
+      expect(h).not.toBeNull()
+      const acquireCalls = tauriMock.calls('acquire_sync_lease')
+      expect(acquireCalls).toHaveLength(1)
+      const args = acquireCalls[0]!.args as { key: string; owner: string }
+      expect(args.key).toBe('totp-sync:w1')
+      expect(typeof args.owner).toBe('string')
+      // 同 key 占用中 → Tauri 登记表拒（false）→ acquire 返回 null 且 isAvailable=true（busy 跳过态）
+      expect(await lease!.acquire('w1')).toBeNull()
+      expect(await lease!.isAvailable?.()).toBe(true)
+      await h!.release()
+      expect(tauriMock.calls('release_sync_lease')).toHaveLength(1)
+      const again = await lease!.acquire('w1')
+      expect(again).not.toBeNull()
+      await again!.release()
+      expect(tauriMock.calls('acquire_sync_lease').at(-1)!.args).toMatchObject({ key: 'totp-sync:w1' })
+    } finally {
+      delete w.__TAURI_INTERNALS__
+    }
+  })
+
+  it('缺 __TAURI_INTERNALS__.invoke → makeSyncLease 返回 null（K-05 回退旧路径）；invoke 抛错 vs false 由 isAvailable 区分', async () => {
+    // 非 Tauri/无运行时：同步探测缺失 → null（runner v2 不 eligible 直接旧路径）
+    const w = window as unknown as { __TAURI_INTERNALS__?: unknown }
+    delete w.__TAURI_INTERNALS__
+    createDesktopCloudSync({ getStore: () => fakeStore(), getAdapter: () => memoryAdapter(), tr: echoTr })
+    expect(deps().makeSyncLease!('w1')).toBeNull()
+    w.__TAURI_INTERNALS__ = { invoke: vi.fn() }
+    try {
+      createDesktopCloudSync({ getStore: () => fakeStore(), getAdapter: () => memoryAdapter(), tr: echoTr })
+      // invoke 抛错（IPC 被拒/不可用）：acquire null 且 isAvailable=false → runner 本轮回退旧路径
+      tauriMock.on('acquire_sync_lease', () => {
+        throw new Error('ipc denied')
+      })
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const failed = deps().makeSyncLease!('w1')!
+        expect(await failed.acquire('w1')).toBeNull()
+        expect(await failed.isAvailable?.()).toBe(false)
+      } finally {
+        warnSpy.mockRestore()
+      }
+      // Rust 返回 false（被其他上下文占用）：acquire null 且 isAvailable=true → busy 跳过态
+      tauriMock.onReturn('acquire_sync_lease', false)
+      const busy = deps().makeSyncLease!('w1')!
+      expect(await busy.acquire('w1')).toBeNull()
+      expect(await busy.isAvailable?.()).toBe(true)
+    } finally {
+      delete w.__TAURI_INTERNALS__
+    }
   })
 
   it('makeSyncStore 走 core createSyncStore；loadVersionedState/saveVersionedState 分键 cloudSyncStateV2 经 revSeal 往返（旧键不触碰）', async () => {
@@ -337,6 +395,12 @@ describe('createDesktopCloudSync：版本化同步装配（Task 14）', () => {
     expect(typeof syncStore.get).toBe('function')
     expect(typeof syncStore.put).toBe('function')
     expect(typeof syncStore.delete).toBe('function')
+    // GDrive/OneDrive 缺省直造适配器（转发 OAuth onCredChange 轮转回存）仍满足 SyncStore 形状
+    for (const c of [{ backend: 'gdrive', accessToken: 'a' }, { backend: 'onedrive', accessToken: 'a' }] as const) {
+      const s2 = deps().makeSyncStore!(c as never)
+      expect(typeof s2.list).toBe('function')
+      expect(typeof s2.put).toBe('function')
+    }
     const st = { ...emptyVersionedSyncState(), pendingPublish: true }
     await deps().saveVersionedState!('w1', st)
     expect(await deps().loadVersionedState!('w1')).toEqual(st)

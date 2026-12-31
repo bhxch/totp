@@ -374,6 +374,7 @@
     "resetConfirm": "This will re-encrypt with the current backup passphrase and overwrite the cloud object of source \"{name}\"; old cloud data will be replaced. Confirm reset?",
     "confirmReset": "Confirm reset",
     "reset": "Reset done",
+    "resetVersionedUnsupported": "This source uses versioned sync and cannot be reset the old way; verify the passphrase and sync again",
     "removeConfirmUnlocked": "Remove source \"{name}\"? Saved credentials will be deleted from this device; cloud objects are not affected.",
     "removeConfirmLocked": "Remove source \"{name}\"? The local credential cache is temporarily unavailable; leftovers will be cleaned up automatically at the next unlock. Cloud objects are not affected.",
     "confirmRemove": "Confirm removal",

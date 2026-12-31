@@ -15,12 +15,12 @@
  * deps 以 getStore/getAdapter/tr 注入(闭包实时读取,未就绪中文报错语义由 host requireRef 收敛)。
  */
 import type { StorageAdapter } from '@totp/core'
-import type { CloudPlatform, VueStore } from '@totp/ui'
+import type { CloudPlatform, VersionedManualSyncResult, VueStore } from '@totp/ui'
 // host 工厂经 '@totp/ui/host' 子出口导入(不经主出口:宿主测试对 '@totp/ui' 的全量 vi.mock
 // 只需覆盖宿主直接消费的 runner/桥四件;host 内部自引用 '@totp/ui' 命中同一 mock,见 host/index.ts)
 import { createCloudSyncRunnerForStore, createStoreBackedCloudPlatform, createRevSeal } from '@totp/ui/host'
 import { saveBackupFileOs, saveConflictBackupToDir, saveCloudSourcesPreservingLocal } from './backupService'
-import { createTauriSyncLease } from './tauriSyncLease'
+import { createTauriSyncLease, tauriInvokeAvailable } from './tauriSyncLease'
 import {
   CLOUD_AUTO_STATUS_KEY, loadCloudPrefs, persistCloudPrefs, readAutoStatusText, recordAutoStatus,
   readCloudContentHash, writeCloudContentHash,
@@ -34,6 +34,10 @@ export interface CloudPlatformDeps {
   getAdapter(): StorageAdapter | null
   /** 壳层取词（runner 状态摘要/retention 提示记录时取词，随 locale 联动） */
   tr(key: string, params?: Record<string, unknown>): string
+  /** [可选·版本化同步] 手动同步入口（App 注入同一 runner 实例的 v2 manual 轮；CloudCard 优先经此入口） */
+  runVersionedManualSync?(): Promise<VersionedManualSyncResult | null>
+  /** [可选·版本化同步] 重置救济前置判定（该源是否 eligible v2 primary；true 时 CloudCard 拒绝旧式重置） */
+  isVersionedPrimarySource?(sourceId: string): Promise<boolean>
 }
 
 /** rev 基线 seal:实现收敛至 ui host(R4);手动通道与 runner 通道共用同一 seal(共享
@@ -59,6 +63,9 @@ export function createCloudPlatform(deps: CloudPlatformDeps): CloudPlatform {
       saveBackupFile: (name, bytes) => saveBackupFileOs(name, bytes),
       // ③ 每源代理：desktop reqwest 支持 per-request 代理，CloudCredFields 渲染代理控件
       proxySupport: true,
+      // 版本化同步手动入口/重置判定（Task 14 评审）：App 注入同一 runner 实例回调
+      ...(deps.runVersionedManualSync ? { runVersionedManualSync: deps.runVersionedManualSync } : {}),
+      ...(deps.isVersionedPrimarySource ? { isVersionedPrimarySource: deps.isVersionedPrimarySource } : {}),
     },
   )
 }
@@ -72,8 +79,10 @@ export function createDesktopCloudSync(deps: CloudPlatformDeps) {
       // D2 抽串：runner 状态摘要经注入 t() 记录时取词（tr 内部读 locale ref；runner 回调均在 i18n 装入后触发）
       t: (key, params) => tr(key, params),
       // 版本化同步租约（Task 14）：桌面进程级 Tauri 租约（Rust acquire_sync_lease/release_sync_lease
-      // 跨 webview 互斥）；invoke 失败/锁被占时 acquire 返回 null → engine 记 busy 跳过态；生产桌面恒在 Tauri 内
-      makeSyncLease: () => createTauriSyncLease(),
+      // 跨 webview 互斥）；同步探测 Tauri IPC 运行时（__TAURI_INTERNALS__.invoke）缺失 → null（runner
+      // 回退旧路径，K-05）；运行时存在但 invoke 被拒/失败 → 租约 isAvailable()=false → 本轮回退旧路径；
+      // Rust 返回 false（被其他上下文占用）→ busy 跳过态
+      makeSyncLease: () => (tauriInvokeAvailable() ? createTauriSyncLease() : null),
       // 内容门持久基线（spec §1.3）：localStorage 键 cloudContentHash（跨会话/页面重开生效）
       contentHash: { load: async () => readCloudContentHash(), save: async (h) => writeCloudContentHash(h) },
       // 审查 I9：Promise 原样交回 runner/core（syncWithCloudRev await 冲突回调）——写盘失败让该目标

@@ -55,6 +55,11 @@ export function isPlaintextHttpUrl(url: string): boolean {
 /** 云同步自动触发偏好（变更触发/间隔触发及间隔分钟数；与 BackupAutoPrefs 共用 AutoPrefsShape） */
 export interface CloudAutoPrefs extends AutoPrefsShape {}
 
+/** 版本化手动同步入口结果（CloudPlatform.runVersionedManualSync）：ok=全部目标成功（触发 onManualSynced） */
+export interface VersionedManualSyncResult {
+  ok: boolean
+}
+
 /**
  * 云同步平台能力（宿主注入：desktop=Tauri fs；extension=chrome.storage.local+Blob 下载）。
  * CloudCard 只依赖此接口，platform 为 null 时整卡不渲染（popup 零影响）。
@@ -109,4 +114,10 @@ export interface CloudPlatform {
   proxySupport?: boolean
   /** KDF 档位（备份设置所选，信封生成用）；缺省 balanced */
   kdfProfile?: () => KdfProfile
+  /** [可选·版本化同步] 手动同步入口：宿主注入同一 runner 实例的 v2 manual 轮（无预览确认门、不写旧对象/
+   *  旧 rev 基线，按准入矩阵判定）；返回结果=已由 v2 处理，null/缺省=非 eligible 或租约不可用回退旧流程 */
+  runVersionedManualSync?(): Promise<VersionedManualSyncResult | null>
+  /** [可选·版本化同步] 旧式重置（pushEnvelope 覆盖旧对象）前置判定：该源是否 eligible v2 primary；
+   *  返回 true 时 CloudCard 拒绝旧式重置（不得写旧对象/旧 rev 基线） */
+  isVersionedPrimarySource?(sourceId: string): Promise<boolean>
 }

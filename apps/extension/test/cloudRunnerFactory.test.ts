@@ -58,6 +58,7 @@ vi.mock('@totp/ui', async () => {
 
 import { createMemoryStorage, emptyVersionedSyncState, loadDeviceId, loadSyncState, saveSources, saveSyncState, SYNC_STATE_KEY, VERSIONED_SYNC_STATE_KEY } from '@totp/core'
 import { createExtensionCloudRunner } from '../src/cloudRunnerFactory'
+import { storageAdapter } from '../src/store'
 import { CONFLICT_COPIES_KEY, listConflictCopies } from '../src/conflictCopies'
 import { createCloudBackend, requestMergeConfirm, setSyncProgress } from '@totp/ui'
 import { createRevSeal } from '@totp/ui/host'
@@ -344,25 +345,49 @@ describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调
       const h = await lease!.acquire('w1')
       expect(h).not.toBeNull()
       expect(requests[0]).toEqual({ name: 'totp-sync:w1', options: { ifAvailable: true } })
-      // 同 key 占用中 → ifAvailable 回调收 null → acquire 返回 null
+      // 同 key 占用中 → ifAvailable 回调收 null → acquire 返回 null；busy 语义：isAvailable 仍为 true
+      // （区别于锁后端抛错/缺 API 时 isAvailable=false → runner 回退旧路径）
       expect(await lease!.acquire('w1')).toBeNull()
+      expect(await lease!.isAvailable?.()).toBe(true)
       await h!.release()
     } finally {
       vi.unstubAllGlobals()
     }
-    // 宿主缺 Web Locks API（navigator 缺失或 locks 缺失）→ 仍返回租约对象但 acquire 恒 null 且挂
-    // isAvailable=false → runner 判 v2 不 eligible 回退旧同步路径（区别于租约被占的 busy 跳过态）
+    // 宿主缺 Web Locks API（navigator 缺失或 locks 缺失）→ 工厂返回 null（Single predicate webLocksAvailable）
+    // → runner 判 v2 不 eligible 回退旧同步路径
     for (const nav of [undefined, {}]) {
       vi.stubGlobal('navigator', nav)
       try {
         createExtensionCloudRunner({ store: makeStore(), t })
-        const unavailable = deps().makeSyncLease!('w1')
-        expect(unavailable).not.toBeNull()
-        expect(await unavailable!.acquire('w1')).toBeNull()
-        expect((unavailable as unknown as { isAvailable: () => boolean }).isAvailable()).toBe(false)
+        expect(deps().makeSyncLease!('w1')).toBeNull()
       } finally {
         vi.unstubAllGlobals()
       }
+    }
+  })
+
+  it('Web Locks request 抛错 → acquire null 且 isAvailable=false（与 busy 区分）；全程零 fetch/存储网络', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const throwingLocks = {
+      request: vi.fn(() => {
+        throw new Error('locks backend failed')
+      }),
+    }
+    vi.stubGlobal('navigator', { locks: throwingLocks })
+    try {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      createExtensionCloudRunner({ store: makeStore(), t })
+      const lease = deps().makeSyncLease!('w1')!
+      expect(lease).not.toBeNull()
+      expect(await lease.acquire('w1')).toBeNull()
+      expect(await lease.isAvailable?.()).toBe(false) // 后端错误：runner 本轮回退旧路径（非 busy 跳过）
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(vi.mocked(storageAdapter.get)).not.toHaveBeenCalled()
+      expect(vi.mocked(storageAdapter.set)).not.toHaveBeenCalled()
+      warnSpy.mockRestore()
+    } finally {
+      vi.unstubAllGlobals()
+      fetchSpy.mockRestore()
     }
   })
 
@@ -395,13 +420,41 @@ describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调
     expect(typeof syncStore.put).toBe('function')
     expect(typeof syncStore.delete).toBe('function')
     expect(() => deps().makeSyncStore!({ backend: 'unknown' } as never)).toThrow('未知的同步 provider')
+    // GDrive/OneDrive 缺省直造适配器并转发 OAuth onCredChange（回存轮转凭据）
+    for (const c of [
+      { backend: 'gdrive', accessToken: 'a' },
+      { backend: 'onedrive', accessToken: 'a' },
+    ] as const) {
+      const s2 = deps().makeSyncStore!(c as never)
+      expect(typeof s2.list).toBe('function')
+      expect(typeof s2.put).toBe('function')
+    }
     expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
   })
 
-  it('锁定守护语义：store.locked=true 时 deps.isLocked 为真（runner runOnce 在此直接跳过，不上抛网络）', () => {
-    const store = makeStore({ locked: { value: true } })
-    createExtensionCloudRunner({ store, t })
-    expect(deps().isLocked()).toBe(true)
-    expect(deps().getSecret()).toBe('pw') // 口令读取不触达网络；runner 先判 isLocked 即 return
+  it('锁定/缺租约新用例零网络：不触达 storageAdapter/fetch，构造租约不发起 Web Locks request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    const request = vi.fn()
+    vi.stubGlobal('navigator', { locks: { request } })
+    try {
+      const store = makeStore({ locked: { value: true } })
+      createExtensionCloudRunner({ store, t })
+      expect(deps().isLocked()).toBe(true)
+      expect(deps().getSecret()).toBe('pw') // 口令读取不触达网络；runner 先判 isLocked 即 return
+      expect(deps().makeSyncLease!('w1')).not.toBeNull()
+      expect(request).not.toHaveBeenCalled() // 仅构造租约；未 acquire 不请求锁
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(vi.mocked(storageAdapter.get)).not.toHaveBeenCalled()
+      expect(vi.mocked(storageAdapter.set)).not.toHaveBeenCalled()
+      // 缺 Web Locks API：租约工厂直接 null，同样零网络
+      vi.stubGlobal('navigator', {})
+      createExtensionCloudRunner({ store, t })
+      expect(deps().makeSyncLease!('w1')).toBeNull()
+      expect(fetchSpy).not.toHaveBeenCalled()
+      expect(vi.mocked(storageAdapter.set)).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+      fetchSpy.mockRestore()
+    }
   })
 })

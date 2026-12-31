@@ -95,6 +95,19 @@ export interface VersionedPrimaryAndReplicasResult {
   adopted: boolean
 }
 
+/** 源侧版本化 primary 候选判定（不含租约）：启用、primary 角色、overwrite 保留、非 local、白名单 provider。
+ *  宿主可先据此预筛（避免为必然不 eligible 的源申请租约/构造 store），再以 isVersionedPrimaryEligible
+ *  结合真实 hasLease 定案——两处条件单一来源，避免宿主重复实现准入条件漂移。 */
+export function isVersionedPrimaryCandidate(source: BackupSource, providerId: string): boolean {
+  return (
+    source.enabled &&
+    source.role === 'primary' &&
+    source.retention.type === 'overwrite' &&
+    source.kind !== 'local' &&
+    isVersionedSyncProvider(providerId)
+  )
+}
+
 /** 版本化 primary 路由判定：仅启用、primary 角色、overwrite 保留、非 local、白名单 provider 且宿主
  *  提供租约的源走 v2；其余（keep / replica / disabled / 无租约 / 非白名单 / local）返回 false。 */
 export function isVersionedPrimaryEligible(
@@ -102,14 +115,7 @@ export function isVersionedPrimaryEligible(
   providerId: string,
   hasLease: boolean,
 ): boolean {
-  return (
-    source.enabled &&
-    source.role === 'primary' &&
-    source.retention.type === 'overwrite' &&
-    source.kind !== 'local' &&
-    isVersionedSyncProvider(providerId) &&
-    hasLease
-  )
+  return isVersionedPrimaryCandidate(source, providerId) && hasLease
 }
 
 function errorMessage(err: unknown): string {

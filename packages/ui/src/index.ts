@@ -67,9 +67,9 @@ export * from './components/iconPaths'
 export type { BackupAutoPrefs, BackupPlatform, LocalSourceView } from './components/backupPlatform'
 export type { AutoPrefsShape } from './components/backupPlatform'
 export { createCloudBackend } from './components/cloudPlatform'
-export type { CloudAutoPrefs, CloudPlatform } from './components/cloudPlatform'
+export type { CloudAutoPrefs, CloudPlatform, VersionedManualSyncResult } from './components/cloudPlatform'
 export { createCloudSyncRunner } from './components/cloudRunner'
-export type { CloudRunnerDeps, ManualMergePreview } from './components/cloudRunner'
+export type { CloudRunnerDeps, CloudSyncRunner, ManualMergePreview } from './components/cloudRunner'
 export {
   requestMergeConfirm, setSyncProgress,
 } from './components/cloudSyncBridge'

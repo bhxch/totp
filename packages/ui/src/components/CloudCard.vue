@@ -556,6 +556,24 @@ async function onSync(): Promise<void> {
   // 会话口令快照（上方已收窄非空）：single-flight 链内闭包不保留 props 属性收窄，显式捕获
   const secret: string = props.sessionSecret
   try {
+    // 版本化手动入口（Task 14 评审）：宿主提供时优先经同一 runner 实例的 manual 轮——runner 按准入矩阵
+    // 路由 v2（只写 refs/revisions、无预览确认门、不写旧对象/旧 rev 基线）或返回 null 交回下方旧流程。
+    // 注意：入口自带 runner 的 single-flight 链，须在卡内 runExclusive 之外调用（否则同链自等死锁）
+    if (p.runVersionedManualSync) {
+      const v2 = await p.runVersionedManualSync()
+      if (v2 !== null) {
+        resettableBackends.value = []
+        pendingStates.value = []
+        await refreshAutoStatus() // runner 已写 cloudAutoStatus 摘要（v2 通道状态行）
+        void refreshConflictCopies() // v2 合并可能产出冲突记录；副本列表同步刷新
+        if (v2.ok) {
+          try {
+            p.onManualSynced?.()
+          } catch { /* 宿主通知失败不影响同步结果呈现 */ }
+        }
+        return
+      }
+    }
     // single-flight 共享链（R1）：手动直调与 runner 各轮（auto/manual/pull）同链互斥排队——
     // 不再与自动轮并发；预览确认挂起期间自动轮排队等确认（bridge 60s 超时保证链自愈）
     await runExclusive(async () => {
@@ -732,6 +750,13 @@ async function onConfirmReset(): Promise<void> {
   }
   busy.value = true
   try {
+    // 版本化 primary：旧式重置（pushEnvelope 覆盖旧单对象 + 写旧 rev 基线）会绕过 v2 命名空间并可能
+    // 破坏版本化状态 → 拒绝并交用户按 v2 同步/口令流程处理，不得写旧对象/旧 SourceSyncState
+    if (p.isVersionedPrimarySource && await p.isVersionedPrimarySource(s.id)) {
+      pendingReset.value = null
+      fail(new Error(t('cloudCard.resetVersionedUnsupported')))
+      return
+    }
     const st = await p.loadSourceState(s.id)
     const knownRev = st.lastKnownRemoteRev ?? 0
     const vaultJson = p.readVaultJson()
