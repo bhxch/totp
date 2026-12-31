@@ -80,20 +80,43 @@ describe('createTauriSyncLease（桌面进程级互斥租约）', () => {
     expect(host.leases.size).toBe(0)
   })
 
-  it('release 幂等：重复调用只 invoke 一次（K-06）', async () => {
+  it('release 幂等：重复调用只 invoke 一次；并发释放返回同一 promise 且立即重获成功（K-06）', async () => {
     const host = createFakeHost()
-    const lease = createTauriSyncLease(host.invoke)
+    const inner = host.invoke
+    let holdNextRelease = true
+    let releaseGate: (() => void) | null = null
+    const invoke: TauriInvoke = async (cmd, args) => {
+      if (cmd === 'release_sync_lease' && holdNextRelease) {
+        holdNextRelease = false
+        await new Promise<void>((resolve) => {
+          releaseGate = resolve
+        })
+      }
+      return inner(cmd, args)
+    }
+    const lease = createTauriSyncLease(invoke)
     const handle = await lease.acquire('src-1')
     expect(handle).not.toBeNull()
 
-    await handle!.release()
-    await handle!.release()
-    await handle!.release()
+    const first = handle!.release()
+    const second = handle!.release()
+    expect(second).toBe(first)
+    expect(releaseGate).not.toBeNull()
+    releaseGate!()
+    await Promise.all([first, second])
+    expect(host.leases.has('totp-sync:src-1')).toBe(false)
+
+    // 并发释放完成后立即重获成功；随后重复释放只 invoke 一次
+    const again = await lease.acquire('src-1')
+    expect(again).not.toBeNull()
+    await again!.release()
+    await again!.release()
+    await again!.release()
     const releaseCalls = host.calls.filter((c) => c.cmd === 'release_sync_lease')
-    expect(releaseCalls).toHaveLength(1)
+    expect(releaseCalls).toHaveLength(2)
   })
 
-  it('acquire invoke 返回 false/非 true/抛错 → null（不抛）', async () => {
+  it('acquire invoke 返回 false/非 true/抛错 → null（不抛）；抛错时尽力释放本次 owner', async () => {
     const falseInvoke = vi.fn<TauriInvoke>().mockResolvedValue(false)
     expect(await createTauriSyncLease(falseInvoke).acquire('src-1')).toBeNull()
     expect(falseInvoke).toHaveBeenCalledTimes(1)
@@ -102,8 +125,19 @@ describe('createTauriSyncLease（桌面进程级互斥租约）', () => {
     expect(await createTauriSyncLease(weirdInvoke).acquire('src-1')).toBeNull()
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const rejectInvoke = vi.fn<TauriInvoke>().mockRejectedValue(new Error('ipc down'))
+    const rejectCalls: Array<{ cmd: string; args?: Record<string, unknown> }> = []
+    const rejectInvoke = vi.fn<TauriInvoke>(async (cmd, args) => {
+      rejectCalls.push({ cmd, args })
+      throw new Error('ipc down')
+    })
     expect(await createTauriSyncLease(rejectInvoke).acquire('src-1')).toBeNull()
+    expect(rejectCalls.map((c) => c.cmd)).toEqual(['acquire_sync_lease', 'release_sync_lease'])
+    expect(rejectCalls[0]!.args).toEqual({
+      key: 'totp-sync:src-1',
+      owner: expect.stringMatching(UUID_RE),
+    })
+    // 尽力释放使用同一 key/owner；释放也失败被吞掉，不向调用方抛错
+    expect(rejectCalls[1]!.args).toEqual(rejectCalls[0]!.args)
     expect(warn).toHaveBeenCalled()
   })
 

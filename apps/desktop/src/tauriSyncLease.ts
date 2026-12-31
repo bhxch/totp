@@ -28,25 +28,34 @@ export function createTauriSyncLease(invoke: TauriInvoke = defaultInvoke): SyncL
   return {
     async acquire(key: string): Promise<SyncLeaseHandle | null> {
       const owner = newOwner()
+      const leaseKey = LEASE_KEY_PREFIX + key
       let acquired: unknown
       try {
-        acquired = await invoke('acquire_sync_lease', { key: LEASE_KEY_PREFIX + key, owner })
+        acquired = await invoke('acquire_sync_lease', { key: leaseKey, owner })
       } catch (e) {
+        // IPC 响应丢失时 Rust 侧可能已登记本次 owner：尽力释放，避免租约滞留至进程退出
+        try {
+          await invoke('release_sync_lease', { key: leaseKey, owner })
+        } catch {
+          // 尽力而为：原 acquire 失败已按拿不到租约处理
+        }
         console.warn('[sync-lease] acquire_sync_lease 失败，回退旧同步路径', e)
         return null
       }
       if (acquired !== true) return null
 
-      let released = false
+      let releasePromise: Promise<void> | null = null
       return {
-        release: async () => {
-          if (released) return
-          released = true
-          try {
-            await invoke('release_sync_lease', { key: LEASE_KEY_PREFIX + key, owner })
-          } catch (e) {
-            console.warn('[sync-lease] release_sync_lease 失败（锁随持有者/进程回收）', e)
-          }
+        release: () => {
+          // 并发重复调用返回同一 promise：等待首次释放真正完成，避免调用方提前重获失败
+          releasePromise ??= (async () => {
+            try {
+              await invoke('release_sync_lease', { key: leaseKey, owner })
+            } catch (e) {
+              console.warn('[sync-lease] release_sync_lease 失败（锁保留至进程退出，届时自动释放）', e)
+            }
+          })()
+          return releasePromise
         },
       }
     },

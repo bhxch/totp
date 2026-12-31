@@ -30,7 +30,7 @@ export function createWebLocksSyncLease(
       const manager = resolveManager()
       if (!manager) return null
 
-      let released = false
+      let releasePromise: Promise<void> | null = null
       let requestDone: Promise<void> = Promise.resolve()
       let releaseHold!: () => void
       const hold = new Promise<void>((resolve) => {
@@ -52,11 +52,14 @@ export function createWebLocksSyncLease(
               return undefined
             }
             const handle: SyncLeaseHandle = {
-              release: async () => {
-                if (released) return
-                released = true
-                releaseHold()
-                await requestDone
+              release: () => {
+                // 并发重复调用返回同一个释放 promise：后来的调用等待首次释放真正完成，
+                // 避免先解决的调用方在锁尚未释放时就重获失败
+                releasePromise ??= (async () => {
+                  releaseHold()
+                  await requestDone
+                })()
+                return releasePromise
               },
             }
             settle(handle)

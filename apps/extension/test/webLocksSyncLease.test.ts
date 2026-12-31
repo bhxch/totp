@@ -47,14 +47,8 @@ class FakeLockManager {
     }
 
     this.held.add(name)
-    let result: unknown
-    try {
-      result = cb({ name })
-    } catch (e) {
-      this.held.delete(name)
-      return Promise.reject(e)
-    }
-
+    // 规范要求获锁回调异步执行（先登记持有再微任务回调）；同步抛错转化为 request 拒绝
+    const callbackDone = Promise.resolve().then(() => cb({ name }))
     const finish = async (value: unknown) => {
       if (this.completionDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, this.completionDelayMs))
@@ -63,7 +57,10 @@ class FakeLockManager {
       this.completed += 1
       return value
     }
-    const completion = Promise.resolve(result).then(finish)
+    const completion = callbackDone.then(finish, (e: unknown) => {
+      this.held.delete(name)
+      throw e
+    })
 
     if (this.rejectAfterCallback) {
       const err = this.rejectAfterCallback
@@ -137,8 +134,19 @@ describe('createWebLocksSyncLease（宿主跨上下文 Web Locks 租约）', () 
     expect(fake.completed).toBe(1)
     expect(fake.held.size).toBe(0)
 
+    // 并发释放（第二个调用在首个未完成时发起）都等到释放真正完成后才 resolve：立即重获成功
+    const again = await lease.acquire('src-idem')
+    expect(again).not.toBeNull()
+    const pending = [again!.release(), again!.release()]
+    await Promise.all(pending)
+    expect(fake.completed).toBe(2)
+    const reacquired = await lease.acquire('src-idem')
+    expect(reacquired).not.toBeNull()
+    await reacquired!.release()
+    expect(fake.completed).toBe(3)
+
     await handle!.release()
-    expect(fake.completed).toBe(1)
+    expect(fake.completed).toBe(3)
   })
 
   it('K-05 租约不可用：显式 null / navigator.locks 缺失或畸形 / request 拒绝或同步抛错 → acquire 返回 null', async () => {
