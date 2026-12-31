@@ -19,10 +19,13 @@ import {
   type MultiTargetInput,
   type TargetResult,
 } from '../../src/cloud/multiTarget'
-import type { SourceSyncState } from '../../src/cloud/syncState'
+import {
+  SYNC_STATE_KEY, loadSyncState, saveSyncState, type SourceSyncState,
+} from '../../src/cloud/syncState'
 import { createSyncStore, resolveSyncRoot } from '../../src/cloud/syncStore'
 import { resolveObjectPath } from '../../src/cloud/targetPath'
 import type { OtpEntry } from '../../src/model'
+import { createMemoryStorage } from '../../src/storage/memory'
 import { runVersionedSync, type VersionedLegacyReader } from '../../src/sync/versioned/engine'
 import { MemorySyncLease } from '../../src/sync/versioned/lease'
 import {
@@ -640,24 +643,29 @@ describe('syncVersionedPrimaryAndReplicas（失败/忙/模式语义）', () => {
     expect(r.finalVaultJson).toBe(v([e('a')]))
   })
 
-  it('primary 失败且 replica 合并推进 final 时落盘失败 → 异常保留 primary 原始错误（不吞错）', async () => {
-    const history = fakeSyncStore()
-    history.list = async () => {
-      throw new Error('primary 坏')
-    }
-    const ac = v([e('a'), e('c')])
-    const rb = fakeBackend({ path: 'p', bytes: await sealedRemote(5, ac, 'wrong') })
-    const source = src('primary', 'webdav', 'primary')
-    const repSource = src('rep1', 'webdav', 'replica')
-    const vault = localBox(v([e('a'), e('b')]))
-    let applyCalls = 0
-    const apply = async (json: string): Promise<void> => {
-      applyCalls++
-      if (applyCalls === 1) throw new Error('落盘坏')
-      await vault.apply(json)
-    }
-    await expect(
-      syncVersionedPrimaryAndReplicas({
+  it.each<[string, () => Error, number | undefined, string]>([
+    ['普通 Error', () => new Error('primary 坏'), undefined, 'primary 坏'],
+    ['CloudHttpError 401', () => new CloudHttpError('WebDAV', 401), 401, '（HTTP 401）'],
+  ])(
+    'primary 失败且 replica 合并推进 final 时落盘失败（%s）→ 异常保留 primary 原始错误与结构化 status',
+    async (_name, makePrimaryErr, status, msgPart) => {
+      const primaryErr = makePrimaryErr()
+      const history = fakeSyncStore()
+      history.list = async () => {
+        throw primaryErr
+      }
+      const ac = v([e('a'), e('c')])
+      const rb = fakeBackend({ path: 'p', bytes: await sealedRemote(5, ac, 'wrong') })
+      const source = src('primary', 'webdav', 'primary')
+      const repSource = src('rep1', 'webdav', 'replica')
+      const vault = localBox(v([e('a'), e('b')]))
+      let applyCalls = 0
+      const apply = async (json: string): Promise<void> => {
+        applyCalls++
+        if (applyCalls === 1) throw new Error('落盘坏')
+        await vault.apply(json)
+      }
+      const rejection = await syncVersionedPrimaryAndReplicas({
         primary: { key: 'primary', source, cred: FAKE_CRED, backend: fakeBackend() },
         replicas: [{ key: 'rep1', backend: rb, path: 'p', source: repSource, state: revState(2, v([e('a')])) }],
         store: history,
@@ -670,9 +678,20 @@ describe('syncVersionedPrimaryAndReplicas（失败/忙/模式语义）', () => {
         loadVersionedState: stateBox().load,
         saveVersionedState: stateBox().save,
         applyVaultJson: apply,
-      }),
-    ).rejects.toThrow('primary 坏；副本收敛失败：落盘坏')
-  })
+      }).then(
+        () => { throw new Error('应拒绝') },
+        (err: unknown) => err as Error & {
+          status?: number; primaryError?: string; primaryErrorStatus?: number; cause?: unknown
+        },
+      )
+      expect(rejection.message).toContain(`${msgPart}；副本收敛失败：落盘坏`)
+      expect(rejection.primaryError).toContain(msgPart)
+      expect(rejection.cause).toBeInstanceOf(Error)
+      expect((rejection.cause as Error).message).toBe('落盘坏')
+      expect(rejection.status).toBe(status)
+      expect(rejection.primaryErrorStatus).toBe(status)
+    },
+  )
 
   it('primary 失败且 replica 合并推进 final：applyVaultJson 落盘合并结果', async () => {
     const store = fakeSyncStore()
@@ -750,6 +769,11 @@ describe('syncVersionedPrimaryAndReplicas（失败/忙/模式语义）', () => {
     const vaultJson = v([e('a')])
     const states = stateBox()
     const vault = localBox(vaultJson)
+    // 旧 SourceSyncState 共存快照：v2 全程不得改写旧基线键
+    const legacyStateAdapter = createMemoryStorage()
+    await saveSyncState(legacyStateAdapter, 'primary', { lastKnownRemoteRev: 7, baseSnapshot: vaultJson })
+    const legacyStateSnapshot = await legacyStateAdapter.get(SYNC_STATE_KEY)
+    expect(legacyStateSnapshot).not.toBeNull()
     const idA = idGen('a')
     const r1 = await orchestrate({ primaryEnv, replicas: [], vault, states, newId: idA })
     if (r1.primaryResult === null || r1.primaryResult.action === 'busy') throw new Error('首轮应成功')
@@ -786,6 +810,11 @@ describe('syncVersionedPrimaryAndReplicas（失败/忙/模式语义）', () => {
     expect(legacy.calls()).toBe(1)
     expectZeroWrite(mock, mark)
     expect(mock.listKeys(primaryEnv.root).sort()).toEqual([...v2Snapshot.keys()].sort())
+    // 旧 SourceSyncState 对象全程未被改写（回退旧路径仍可读旧状态）
+    expect(await legacyStateAdapter.get(SYNC_STATE_KEY)).toBe(legacyStateSnapshot)
+    expect(await loadSyncState(legacyStateAdapter, 'primary')).toEqual({
+      lastKnownRemoteRev: 7, baseSnapshot: vaultJson,
+    })
   })
 
   it('L-07：primary + 2 replica 其一 500 失败不影响 primary/其余 replica，下轮解除故障重试成功', { timeout: 30_000 }, async () => {
@@ -914,6 +943,91 @@ describe('syncVersionedPrimaryAndReplicas（失败/忙/模式语义）', () => {
     // primary 云命名空间未新增修订/ref（pull 零写）
     expect(mock.since(mark).every((x) => x.method === 'GET' || x.method === 'PROPFIND')).toBe(true)
   })
+
+  it('pull 模式 replica 云端较新（downloaded 漂移保护）：远端并入 final 并落本地，整轮零云写', { timeout: 30_000 }, async () => {
+    const mock = await startMock()
+    const primaryEnv = makePrimaryEnv(mock)
+    const rep1 = makeReplicaEnv(mock, 1)
+    const baseVault = v([e('a')], 10)
+    const states = stateBox()
+    const vault = localBox(baseVault)
+    const idA = idGen('a')
+    const r0 = await orchestrate({
+      primaryEnv,
+      replicas: [replicaTarget(rep1)],
+      vault,
+      states,
+      newId: idA,
+    })
+    if (r0.primaryResult === null || r0.primaryResult.action === 'busy') throw new Error('基线轮应成功')
+    const repState0 = r0.replica!.states['rep1']!
+    // replica 云端被误配置写入较新内容 AD（rev5）；primary 与本端均未动
+    const ad = v([e('a'), e('d')], 20)
+    const drifted = await sealedRemote(5, ad, await contentHashVault(baseVault))
+    mock.seedObject(rep1.path, drifted)
+    const mark = mock.mark()
+    const r = await orchestrate({
+      primaryEnv,
+      replicas: [replicaTarget(rep1, repState0)],
+      vault,
+      states,
+      mode: 'pull',
+      newId: idA,
+      now: () => 3000,
+    })
+    if (r.primaryResult === null || r.primaryResult.action === 'busy') throw new Error('pull 轮应成功')
+    expect(r.primaryResult.action).toBe('in-sync')
+    // downloaded → 两方并入 final（不丢 replica 远端 d）并经 applyVaultJson 落本地
+    expect(uuidsOf(r.finalVaultJson)).toEqual(['a', 'd'])
+    expect(vault.applied).toEqual([r.finalVaultJson])
+    expect(vault.get()).toBe(r.finalVaultJson)
+    expect(r.adopted).toBe(true)
+    // 并入后二次 preview 调用以远端现值刷新基线 → in-sync 预览；preview states 原样
+    expect(r.replica!.results.find((x) => x.key === 'rep1')!.outcome).toMatchObject({
+      action: 'in-sync', remoteRev: 5,
+    })
+    expect(r.replica!.states['rep1']).toEqual(repState0)
+    expectZeroWrite(mock, mark)
+    expect(Buffer.from(mock.readObject(rep1.path)!).equals(Buffer.from(drifted))).toBe(true)
+  })
+
+  it('replicas 非空但全为 disabled/非 replica → replica 返回 null，不产生空结果壳', async () => {
+    const store = fakeSyncStore()
+    const states = stateBox()
+    const vault = localBox(v([e('a')]))
+    const disabledBackend = fakeBackend()
+    const primaryRoleBackend = fakeBackend()
+    const r = await syncVersionedPrimaryAndReplicas({
+      primary: { key: 'primary', source: src('primary', 'webdav', 'primary'), cred: FAKE_CRED, backend: fakeBackend() },
+      replicas: [
+        {
+          key: 'off', backend: disabledBackend, path: 'off', state: emptySourceState(),
+          source: src('off', 'webdav', 'replica', { enabled: false }),
+        },
+        {
+          key: 'not-replica', backend: primaryRoleBackend, path: 'pri', state: emptySourceState(),
+          source: src('not-replica', 'webdav', 'primary'),
+        },
+      ],
+      store,
+      vaultJson: vault.get(),
+      password: PASSWORD,
+      profile: PROFILE,
+      deviceId: DEV_A,
+      lease: new MemorySyncLease(),
+      newId: idGen('a'),
+      loadVersionedState: states.load,
+      saveVersionedState: states.save,
+      applyVaultJson: vault.apply,
+    })
+    expect(r.primaryResult).toMatchObject({ action: 'uploaded' })
+    expect(r.replica).toBeNull()
+    expect(r.finalVaultJson).toBe(v([e('a')]))
+    expect(r.adopted).toBe(false)
+    expect(disabledBackend.puts).toEqual([])
+    expect(primaryRoleBackend.puts).toEqual([])
+    expect(vault.applied).toEqual([])
+  })
 })
 
 describe('回调传播与 syncReplicaTargets 复用（L-06）', () => {
@@ -932,8 +1046,9 @@ describe('回调传播与 syncReplicaTargets 复用（L-06）', () => {
         return null
       },
     }
+    const primaryBackend = fakeBackend()
     const r = await syncVersionedPrimaryAndReplicas({
-      primary: { key: 'primary', source: src('primary', 'webdav', 'primary'), cred: FAKE_CRED, backend: fakeBackend() },
+      primary: { key: 'primary', source: src('primary', 'webdav', 'primary'), cred: FAKE_CRED, backend: primaryBackend },
       replicas: [{
         key: 'rep1',
         backend: rb,
@@ -967,6 +1082,9 @@ describe('回调传播与 syncReplicaTargets 复用（L-06）', () => {
     expect(copies[0]!.key).toBe('rep1')
     await expectOpensTo(copies[0]!.bytes, localVault)
     expect(legacyCalls).toBe(1)
+    // cred/backend 仅供宿主携带（legacy reader 自建），编排内部不直接触碰 backend 路径
+    expect(primaryBackend.puts).toEqual([])
+    expect(primaryBackend.gets).toEqual([])
     expect([...new Set(states.loadedIds)]).toEqual(['primary'])
     expect([...new Set(states.savedIds)]).toEqual(['primary'])
     expect(r.replica!.states['rep1']).toEqual({ lastKnownRemoteRev: 6, baseSnapshot: r.finalVaultJson })

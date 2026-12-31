@@ -9,8 +9,11 @@
 // 1. primary 走 runVersionedSync：在源命名空间 <objectPath>.sync 内读写 refs/revisions，落地本地 vault
 //    （applyVaultJson 回调），并维持版本化状态（loadVersionedState/saveVersionedState）。
 // 2. primary 成功后，以其最终本地 vault（applied 且 state.headDoc 存在 → headDoc.vault；否则当前
-//    vaultJson 入参）作为「最终内容」，若 replicas 非空则调用 syncReplicaTargets 把同一 vault 收敛到
-//    各 replica 的旧单对象路径（apply -> mode 'apply'；pull -> mode 'preview'，只读零写云）。
+//    vaultJson 入参）作为「最终内容」，若存在 enabled 且 role==='replica' 的目标则调用
+//    syncReplicaTargets 把同一 vault 收敛到各 replica 的旧单对象路径（apply -> mode 'apply'；
+//    pull -> mode 'preview'，只读零写云）。pull 模式下 replica preview 若命中云端较新且本地未动
+//    （downloaded），仍按同步收敛 helper 既有误配置保护把 replica 远端两方并入 final 并经
+//    applyVaultJson 落本地（零云写）——与既有 pullAll 采纳远端变更语义一致（更保守：并集不丢数据）。
 //    replica 流程不读写 refs/revisions，不触碰 primary 的 syncRoot；v2 主流程不写 primary 旧单对象
 //    （legacy 仅经 legacy reader 只读导入）。
 // 3. primary busy（未取得租约）：原样返回 { primaryResult: { action:'busy' }, replica: null }，
@@ -39,12 +42,13 @@ import {
 } from './engine'
 import type { SyncLease, SyncStore, VersionedSyncState } from './types'
 
-/** primary 目标输入：key 为源 id；source/cred/backend 随输入携带供宿主路由与 legacy 读取装配
- *  （编排内部只以 key 作 sourceId，经 store/lease/legacy 回调访问资源，不直接触碰 backend 路径）。 */
+/** primary 目标输入：key 为源 id；source/cred/backend 随输入携带供宿主路由与 legacy reader 装配。 */
 export interface VersionedPrimaryTarget {
   key: string
   source: BackupSource
+  /** 仅供宿主路由/legacy reader 装配/测试携带；编排内部不直接使用（v2 写入只经 store） */
   cred: CloudCred
+  /** 同 cred 对应的旧单对象 backend（宿主构造 legacy reader 用）；编排内部不直接触碰路径 */
   backend: CloudBackend
 }
 
@@ -81,11 +85,13 @@ export interface VersionedPrimaryAndReplicasResult {
   primaryError?: string
   /** primary 抛错对象携带数字 status（CloudHttpError）时的透传（供宿主判定凭据失效） */
   primaryErrorStatus?: number
-  /** replica 收敛结果；primary busy 或无 replica 目标时为 null */
+  /** replica 收敛结果；primary busy 或无 enabled 且 role==='replica' 的目标时为 null */
   replica: MultiTargetSyncResult | null
   /** 最终本地 vault JSON（primary 落地结果 + replica 误配置并入；pull 模式为预览并入结果） */
   finalVaultJson: string
-  /** finalVaultJson 是否偏离入参 vaultJson */
+  /** finalVaultJson 是否偏离入参 vaultJson。仅供内容门基线/状态摘要/冲突提示，**宿主勿据此再次
+   *  persistAdopted**：编排已对所有本地变更（primary 采纳/合并与 replica 推进 final）调用
+   *  applyVaultJson，重复落盘会多推进本地 rev 并让下轮 v2 误判 dirty。 */
   adopted: boolean
 }
 
@@ -134,13 +140,17 @@ export async function syncVersionedPrimaryAndReplicas(
     replica: MultiTargetSyncResult | null
     finalVaultJson: string
   }> => {
-    if (replicas.length === 0) return { replica: null, finalVaultJson: baseVaultJson }
+    // 按实际参与收敛的目标判定（过滤 enabled && replica；全 disabled/非 replica 不返回空结果壳）
+    const activeReplicas = replicas.filter((t) => t.source.enabled && t.source.role === 'replica')
+    if (activeReplicas.length === 0) return { replica: null, finalVaultJson: baseVaultJson }
     const replica = await syncReplicaTargets({
-      replicas,
+      replicas: activeReplicas,
       vaultJson: baseVaultJson,
       password,
       profile,
       deviceId,
+      // pull 模式 replica 走 preview（零云写）；若 downloaded（云端较新且本地未动）仍按 helper 既有
+      // 误配置保护把 replica 远端并入 final 并落本地——与既有 pullAll 采纳远端变更一致
       mode: mode === 'pull' ? 'preview' : 'apply',
       onConflictBackup: opts.onConflictBackup,
     })
@@ -179,11 +189,19 @@ export async function syncVersionedPrimaryAndReplicas(
       replica = converged.replica
       finalVaultJson = converged.finalVaultJson
     } catch (applyErr) {
-      // 副本收敛/落盘异常不得吞掉 primary 原始错误：合并消息并保留原始错误为 cause
-      throw new Error(
+      // 副本收敛/落盘异常不得吞掉 primary 原始错误：合并消息并保留原始错误为 cause；
+      // 结构化 primary status 挂到 Error.status（兼容 isAuthError/CloudHttpError 消费口径）并
+      // 保留 primaryError/primaryErrorStatus 字段
+      const combined = new Error(
         `${fields.primaryError}；副本收敛失败：${errorMessage(applyErr)}`,
         { cause: applyErr },
-      )
+      ) as Error & { status?: number; primaryError?: string; primaryErrorStatus?: number }
+      combined.primaryError = fields.primaryError
+      if (fields.primaryErrorStatus !== undefined) {
+        combined.status = fields.primaryErrorStatus
+        combined.primaryErrorStatus = fields.primaryErrorStatus
+      }
+      throw combined
     }
     return {
       primaryResult: null,
