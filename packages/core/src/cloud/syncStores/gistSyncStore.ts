@@ -3,7 +3,8 @@
 // `totp-sync__<base64url(utf8(syncRoot + '/' + key))>`（无 '/'、唯一可逆、按 syncRoot 隔离、避开保留名）。
 // 文件内容是文本：载荷统一编码为 `TOTP-SYNC-V1:<base64(原始字节)>`，保证任意二进制字节保真；
 // 不做读-改-写：put/delete 的 PATCH 仅提交目标文件名（null 删除），不重发其他文件、不依赖条件头。
-// GET /gists/{id} 返回目标文件 truncated=true 时抛明确错误，绝不静默返回截断内容。
+// GET /gists/{id} 顶层 truncated=true 表示文件清单被截断（>300 文件）：list 明确报错，get 缺失目标时保守报错；
+// 目标文件级 truncated=true 时抛明确错误，绝不静默返回截断内容。
 import type { GistCred } from '../backend'
 import { cloudFetch, ensureHttpOk, proxyOf } from '../backend'
 import { resolveSyncRoot } from '../syncStore'
@@ -20,6 +21,8 @@ const MAX_FILENAME_LENGTH = 255
 const BASE64URL_RE = /^[A-Za-z0-9_-]*$/
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 const TRUNCATED_ERROR = '同步对象过大：GitHub Gist 返回截断内容'
+const LIST_TRUNCATED_ERROR = '同步对象过多：GitHub Gist 文件列表被截断'
+const INVALID_PAYLOAD_B64_ERROR = '同步对象格式错误：GitHub Gist 文件载荷不是合法 base64'
 
 interface GistFileMeta {
   content?: string
@@ -28,6 +31,8 @@ interface GistFileMeta {
 
 interface GistApiResponse {
   files?: Record<string, GistFileMeta | null | undefined>
+  /** 顶层 truncated：gist 文件数超过 API 单次返回上限（300）时仅返回部分文件清单。 */
+  truncated?: boolean
 }
 
 const UTF8_ENCODER = new TextEncoder()
@@ -75,10 +80,11 @@ function decodePayload(content: string): Uint8Array {
     throw new Error('同步对象格式错误：GitHub Gist 文件缺少同步载荷标记')
   }
   const b64 = content.slice(PAYLOAD_PREFIX.length)
-  if (!BASE64_RE.test(b64)) {
-    throw new Error('同步对象格式错误：GitHub Gist 文件载荷不是合法 base64')
-  }
-  return base64ToBytes(b64)
+  if (!BASE64_RE.test(b64)) throw new Error(INVALID_PAYLOAD_B64_ERROR)
+  const decoded = base64ToBytes(b64)
+  // 拒绝非规范尾比特（atob 会静默忽略末组未用比特）：解码后重编码必须与原文完全一致。
+  if (bytesToBase64(decoded) !== b64) throw new Error(INVALID_PAYLOAD_B64_ERROR)
+  return decoded
 }
 
 export function createGistSyncStore(cred: GistCred): SyncStore {
@@ -123,7 +129,11 @@ export function createGistSyncStore(cred: GistCred): SyncStore {
       }
       const json = await readGist(res)
       const meta = json.files?.[name]
-      if (!meta) return null
+      if (!meta) {
+        // 顶层文件清单被截断时，目标缺失并不代表不存在：保守报错而不是误判 null。
+        if (json.truncated === true) throw new Error(LIST_TRUNCATED_ERROR)
+        return null
+      }
       if (meta.truncated === true) throw new Error(TRUNCATED_ERROR)
       if (!meta.content) return null
       return decodePayload(meta.content)
@@ -132,6 +142,7 @@ export function createGistSyncStore(cred: GistCred): SyncStore {
       validatePrefix(prefix)
       const res = await cloudFetch(LABEL, url, { method: 'GET', headers: headersOf() }, proxy)
       const json = await readGist(res)
+      if (json.truncated === true) throw new Error(LIST_TRUNCATED_ERROR)
       const scopedPrefix = `${syncRoot}/${prefix}`
       const keys = new Set<string>()
       for (const [name, meta] of Object.entries(json.files ?? {})) {

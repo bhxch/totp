@@ -22,6 +22,7 @@ const GIST_TOKEN = 'ghp_test_token'
 const FILE_PREFIX = 'totp-sync__'
 const PAYLOAD_PREFIX = 'TOTP-SYNC-V1:'
 const TRUNCATED_ERROR = '同步对象过大：GitHub Gist 返回截断内容'
+const LIST_TRUNCATED_ERROR = '同步对象过多：GitHub Gist 文件列表被截断'
 const TOO_LONG_ERROR = 'GitHub Gist 文件名超过 255 字符'
 
 afterEach(() => {
@@ -49,17 +50,20 @@ function decodedScoped(name: string): string {
   return Buffer.from(name.slice(FILE_PREFIX.length), 'base64url').toString('utf8')
 }
 
-/** 内存 fake GitHub Gist：单 gist 多文件，GET 返回全量文件，PATCH 仅按请求体中出现的文件增改删。 */
+/** 内存 fake GitHub Gist：单 gist 多文件，GET 返回文件清单（超过 listLimit 时顶层 truncated=true），
+ *  PATCH 仅按请求体中出现的文件增改删。真实 API 单 gist 文件清单上限 300。 */
 class FakeGist {
   readonly files = new Map<string, FakeGistFile>()
   calls: FakeCall[] = []
   exists = true
+  listLimit = 300
   override: ((call: FakeCall) => Response | null) | null = null
 
   reset(): void {
     this.files.clear()
     this.calls = []
     this.exists = true
+    this.listLimit = 300
     this.override = null
   }
 
@@ -110,8 +114,10 @@ class FakeGist {
   }
 
   private getResponse(): Response {
+    const all = [...this.files.entries()]
+    const truncated = all.length > this.listLimit
     const files: Record<string, unknown> = {}
-    for (const [name, entry] of this.files) {
+    for (const [name, entry] of truncated ? all.slice(0, this.listLimit) : all) {
       files[name] = {
         filename: name,
         type: 'text/plain',
@@ -120,7 +126,7 @@ class FakeGist {
         content: entry.content,
       }
     }
-    return jsonRes({ id: GIST_ID, files, truncated: false })
+    return jsonRes({ id: GIST_ID, files, truncated })
   }
 
   private patchResponse(call: FakeCall): Response {
@@ -349,6 +355,28 @@ describe('Gist SyncStore key 编码、并发与删除语义（O-11）', () => {
     expect(await store.list('')).toEqual(['big.bin'])
   })
 
+  it('O-11 顶层 truncated:true（>300 文件列表被截断）：list 抛明确错误，get 缺失目标抛错而非 null，命中文件仍可读', async () => {
+    const { fake, store, root } = setup()
+    // 真实 Gist API：文件数 >300 时仅返回前 300 个文件并置顶层 truncated=true。
+    const total = 301
+    for (let i = 0; i < total; i++) {
+      fake.files.set(expectedFileName(root, `refs/k${String(i).padStart(3, '0')}.json`), {
+        content: PAYLOAD_PREFIX,
+        truncated: false,
+      })
+    }
+    await expect(store.list('')).rejects.toThrow(LIST_TRUNCATED_ERROR)
+    await expect(store.list('refs/')).rejects.toThrow(LIST_TRUNCATED_ERROR)
+    // 在前 300 个文件内命中：正常读取
+    expect(await store.get('refs/k000.json')).toEqual(new Uint8Array(0))
+    // 第 301 个文件不在截断响应中：必须报明确错误，不能误判为不存在
+    await expect(store.get('refs/k300.json')).rejects.toThrow(LIST_TRUNCATED_ERROR)
+    // 目标确实不存在但清单完整（恰好 300 文件，未触发顶层截断）→ null
+    fake.files.delete(expectedFileName(root, 'refs/k000.json'))
+    expect(await store.get('refs/k000.json')).toBeNull()
+    expect(await store.list('refs/')).toHaveLength(300)
+  })
+
   it('O-11 载荷标记/Base64 非法抛格式错误；旧单对象与其他命名空间/非法编码文件名被忽略且不被改写', async () => {
     const { fake, store, root } = setup()
     const legacyName = 'vault-20261010-090000.totpbackup'
@@ -376,6 +404,49 @@ describe('Gist SyncStore key 编码、并发与删除语义（O-11）', () => {
     expect(Object.keys((patch.json as { files: Record<string, unknown> }).files)).toEqual([
       expectedFileName(root, 'fresh'),
     ])
+  })
+
+  it('get 载荷畸形长度/填充与非规范尾比特严格拒绝，合法标准 base64（空/单字节）正常解码', async () => {
+    const { fake, store, root } = setup()
+    const invalidCases: Array<[string, string]> = [
+      ['missing-padding', `${PAYLOAD_PREFIX}YQ`],
+      ['bad-padding', `${PAYLOAD_PREFIX}YQ=`],
+      ['bad-length-1', `${PAYLOAD_PREFIX}A`],
+      ['noncanonical-tailbits-2', `${PAYLOAD_PREFIX}AB==`],
+      ['noncanonical-tailbits-3', `${PAYLOAD_PREFIX}AAB=`],
+    ]
+    for (const [key, content] of invalidCases) {
+      fake.files.set(expectedFileName(root, key), { content, truncated: false })
+      await expect(store.get(key), `get ${key}`).rejects.toThrow(
+        '同步对象格式错误：GitHub Gist 文件载荷不是合法 base64',
+      )
+    }
+    fake.files.set(expectedFileName(root, 'valid-empty'), { content: PAYLOAD_PREFIX, truncated: false })
+    fake.files.set(expectedFileName(root, 'valid-a'), { content: `${PAYLOAD_PREFIX}YQ==`, truncated: false })
+    expect(await store.get('valid-empty')).toEqual(new Uint8Array(0))
+    expect(new TextDecoder().decode((await store.get('valid-a'))!)).toBe('a')
+  })
+
+  it('O-11 文件名 255 字符精确边界：141 个 x 恰好 255 成功往返，142 个 → 257 抛 key 过长且零请求', async () => {
+    const { fake, store, root } = setup()
+    expect(root).toBe('totp-backup.totpbackup.sync')
+    const key255 = `revisions/${'x'.repeat(141)}.rev`
+    const key257 = `revisions/${'x'.repeat(142)}.rev`
+    expect(expectedFileName(root, key255)).toHaveLength(255)
+    expect(expectedFileName(root, key257)).toHaveLength(257)
+
+    const data = textBytes('boundary-255')
+    await store.put(key255, data)
+    expect(bytesEqual(await store.get(key255), data)).toBe(true)
+    expect(await store.list('revisions/')).toEqual([key255])
+    expect(fake.files.has(expectedFileName(root, key255))).toBe(true)
+
+    fake.calls = []
+    await expect(store.get(key257)).rejects.toThrow(TOO_LONG_ERROR)
+    await expect(store.put(key257, textBytes('x'))).rejects.toThrow(TOO_LONG_ERROR)
+    await expect(store.delete(key257)).rejects.toThrow(TOO_LONG_ERROR)
+    expect(fake.calls).toEqual([])
+    expect(fake.files.has(expectedFileName(root, key257))).toBe(false)
   })
 
   it('key/prefix 校验与超长文件名：非法/超长 key 本地抛错零请求；合法边界（含 .. 字符）正常', async () => {
