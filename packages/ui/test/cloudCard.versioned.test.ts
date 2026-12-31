@@ -7,6 +7,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { ref } from 'vue'
 import type { VueWrapper } from '@vue/test-utils'
 
 vi.mock('@totp/core', async (importOriginal) => {
@@ -182,7 +183,7 @@ describe('CloudCard 版本化手动同步入口（Critical 1）', () => {
     const r = makeRunner()
     const onManualSynced = vi.fn()
     const p = makePlatform({
-      runVersionedManualSync: vi.fn(() => r.runner.runVersionedManual()),
+      runVersionedManualSync: vi.fn((pairs) => r.runner.runVersionedManual(pairs)),
       isVersionedPrimarySource: vi.fn((id: string) => r.runner.isVersionedPrimarySource(id)),
       onManualSynced,
       loadAutoStatus: vi.fn(async () => 's1: 已上传'),
@@ -192,6 +193,10 @@ describe('CloudCard 版本化手动同步入口（Critical 1）', () => {
     // 真实 v2 加密上传含异步 KDF：waitFor 等到同步完成
     await vi.waitFor(() => expect(r.store.puts).toBeGreaterThanOrEqual(2))
     await flushPromises()
+    // 卡内当前 pairs（源+有效凭据草稿）经平台入口传入 runner
+    expect(p.runVersionedManualSync).toHaveBeenCalledWith([
+      expect.objectContaining({ source: expect.objectContaining({ id: 's1', role: 'primary' }), cred: WEBDAV_CRED }),
+    ])
     // 不再走卡内旧 syncMultipleTargets（含 preview/confirm/apply）
     expect(mockedSync).not.toHaveBeenCalled()
     expect(requestMergeConfirm).not.toHaveBeenCalled()
@@ -264,5 +269,175 @@ describe('CloudCard 版本化手动同步入口（Critical 1）', () => {
     expect(p.saveSourceState).not.toHaveBeenCalled() // 不写旧 SourceSyncState
     expect(w.text()).toContain('不能用旧方式重置云端')
     expect(w.find('.reset-confirm-row').exists()).toBe(false) // 拒绝后关闭确认行
+  })
+})
+
+
+describe('CloudCard v2 手动入口草稿与轮转（复审 Important 1 / Low 3 / Minor 1）', () => {
+  it('凭据草稿未保存点同步：v2 使用卡内草稿凭据（不回读旧盘上凭据）', async () => {
+    const legacy = fakeBackend()
+    const store = fakeSyncStore()
+    const states = versionedStateBag()
+    const makeBackend = vi.fn(() => legacy)
+    const makeSyncStore = vi.fn(() => store)
+    const r = makeRunner({ store, states, legacy, makeBackend, makeSyncStore })
+    const p = makePlatform({
+      runVersionedManualSync: vi.fn((pairs) => r.runner.runVersionedManual(pairs)),
+      isVersionedPrimarySource: vi.fn((id: string) => r.runner.isVersionedPrimarySource(id)),
+      creds: { s1: WEBDAV_CRED },
+      loadSources: vi.fn(async () => [SOURCE]),
+    })
+    const w = await mountCard(p)
+    // 展开配置修改密码草稿（不点保存凭据）
+    await w.find('button.target-toggle').trigger('click')
+    await w.find('input[placeholder="应用密码"]').setValue('draft-pw')
+    await clickSync(w)
+    await vi.waitFor(() => expect(store.puts).toBeGreaterThanOrEqual(2))
+    await flushPromises()
+    expect(makeSyncStore).toHaveBeenCalledWith(expect.objectContaining({ backend: 'webdav', password: 'draft-pw' }), 's1')
+    expect(makeBackend).toHaveBeenCalledWith(expect.objectContaining({ backend: 'webdav', password: 'draft-pw' }), 's1')
+    expect(r.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
+  })
+
+  it('禁用/改 retention 草稿未保存：v2 入口收到草稿 pairs（禁用源剔除、keep 保留原样传入）', async () => {
+    const S2: BackupSource = { ...SOURCE, id: 's2', name: 'Backup2', role: 'replica' }
+    const C2: CloudCred = { ...WEBDAV_CRED, objectPath: 's2.totpbackup' }
+    const captured: Array<Array<{ source: BackupSource; cred: CloudCred }>> = []
+    const p = makePlatform({
+      loadSources: vi.fn(async () => [{ ...SOURCE }, { ...S2 }]),
+      creds: { s1: WEBDAV_CRED, s2: C2 },
+      runVersionedManualSync: vi.fn(async (pairs) => {
+        captured.push(pairs ?? [])
+        return { ok: true }
+      }),
+      isVersionedPrimarySource: vi.fn(async () => true),
+    })
+    const w = await mountCard(p)
+    // 禁用 s2 草稿（不保存）
+    await w.find('input[aria-label="Backup2启用"]').setValue(false)
+    // 展开 s1 并把保留策略改为 keep（不保存）
+    await w.findAll('button.target-toggle')[0]!.trigger('click')
+    const retRow = w.findAll('.md-seg__item').find((b) => b.text() === '保留最近')
+    expect(retRow).toBeDefined()
+    await retRow!.trigger('click')
+    await clickSync(w)
+    await vi.waitFor(() => expect(captured.length).toBe(1))
+    expect(captured[0]).toHaveLength(1) // 禁用源不入 pairs
+    expect(captured[0]![0]!.source.id).toBe('s1')
+    expect(captured[0]![0]!.source.retention).toEqual({ type: 'keep', n: 3 })
+    expect(captured[0]![0]!.source.enabled).toBe(true)
+  })
+
+  it('改 role 草稿未保存：选举 s2 为 primary 后 v2 入口 pairs 以 s2 为 primary、s1 为 replica', async () => {
+    const S2: BackupSource = { ...SOURCE, id: 's2', name: 'Backup2', role: 'replica' }
+    const C2: CloudCred = { ...WEBDAV_CRED, objectPath: 's2.totpbackup' }
+    const captured: Array<Array<{ source: BackupSource; cred: CloudCred }>> = []
+    const p = makePlatform({
+      loadSources: vi.fn(async () => [{ ...SOURCE }, { ...S2 }]),
+      creds: { s1: WEBDAV_CRED, s2: C2 },
+      runVersionedManualSync: vi.fn(async (pairs) => {
+        captured.push(pairs ?? [])
+        return { ok: true }
+      }),
+      isVersionedPrimarySource: vi.fn(async () => true),
+    })
+    const w = await mountCard(p)
+    // 第二个源的 role 选择「主」→ 内存中 s2 置首为 primary、s1 降 replica（未保存）
+    const s2Role = w.findAll('.target-role')[1]!
+    await s2Role.findAll('.md-seg__item').find((b) => b.text() === '主')!.trigger('click')
+    await clickSync(w)
+    await vi.waitFor(() => expect(captured.length).toBe(1))
+    expect(captured[0]!.map((x) => [x.source.id, x.source.role])).toEqual([
+      ['s2', 'primary'],
+      ['s1', 'replica'],
+    ])
+    expect(captured[0]![0]!.cred).toEqual(C2)
+  })
+
+  it('轮转凭据合并进草稿：v2 同步后 credsCache 轮转更新，保存凭据不覆盖轮转字段且保留其它未保存编辑', async () => {
+    const GDRIVE_SOURCE: BackupSource = {
+      id: 's1', kind: 'gdrive', name: 'GDrive', retention: { type: 'overwrite' }, enabled: true, role: 'primary',
+    }
+    const OLD_CRED: CloudCred = {
+      backend: 'gdrive', accessToken: 'old-token', fileId: 'f-old',
+      oauth: { clientId: 'cid', clientSecret: 'sec', refreshToken: 'rt-old' },
+    }
+    const ROTATED: CloudCred = {
+      backend: 'gdrive', accessToken: 'new-token', fileId: 'f-new',
+      oauth: { clientId: 'cid', clientSecret: 'sec', refreshToken: 'rt-new' },
+    }
+    const credsRef = ref<Record<string, CloudCred>>({ s1: { ...OLD_CRED } })
+    const p = makePlatform({
+      loadSources: vi.fn(async () => [GDRIVE_SOURCE]),
+      creds: {},
+      runVersionedManualSync: vi.fn(async () => {
+        // 模拟 v2 同步期间 OAuth 刷新轮转/回存 → credsCache 变化
+        credsRef.value = { s1: ROTATED }
+        return { ok: true }
+      }),
+      isVersionedPrimarySource: vi.fn(async () => true),
+    })
+    Object.defineProperty(p, 'creds', { get: () => credsRef.value, enumerable: true, configurable: true })
+    const w = await mountCard(p)
+    // 未保存的其它草稿编辑：objectPath
+    await w.find('button.target-toggle').trigger('click')
+    await w.find('input[aria-label="目标文件路径"]').setValue('custom/g.totpbackup')
+    await clickSync(w)
+    await vi.waitFor(() => expect(p.runVersionedManualSync).toHaveBeenCalled())
+    await flushPromises()
+    await w.find('button.creds-save').trigger('click')
+    await flushPromises()
+    expect(p.saveCred).toHaveBeenCalledWith('s1', expect.objectContaining({
+      backend: 'gdrive',
+      accessToken: 'new-token',
+      fileId: 'f-new',
+      oauth: expect.objectContaining({ refreshToken: 'rt-new' }),
+      objectPath: 'custom/g.totpbackup',
+    }))
+  })
+
+  it('Low 3：v2 入口凭据失效被 host authFailureThrows 抛错后，CloudCard 仍刷新自动状态行', async () => {
+    const loadAutoStatus = vi.fn(async () => 's1: 失败（HTTP 401）')
+    const p = makePlatform({
+      loadSources: vi.fn(async () => [SOURCE]),
+      runVersionedManualSync: vi.fn(async () => {
+        throw new Error('WebDAV 请求失败（HTTP 401）')
+      }),
+      loadAutoStatus,
+    })
+    const w = await mountCard(p)
+    loadAutoStatus.mockClear()
+    await clickSync(w)
+    await vi.waitFor(() => expect(w.text()).toContain('WebDAV 请求失败（HTTP 401）'))
+    await flushPromises()
+    expect(loadAutoStatus).toHaveBeenCalled() // 抛错后补刷新（runner 已写失败摘要）
+    expect(w.text()).toContain('s1: 失败（HTTP 401）')
+  })
+
+  it('Minor 1：租约不可用降级态（isVersionedPrimarySource=false）→ 旧式重置闭环可用', async () => {
+    const PW_MISMATCH = '云端备份口令不匹配，无法合并——请确认口令或手动下载处理'
+    mockedSync.mockResolvedValue({
+      results: [{ key: 's1', outcome: null, error: PW_MISMATCH }],
+      finalVaultJson: VA,
+      adopted: false,
+      conflicts: [],
+      states: {},
+    })
+    mockedPush.mockResolvedValue({ hash: 'rh1', envelopeJson: '{"enc":1}' })
+    mockedPush.mockClear()
+    const p = makePlatform({
+      loadSources: vi.fn(async () => [SOURCE]),
+      runVersionedManualSync: vi.fn(async () => null), // 降级态：入口交回旧流程
+      isVersionedPrimarySource: vi.fn(async () => false),
+    })
+    const w = await mountCard(p)
+    await clickSync(w)
+    await vi.waitFor(() => expect(w.find('button.cloud-reset').exists()).toBe(true))
+    await w.find('button.cloud-reset').trigger('click')
+    await w.findAll('button').find((b) => b.text() === '确认重置')!.trigger('click')
+    await vi.waitFor(() => expect(mockedPush).toHaveBeenCalledTimes(1))
+    await flushPromises()
+    expect(p.saveSourceState).toHaveBeenLastCalledWith('s1', expect.objectContaining({ lastKnownRemoteRev: 1 }))
+    expect(w.text()).toContain('已重置')
   })
 })

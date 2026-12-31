@@ -198,7 +198,7 @@ const cloudPlatform = createOptionsCloudPlatform({
   t: tr,
   autoPrefs,
   // 版本化同步手动入口/重置判定（Task 14 评审）：注入与调度/跟随同一 runner 实例
-  runVersionedManualSync: () => cloudSync.runVersionedManual(),
+  runVersionedManualSync: (pairs) => cloudSync.runVersionedManual(pairs),
   isVersionedPrimarySource: (id) => cloudSync.isVersionedPrimarySource(id),
   // 审查 I1 恢复闭环：CloudCard 手动同步全部目标成功后回调——复位云凭据失效警示并重启跟随轮询
   // （用户重新授权 + 手动同步成功即闭环，无需重开 options 页）。回调内同步调用，宿主自兜错

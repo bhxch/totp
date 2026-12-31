@@ -47,6 +47,33 @@ type BackendId = (typeof BACKENDS)[number]
 const sources = ref<BackupSource[]>([])
 /** 各源凭据编辑副本（键=sourceId；初始自 platform.creds 拷贝，无已存凭据的源为空白凭据） */
 const credDrafts = ref<Record<string, CloudCred>>({})
+/** 上次已存凭据字段快照（每 id 浅拷贝）：用于识别 credsCache 因 OAuth 轮转/首推建 fileId 发生变化的字段，
+ *  并只把这些字段合并进卡内草稿（保留用户其它未保存编辑；避免后续「保存凭据」用旧草稿覆盖轮转结果） */
+const lastSavedCreds = ref<Record<string, CloudCred>>({})
+function snapshotCreds(next: Record<string, CloudCred> | undefined | null): Record<string, CloudCred> {
+  const out: Record<string, CloudCred> = {}
+  if (next) for (const [id, cred] of Object.entries(next)) out[id] = { ...cred }
+  return out
+}
+function mergeSavedCreds(next: Record<string, CloudCred> | undefined | null): void {
+  if (!next) return
+  const prev = lastSavedCreds.value
+  for (const [id, cred] of Object.entries(next)) {
+    const old = prev[id] as unknown as Record<string, unknown> | undefined
+    const nextRec = cred as unknown as Record<string, unknown>
+    const changedKeys = Object.keys(nextRec).filter((k) => old === undefined || old[k] !== nextRec[k])
+    if (changedKeys.length === 0) continue
+    const draft = credDrafts.value[id]
+    if (!draft) {
+      credDrafts.value[id] = { ...cred }
+      continue
+    }
+    const merged = { ...(draft as unknown as Record<string, unknown>) }
+    for (const k of changedKeys) merged[k] = nextRec[k]
+    credDrafts.value[id] = merged as unknown as CloudCred
+  }
+  lastSavedCreds.value = snapshotCreds(next)
+}
 /** 当前展开配置的源索引（-1=全部收起；同时只展开一个） */
 const expanded = ref(-1)
 
@@ -469,6 +496,7 @@ onMounted(async () => {
   } catch {
     sources.value = [] // 回填失败按未存源处理
   }
+  lastSavedCreds.value = snapshotCreds(p.creds)
   for (const s of sources.value) {
     const saved = p.creds[s.id]
     credDrafts.value[s.id] = saved ? { ...saved } : blankCred(s.kind as BackendId)
@@ -480,7 +508,10 @@ onMounted(async () => {
 
 // 挂载后解锁（或锁定清空）：宿主 creds 为 credsCache 只读视图（getter→ref），解锁装载换新引用即触发
 // 对账——锁定态移除源遗留的凭据在此被清（creds 与源列表同以解锁后最新值判定，锁定态空缓存为 no-op）
-watch(() => props.platform?.creds, () => { void reconcileOrphanCreds() })
+watch(() => props.platform?.creds, (next) => {
+  mergeSavedCreds(next) // OAuth 轮转/首推建 fileId 回写 credsCache → 合并进草稿，防后续保存覆盖
+  void reconcileOrphanCreds()
+})
 
 /** 任一源草稿存在非本机 http 明文地址：保存按钮旁显示确认勾选框并拦截未确认的保存 */
 const needsPlaintextAck = computed(() => sources.value.some((s) => {
@@ -555,12 +586,28 @@ async function onSync(): Promise<void> {
   statusMap.value = {}
   // 会话口令快照（上方已收窄非空）：single-flight 链内闭包不保留 props 属性收窄，显式捕获
   const secret: string = props.sessionSecret
+  let usedVersionedEntry = false
   try {
     // 版本化手动入口（Task 14 评审）：宿主提供时优先经同一 runner 实例的 manual 轮——runner 按准入矩阵
     // 路由 v2（只写 refs/revisions、无预览确认门、不写旧对象/旧 rev 基线）或返回 null 交回下方旧流程。
     // 注意：入口自带 runner 的 single-flight 链，须在卡内 runExclusive 之外调用（否则同链自等死锁）
     if (p.runVersionedManualSync) {
-      const v2 = await p.runVersionedManualSync()
+      usedVersionedEntry = true
+      // 传卡内当前 pairs（未保存的 enabled/role/retention 与凭据草稿优先，空白/缺凭据源跳过并留缺失态；
+      // 全缺凭据交旧流程统一 allCredsMissing 提示），不读宿主盘上旧配置
+      const draftPairs: Array<{ source: BackupSource; cred: CloudCred }> = []
+      for (const s of enabled) {
+        const cred = credDrafts.value[s.id] ?? p.creds[s.id]
+        if (!cred || isBlankCred(cred)) {
+          statusMap.value[s.id] = t('cloudCard.missingCreds')
+          continue
+        }
+        draftPairs.push({ source: s, cred })
+      }
+      const v2 = draftPairs.length > 0 ? await p.runVersionedManualSync(draftPairs) : null
+      // 轮转凭据（OAuth refresh_token/fileId/public 探测）经宿主回写 credsCache：刷新/合并进卡内草稿，
+      // 避免随后「保存凭据」以旧草稿覆盖；入口返回 null（回退旧流程）时也合并，旧流程用合并后的草稿
+      mergeSavedCreds(p.creds)
       if (v2 !== null) {
         resettableBackends.value = []
         pendingStates.value = []
@@ -684,6 +731,13 @@ async function onSync(): Promise<void> {
     })
   } catch (e) {
     fail(e)
+    // Low3：版本化入口凭据失效经 host authFailureThrows 抛错时，runner 已写 cloudAutoStatus 失败摘要，
+    // 补刷新自动状态行使失败现场可见（旧流程既有路径行为不变）
+    if (usedVersionedEntry) {
+      try {
+        await refreshAutoStatus()
+      } catch { /* 状态刷新失败不覆盖原错误提示 */ }
+    }
   } finally {
     busy.value = false
   }

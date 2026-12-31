@@ -23,8 +23,10 @@ import { createRevSeal } from './revSeal'
  * persistAdopted(replaceAllOp)/kdfProfile/sourceName/onMergeConflicts(fire-and-forget)/
  * conflictCount/onManualConfirm/onProgress/onError/onAuthFailure(条件注册)/run 包装。
  * 版本化同步新增接线(Task 14 + 评审修复):makeSyncStore 缺省直造 GDrive/OneDrive 适配器并转发 OAuth
- *  onCredChange 轮转回调(按 credsCache 凭证对象反查 sourceId → saveSourceCredOp 回存首推 fileId/轮转
- *  token),其余 provider 走 core createSyncStore);loadVersionedState/saveVersionedState(core stateStore
+ *  onCredChange 轮转回调(sourceId 由 runner 传入,缺省按 credsCache 凭证对象反查 → saveSourceCredOp 回存
+ *  首推 fileId/轮转 token),其余 provider 走 core createSyncStore);makeBackend 同透传 onCredChange
+ *  (旧单对象/legacy reader/旧 replica 路径 GDrive/OneDrive 轮转与 fileId、Gist public 回写);
+ *  loadVersionedState/saveVersionedState(core stateStore
  *  + 与旧 rev 基线同款 createRevSeal,分键 cloudSyncStateV2 旧键保留)、onVersionedConflicts(Task 15 接
  *  冲突账本镜像,当前透传可选宿主回调/缺省 no-op)。makeSyncLease 为可选 overrides 注入(扩展 Web Locks /
  *  桌面 Tauri),缺省不传 → runner v2 不 eligible 回退旧同步路径。createCloudSyncRunnerForStore 返回
@@ -67,8 +69,8 @@ export interface CloudRunnerOverrides {
   /** 凭据失效转 run reject(extension 独有,T4):见文件头 overrides 清单 */
   authFailureThrows?: boolean
   /** [可选·版本化同步] 凭据 → 版本化 SyncStore（缺省直造 GDrive/OneDrive 转发 onCredChange + 其余 core
-   *  createSyncStore；测试可注入 fake） */
-  makeSyncStore?(cred: CloudCred): SyncStore
+   *  createSyncStore；sourceId 供 OAuth 回存定位源；测试可注入 fake） */
+  makeSyncStore?(cred: CloudCred, sourceId?: string): SyncStore
   /** [可选·版本化同步] 按源跨上下文租约工厂（扩展=createWebLocksSyncLease；桌面=createTauriSyncLease）。
    *  缺省不传或宿主锁 API 不可用返回 null → runner v2 不 eligible 回退旧路径；租约 acquire 失败时由
    *  SyncLease.isAvailable()（正式可选接口）区分「后端不可用→本轮回退旧路径」与「被占用→busy 跳过态」 */
@@ -128,14 +130,13 @@ export function createCloudSyncRunnerForStore(
   }
   /** 版本化 SyncStore 默认工厂：GDrive/OneDrive 直造适配器并转发 OAuth onCredChange（首推建文件 fileId /
    *  refresh_token 轮转回存保管区）；其余 provider 走 core createSyncStore 单一分发 */
-  const defaultMakeSyncStore = (cred: CloudCred): SyncStore => {
+  const defaultMakeSyncStore = (cred: CloudCred, sourceId?: string): SyncStore => {
+    const ownerId = sourceId ?? sourceIdForCred(cred)
     if (cred.backend === 'gdrive') {
-      const sourceId = sourceIdForCred(cred)
-      return createGDriveSyncStore(cred, { onCredChange: (next) => persistRotatedCred(sourceId, next) })
+      return createGDriveSyncStore(cred, { onCredChange: (next) => persistRotatedCred(ownerId, next) })
     }
     if (cred.backend === 'onedrive') {
-      const sourceId = sourceIdForCred(cred)
-      return createOneDriveSyncStore(cred, { onCredChange: (next) => persistRotatedCred(sourceId, next) })
+      return createOneDriveSyncStore(cred, { onCredChange: (next) => persistRotatedCred(ownerId, next) })
     }
     return createSyncStore(cred)
   }
@@ -159,7 +160,14 @@ export function createCloudSyncRunnerForStore(
     loadContentHash: () => o.contentHash.load(),
     saveContentHash: (h) => o.contentHash.save(h),
     deviceId: () => loadDeviceId(requireAdapter()),
-    makeBackend: (cred) => createCloudBackend(cred),
+    // 旧单对象后端（v2 legacy reader / 旧 replica / legacy 全路径）：GDrive/OneDrive OAuth 轮转与首推建 fileId、
+    // Gist public 探测经 onCredChange 回存保管区（sourceId 由 runner 传入，缺省按 credsCache 反查）
+    makeBackend: (cred, sourceId) => {
+      if (cred.backend === 'gdrive' || cred.backend === 'onedrive' || cred.backend === 'gist') {
+        return createCloudBackend(cred, (next) => persistRotatedCred(sourceId ?? sourceIdForCred(cred), next))
+      }
+      return createCloudBackend(cred)
+    },
     persistAdopted: (json) => requireStore().replaceAllOp(JSON.parse(json) as Vault),
     saveConflictBackup: (key, bytes) => o.saveConflictBackup(key, bytes),
     // KDF 档位(备份设置所选):云上传/冲突副本 envelope 生成口径与本地备份一致;未就绪兜底 balanced
@@ -215,8 +223,8 @@ export function createCloudSyncRunnerForStore(
   })
 
   /** 兼容 mock runner（既有测试只实现 run）：缺失的新版方法按「不 eligible/未处理」安全降级 */
-  const runVersionedManual = async () =>
-    typeof runner.runVersionedManual === 'function' ? runner.runVersionedManual() : null
+  const runVersionedManual = async (pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) =>
+    typeof runner.runVersionedManual === 'function' ? runner.runVersionedManual(pairs) : null
   const isVersionedPrimarySource = async (sourceId: string) =>
     typeof runner.isVersionedPrimarySource === 'function' ? runner.isVersionedPrimarySource(sourceId) : false
 
@@ -243,10 +251,10 @@ export function createCloudSyncRunnerForStore(
       await runner.run(mode)
       throwAuthFailure()
     },
-    async runVersionedManual() {
+    async runVersionedManual(pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) {
       authError = null
       authStatus = undefined
-      const result = await runVersionedManual()
+      const result = await runVersionedManual(pairs)
       throwAuthFailure()
       return result
     },

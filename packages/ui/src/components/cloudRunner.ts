@@ -83,8 +83,8 @@ export interface CloudRunnerDeps {
   loadContentHash(): Promise<string | null>
   /** 内容门基线持久化：全部目标确定结果=final 内容 hash；部分失败=null（清除，强制下轮重试） */
   saveContentHash(h: string | null): Promise<void>
-  /** 凭据 → backend 实例。生产=core 五工厂 dispatch；测试=注入 fake */
-  makeBackend(cred: CloudCred): CloudBackend
+  /** 凭据 → backend 实例。生产=core 五工厂 dispatch；测试=注入 fake。sourceId 供宿主 onCredChange 回存定位源 */
+  makeBackend(cred: CloudCred, sourceId?: string): CloudBackend
   /** 采纳云端/合并版本后整体替换本地存储（生产=store.replaceAllOp） */
   persistAdopted(json: string): Promise<void>
   /** 冲突副本落盘（key=源 id）；缺省则丢弃副本提示。审查 I9：返回 Promise 原样经 core 编排
@@ -124,8 +124,9 @@ export interface CloudRunnerDeps {
    *  （CloudHttpError 才有，缺省 undefined）。core 编排对目标级失败不抛错（outcome=null + error），
    *  宿主调度器无法经 reject 感知，经此钩子感知后暂停自动跟随；缺省不回调（desktop 零影响） */
   onAuthFailure?(err: string, status?: number): void
-  /** [可选·版本化同步] 凭据 → 版本化 SyncStore（宿主=core createSyncStore）；缺省不启用 v2（回退旧路径） */
-  makeSyncStore?(cred: CloudCred): SyncStore
+  /** [可选·版本化同步] 凭据 → 版本化 SyncStore（宿主=core createSyncStore）；sourceId 供 OAuth onCredChange 回存定位源；
+   *  缺省不启用 v2（回退旧路径） */
+  makeSyncStore?(cred: CloudCred, sourceId?: string): SyncStore
   /** [可选·版本化同步] 按源跨上下文同步租约工厂（扩展=Web Locks / 桌面=Tauri）；返回 null（宿主缺锁
    *  API）或抛错 → 该源不满足 v2 准入，整源回退旧同步路径；缺省同不 eligible */
   makeSyncLease?(sourceId: string): SyncLease | null
@@ -216,6 +217,18 @@ function failedLabel(t: CloudRunnerDeps['t'], error: string | undefined): string
 
 /** v2 结果凭据失效判定：primary 失败（结构化 primaryErrorStatus 优先，缺失按消息定界兜底）→
  *  replica 目标级失败（与 legacy isAuthFailureTarget 同口径）；均无命中返回 null */
+/** fire-and-forget 通知安全包装：同步抛错/异步拒绝均只告警，不得中断后续 state/内容门基线回写 */
+function safeNotify(fn: () => unknown): void {
+  try {
+    const r = fn()
+    if (r !== null && typeof r === 'object' && typeof (r as { then?: unknown }).then === 'function') {
+      void Promise.resolve(r).catch((err) => console.warn('[cloudRunner] 异步回调失败', err))
+    }
+  } catch (err) {
+    console.warn('[cloudRunner] 回调失败', err)
+  }
+}
+
 function versionedAuthFailure(r: VersionedPrimaryAndReplicasResult): { message: string; status?: number } | null {
   if (r.primaryResult === null && r.primaryError !== undefined) {
     const status = r.primaryErrorStatus
@@ -233,8 +246,9 @@ function versionedAuthFailure(r: VersionedPrimaryAndReplicasResult): { message: 
 export interface CloudSyncRunner {
   run(mode?: 'auto' | 'manual' | 'pull'): Promise<void>
   /** CloudCard 手动同步入口：eligible v2 primary → 执行 v2 manual apply（无预览确认门、不写旧对象/旧状态）
-   *  并返回 { ok }；不 eligible/租约不可用回退 → 返回 null（调用方走既有旧手动流程，零副作用） */
-  runVersionedManual(): Promise<VersionedManualSyncResult | null>
+   *  并返回 { ok }；不 eligible/租约不可用回退 → 返回 null（调用方走既有旧手动流程，零副作用）。
+   *  pairs=卡内当前（可能未保存）启用源与凭据草稿对；缺省用宿主持久化源/凭据 */
+  runVersionedManual(pairs?: EnabledPair[]): Promise<VersionedManualSyncResult | null>
   /** 旧式重置（pushEnvelope 覆盖旧对象）救济前置判定：sourceId 是否当前 eligible v2 primary */
   isVersionedPrimarySource(sourceId: string): Promise<boolean>
 }
@@ -322,7 +336,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     } catch {
       acquireThrew = true
     }
-    if (handle === null) {
+    if (handle == null) {
       if (!acquireThrew && await leaseIsAvailable(lease)) {
         // 租约被另一上下文持有：零后端构造/零云请求/零状态推导，记跳过态（与锁定/无口令同口径）
         trackPrimary(primary.source.id)
@@ -333,17 +347,25 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
       // 租约后端不可用/调用失败（K-05）：本轮回退既有旧同步路径（调用方继续 legacy，不记跳过态）
       return { outcome: 'fallback', ok: null }
     }
+    if (!(await leaseIsAvailable(lease))) {
+      // 租约实现声明不可用（isAvailable false/抛错，如静态降级租约）但意外返回句柄：与 busy/不可用判定统一按
+      // 不可用回退旧路径（释放句柄，零后续构造/请求），与 isVersionedPrimarySource/重置判定同口径
+      try {
+        await handle.release()
+      } catch { /* 释放失败不影响回退 */ }
+      return { outcome: 'fallback', ok: null }
+    }
 
     try {
-      const primaryBackend = deps.makeBackend(primary.cred)
-      const store = deps.makeSyncStore!(primary.cred)
+      const primaryBackend = deps.makeBackend(primary.cred, primary.source.id)
+      const store = deps.makeSyncStore!(primary.cred, primary.source.id)
       // replica 目标组装复用既有 buildSyncTargets（keep 源 readPath/时间戳写路径语义不变；primary 不参与）
       // 此处已在租约内：keep 源 latestKeepPath 的名单请求不会发生在 busy 判定之前
       const replicaInputs = replicas.length === 0
         ? []
         : await buildSyncTargets({
             pairs: replicas,
-            makeBackend: (cred) => deps.makeBackend(cred),
+            makeBackend: (cred, id) => deps.makeBackend(cred, id),
             loadState: (id) => deps.loadSyncState(id),
           })
       // 逐源进度：replica i 首个后端调用到来 = primary 与 0..i-1 replica 已完成（core 串行编排）
@@ -434,10 +456,10 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     // v2 primary 未裁决冲突（open）→ 宿主镜像回调（Task 15 接入冲突账本；fire-and-forget）
     if (primaryResult !== null) {
       versionedOpenConflictCount = primaryResult.conflicts.length
-      deps.onVersionedConflicts?.(primaryResult.conflicts)
+      safeNotify(() => deps.onVersionedConflicts?.(primaryResult.conflicts))
     }
-    // replica 旧路径条目冲突入库（与 legacy 通道同口径）
-    if (replica !== null && replica.conflicts.length > 0) deps.onMergeConflicts?.(replica.conflicts)
+    // replica 旧路径条目冲突入库（与 legacy 通道同口径；fire-and-forget，回调抛错不中断后续回写）
+    if (replica !== null && replica.conflicts.length > 0) safeNotify(() => deps.onMergeConflicts?.(replica.conflicts))
     // replica 旧 SourceSyncState 回写 + keep 源滚动删除（仅 apply；primary 旧状态键保持不动）
     let stateWriteFailed = false
     if (mode === 'apply' && replica !== null) {
@@ -534,7 +556,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     let allSettled = true
     for (const { source, cred } of pairs) {
       try {
-        const backend = deps.makeBackend(cred)
+        const backend = deps.makeBackend(cred, source.id)
         const path = source.retention.type === 'keep' ? await latestKeepPath(backend) : resolveObjectPath(cred)
         if (path === null) {
           labels.push(`${displayName(source.id)}: ${deps.t(CLOUD_ACTION_STATUS_KEYS['in-sync'])}`)
@@ -572,7 +594,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
           lastKnownRemoteRev: o.remoteRev ?? state.lastKnownRemoteRev,
           baseSnapshot: o.action === 'downloaded' ? applied : null,
         })
-        if (o.action === 'merged' && o.conflicts?.length) deps.onMergeConflicts?.(o.conflicts)
+        if (o.action === 'merged' && o.conflicts?.length) safeNotify(() => deps.onMergeConflicts?.(o.conflicts ?? []))
         labels.push(`${displayName(source.id)}: ${deps.t(actionStatusLabelKey(o))}`)
       } catch (err) {
         allSettled = false
@@ -625,7 +647,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     // 与 CloudCard 手动直调通道共用同一实现（手动通道由此补上 readPath，消除行为分叉）
     const inputs = await buildSyncTargets({
       pairs,
-      makeBackend: (cred) => deps.makeBackend(cred),
+      makeBackend: (cred, id) => deps.makeBackend(cred, id),
       loadState: (id) => deps.loadSyncState(id),
     })
     // 逐源进度挂点（spec §6 ⑥）：首目标开始不发 0（无信息量），i≥1 的首个后端调用到来发 (i,total)
@@ -660,7 +682,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     if (r.adopted) await deps.persistAdopted(r.finalVaultJson)
     // 条目冲突入库（spec §3/§4）：fire-and-forget——宿主 store.addMergeConflictsOp 持久化供 T11
     // 裁决列表消费；入库失败（含在途锁定 seal 抛错）只损失本轮提示，下轮合并重报
-    if (r.conflicts.length > 0) deps.onMergeConflicts?.(r.conflicts)
+    if (r.conflicts.length > 0) safeNotify(() => deps.onMergeConflicts?.(r.conflicts))
     // 回写各源 rev 基线：states 恒含参与源（失败源=原样，回写幂等；无 primary 时 core 抛错走 catch 不及此）。
     // per-source 隔离（在途锁定裁定）：宿主 seal 于 lock() 后抛 'vault locked' → 该源跳过基线回写
     // （下轮按旧基线重做，与 persistAdopted 失败同语义），不中断其余源、不上溢为整轮失败
@@ -802,12 +824,20 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
 
   /** CloudCard 手动同步入口：eligible v2 primary 走与 runner 同一套 resolveVersioned/runVersioned（同一
    *  single-flight 链、同收尾通知）；不 eligible 或租约不可用回退返回 null（零副作用，调用方走旧手动流程）。 */
-  async function runVersionedManual(): Promise<VersionedManualSyncResult | null> {
+  async function runVersionedManual(overridePairs?: EnabledPair[]): Promise<VersionedManualSyncResult | null> {
     if (deps.isLocked() || deps.getSecret() === null || !versionedDepsReady()) return null
     return runExclusive(async () => {
-      const pairs = (await deps.loadSources()).filter((p) => p.source.enabled)
-      if (pairs.length === 0) return null
-      const versioned = await resolveVersioned(pairs)
+      // 卡内草稿对（CloudCard 当前 enabled/role/retention/凭据草稿）优先；缺省回落宿主持久化源/凭据
+      const pairs = overridePairs !== undefined
+        ? overridePairs.filter((p) => p.source.enabled)
+        : (await deps.loadSources()).filter((p) => p.source.enabled)
+      if (pairs.length === 0) {
+        resetVersionedTracking()
+        return null
+      }
+      const resolved = await resolveVersioned(pairs)
+      // 与 fallback/重置判定统一：租约声明不可用（isAvailable false/抛错）→ 不视为 v2 可用，交回旧流程
+      const versioned = resolved !== null && await leaseIsAvailable(resolved.lease) ? resolved : null
       if (versioned === null) {
         resetVersionedTracking()
         return null
@@ -836,7 +866,10 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
       const pairs = (await deps.loadSources()).filter((p) => p.source.enabled)
       if (pairs.find((p) => p.source.enabled && p.source.role === 'primary')?.source.id !== sourceId) return false
       const versioned = await resolveVersioned(pairs)
-      return versioned !== null && versioned.primary.source.id === sourceId
+      if (versioned === null || versioned.primary.source.id !== sourceId) return false
+      // 与 runVersioned fallback 判定统一：租约声明不可用（isAvailable false/抛错）时 v2 不可用 →
+      // 不阻断旧式重置闭环（降级态走旧路径，重置救济应可用）
+      return await leaseIsAvailable(versioned.lease)
     } catch {
       return false
     }

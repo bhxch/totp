@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   CloudHttpError, MemorySyncLease, contentHashVault, createBackupEnvelope, createSyncEnvelope,
   emptyVersionedSyncState,
-  type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type SourceSyncState,
+  type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type EntryConflict, type SourceSyncState,
   type SyncLease, type SyncStore, type VersionedSyncState,
 } from '@totp/core'
 import { createCloudSyncRunner, type CloudRunnerDeps } from '../src/components/cloudRunner'
@@ -968,6 +968,37 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
       },
     })
     await expect(createCloudSyncRunner(badLoad.deps).isVersionedPrimarySource('s1')).resolves.toBe(false)
+    // 静默不可用租约（acquire 可成功但 isAvailable=false）：入口/重置判定/auto fallback 统一按不可用处理
+    const released = vi.fn(async () => {})
+    const staticUnavailable: SyncLease = {
+      acquire: vi.fn(async () => ({ release: released })),
+      isAvailable: () => false,
+    }
+    const legacy5 = fakeBackend()
+    const h5 = makeVersionedDeps({ makeBackend: () => legacy5, lease: staticUnavailable })
+    const r5 = createCloudSyncRunner(h5.deps)
+    await expect(r5.isVersionedPrimarySource('s1')).resolves.toBe(false)
+    await expect(r5.runVersionedManual()).resolves.toBeNull()
+    expect(legacy5.putCount).toBe(0)
+    expect(h5.store.puts).toBe(0)
+    await r5.run()
+    expect(staticUnavailable.acquire).toHaveBeenCalledWith('s1')
+    expect(released).toHaveBeenCalledTimes(1) // 获句柄后探测不可用 → 释放并回退旧路径
+    expect(legacy5.putCount).toBe(1)
+    expect(h5.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
+    // 卡内草稿 pairs 覆盖：传 keep 草稿源 → 不 eligible 返回 null，不读持久化源；传 enabled 草稿覆盖生效
+    const h6 = makeVersionedDeps({ makeBackend: () => fakeBackend() })
+    const r6 = createCloudSyncRunner(h6.deps)
+    await expect(r6.runVersionedManual([
+      { source: source('s1', { retention: { type: 'keep', n: 2 } }), cred: WEBDAV_CRED },
+    ])).resolves.toBeNull()
+    expect(h6.loadSources).not.toHaveBeenCalled()
+    expect(h6.store.puts).toBe(0)
+    const h7 = makeVersionedDeps({ loadSources: async () => [] })
+    const r7 = createCloudSyncRunner(h7.deps)
+    await expect(r7.runVersionedManual([{ source: source('s1'), cred: WEBDAV_CRED }])).resolves.toEqual({ ok: true })
+    expect(h7.loadSources).not.toHaveBeenCalled()
+    expect(h7.store.puts).toBeGreaterThanOrEqual(2)
   })
 
   it('v2 合并输出 replica 旧路径冲突记录 → onMergeConflicts 入库（fire-and-forget）', async () => {
@@ -978,21 +1009,38 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     const ac = vault([entry('a', { label: 'A-other', updatedAt: 9 })], { updatedAt: 5 })
     const replicaBackend = fakeBackend(await sealed(ac), 'r1.totpbackup')
     const localVault = vault([entry('a', { label: 'A-local', updatedAt: 1 })], { updatedAt: 3 })
-    const onMergeConflicts = vi.fn()
-    const h = makeVersionedDeps({
-      getVaultJson: () => localVault,
-      loadSources: async () => [
-        { source: source('s1'), cred: WEBDAV_CRED },
-        { source: source('s2', { role: 'replica' }), cred: { ...WEBDAV_CRED, objectPath: 'r1.totpbackup' } },
-      ],
-      loadSyncState: async (id: string) => (id === 's2' ? { lastKnownRemoteRev: 1, baseSnapshot: VA } : { lastKnownRemoteRev: null, baseSnapshot: null }),
-      makeBackend: (cred) => (cred.objectPath === 'r1.totpbackup' ? replicaBackend : fakeBackend()),
-      onMergeConflicts,
+    const onMergeConflicts = vi.fn((_conflicts: EntryConflict[]) => {
+      throw new Error('merge cb boom')
     })
-    await createCloudSyncRunner(h.deps).run()
-    expect(onMergeConflicts).toHaveBeenCalledTimes(1)
-    expect(onMergeConflicts.mock.calls[0]![0].map((c: { entryId: string }) => c.entryId)).toEqual(['a'])
-    expect(h.saveSyncState).toHaveBeenCalledWith('s2', expect.objectContaining({ baseSnapshot: expect.any(String) }))
+    const onVersionedConflicts = vi.fn((_records: ConflictRecord[]) => {
+      throw new Error('versioned cb boom')
+    })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const h = makeVersionedDeps({
+        getVaultJson: () => localVault,
+        loadSources: async () => [
+          { source: source('s1'), cred: WEBDAV_CRED },
+          { source: source('s2', { role: 'replica' }), cred: { ...WEBDAV_CRED, objectPath: 'r1.totpbackup' } },
+        ],
+        loadSyncState: async (id: string) => (id === 's2' ? { lastKnownRemoteRev: 1, baseSnapshot: VA } : { lastKnownRemoteRev: null, baseSnapshot: null }),
+        makeBackend: (cred) => (cred.objectPath === 'r1.totpbackup' ? replicaBackend : fakeBackend()),
+        onMergeConflicts,
+        onVersionedConflicts,
+      })
+      await createCloudSyncRunner(h.deps).run()
+      // 回调抛错被隔离：不中断 replica 旧状态回写/内容门基线/状态摘要/失败不扩散
+      expect(onMergeConflicts).toHaveBeenCalledTimes(1)
+      expect(onMergeConflicts.mock.calls[0]![0].map((c: { entryId: string }) => c.entryId)).toEqual(['a'])
+      expect(onVersionedConflicts).toHaveBeenCalledTimes(1)
+      expect(h.saveSyncState).toHaveBeenCalledWith('s2', expect.objectContaining({ baseSnapshot: expect.any(String) }))
+      expect(h.saveContentHash).toHaveBeenLastCalledWith(expect.any(String))
+      expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传; s2: 已合并')
+      expect(h.onError).not.toHaveBeenCalled()
+      expect(warnSpy).toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })
 

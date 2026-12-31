@@ -8,13 +8,13 @@ import type { AutoPrefsShape } from './backupPlatform'
  * cred → backend 实例工厂（ui 侧 switch 五个 core create*Backend——core 无统一工厂，
  * 取 ui 侧 switch：不加 core API 面，与简报「backend 由 cred 工厂创建（switch backend id）」一致）。
  * onCredChange 消费方：GDrive 首推自动建文件回存 fileId；GDrive/OneDrive OAuth 刷新响应含
- * 轮转 refresh_token 时回存新凭据（spec §5⑦）——两者均由调用方持久化新凭据入 secretBag。
+ * 轮转 refresh_token 时回存新凭据（spec §5⑦）；Gist public 探测回写——均由调用方持久化新凭据入 secretBag。
  */
 export function createCloudBackend(cred: CloudCred, onCredChange?: (cred: CloudCred) => void): CloudBackend {
   switch (cred.backend) {
     case 'webdav': return createWebdavBackend(cred)
     case 's3': return createS3Backend(cred)
-    case 'gist': return createGistBackend(cred)
+    case 'gist': return createGistBackend(cred, onCredChange ? { onCredChange } : {})
     case 'gdrive': return createGDriveBackend(cred, onCredChange ? { onCredChange } : {})
     case 'onedrive': return createOneDriveBackend(cred, onCredChange ? { onCredChange } : {})
     default: throw new Error('未知的云后端类型')
@@ -58,6 +58,12 @@ export interface CloudAutoPrefs extends AutoPrefsShape {}
 /** 版本化手动同步入口结果（CloudPlatform.runVersionedManualSync）：ok=全部目标成功（触发 onManualSynced） */
 export interface VersionedManualSyncResult {
   ok: boolean
+}
+
+/** 手动 v2 入口入参对：卡内当前（含未保存草稿）源与有效凭据（编辑副本优先，无则已存凭据） */
+export interface ManualSyncPair {
+  source: BackupSource
+  cred: CloudCred
 }
 
 /**
@@ -115,8 +121,9 @@ export interface CloudPlatform {
   /** KDF 档位（备份设置所选，信封生成用）；缺省 balanced */
   kdfProfile?: () => KdfProfile
   /** [可选·版本化同步] 手动同步入口：宿主注入同一 runner 实例的 v2 manual 轮（无预览确认门、不写旧对象/
-   *  旧 rev 基线，按准入矩阵判定）；返回结果=已由 v2 处理，null/缺省=非 eligible 或租约不可用回退旧流程 */
-  runVersionedManualSync?(): Promise<VersionedManualSyncResult | null>
+   *  旧 rev 基线，按准入矩阵判定）。pairs=卡内当前（可能未保存）启用源与凭据草稿对（缺省用宿主持久化源/凭据，
+   *  供非 CloudCard 调用）；返回结果=已由 v2 处理，null/缺省=非 eligible 或租约不可用回退旧流程 */
+  runVersionedManualSync?(pairs?: ManualSyncPair[]): Promise<VersionedManualSyncResult | null>
   /** [可选·版本化同步] 旧式重置（pushEnvelope 覆盖旧对象）前置判定：该源是否 eligible v2 primary；
    *  返回 true 时 CloudCard 拒绝旧式重置（不得写旧对象/旧 rev 基线） */
   isVersionedPrimarySource?(sourceId: string): Promise<boolean>

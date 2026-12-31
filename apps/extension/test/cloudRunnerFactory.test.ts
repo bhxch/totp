@@ -23,6 +23,35 @@ const testScope = vi.hoisted(() => ({
   runImpl: null as null | ((mode?: 'auto' | 'manual' | 'pull') => Promise<void>),
 }))
 
+const oauthScope = vi.hoisted(() => ({
+  gdriveOnCred: null as null | ((c: unknown) => void),
+  gdriveCalls: 0,
+  onedriveOnCred: null as null | ((c: unknown) => void),
+}))
+
+vi.mock('@totp/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@totp/core')>()
+  const { vi: v } = await import('vitest')
+  const fakeStore = () => ({
+    list: v.fn(async () => [] as string[]),
+    get: v.fn(async () => null),
+    put: v.fn(async () => {}),
+    delete: v.fn(async () => {}),
+  })
+  return {
+    ...actual,
+    createGDriveSyncStore: v.fn((_cred: unknown, opts?: { onCredChange?: (c: unknown) => void }) => {
+      oauthScope.gdriveCalls++
+      oauthScope.gdriveOnCred = opts?.onCredChange ?? null
+      return fakeStore()
+    }),
+    createOneDriveSyncStore: v.fn((_cred: unknown, opts?: { onCredChange?: (c: unknown) => void }) => {
+      oauthScope.onedriveOnCred = opts?.onCredChange ?? null
+      return fakeStore()
+    }),
+  }
+})
+
 vi.mock('../src/store', async () => ({
   storageAdapter: {
     get: vi.fn(async (key: string) => testScope.adapterData[key] ?? null),
@@ -90,6 +119,8 @@ function makeStore(over: Partial<Record<string, unknown>> = {}): Parameters<type
     conflictCount: { value: 3 },
     replaceAllOp: vi.fn(async () => {}),
     addMergeConflictsOp: vi.fn(async () => {}),
+    saveSourceCredOp: vi.fn(async () => {}),
+    removeSourceCredOp: vi.fn(async () => {}),
     sealWithDek: vi.fn(async () => null as string | null),
     unsealWithDek: vi.fn(async () => null as string | null),
     ...over,
@@ -456,5 +487,54 @@ describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调
       vi.unstubAllGlobals()
       fetchSpy.mockRestore()
     }
+  })
+})
+
+describe('版本化适配器 OAuth onCredChange 回存（复审 out-of-scope + Minor 11）', () => {
+  it('makeSyncStore/makeBackend 透传 GDrive/OneDrive/Gist 回调并按 sourceId 触发 saveSourceCredOp 回存', async () => {
+    const saveSourceCredOp = vi.fn(async () => {})
+    const store = makeStore({ saveSourceCredOp })
+    createExtensionCloudRunner({ store, t })
+    const gdriveCred = {
+      backend: 'gdrive',
+      accessToken: 'a',
+      oauth: { clientId: 'c', clientSecret: 's', refreshToken: 'r-old' },
+    }
+    // makeSyncStore(gdrive, sourceId) → 直造适配器收到 onCredChange；轮转回调触发 saveSourceCredOp(sourceId, next)
+    deps().makeSyncStore!(gdriveCred as never, 'w1')
+    expect(oauthScope.gdriveCalls).toBeGreaterThanOrEqual(1)
+    expect(oauthScope.gdriveOnCred).not.toBeNull()
+    const rotated = {
+      ...gdriveCred,
+      accessToken: 'a-new',
+      oauth: { ...gdriveCred.oauth, refreshToken: 'r-new' },
+    }
+    oauthScope.gdriveOnCred!(rotated)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(saveSourceCredOp).toHaveBeenCalledWith('w1', rotated)
+    // OneDrive 同样转发 onCredChange
+    deps().makeSyncStore!({ backend: 'onedrive', accessToken: 'a' } as never, 'w2')
+    expect(oauthScope.onedriveOnCred).not.toBeNull()
+    saveSourceCredOp.mockClear()
+    oauthScope.onedriveOnCred!({ backend: 'onedrive', accessToken: 'a2' })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(saveSourceCredOp).toHaveBeenCalledWith('w2', { backend: 'onedrive', accessToken: 'a2' })
+    // makeBackend：GDrive 后端收到 onCredChange（首推建 fileId/轮转回存），按 sourceId 落保管区
+    saveSourceCredOp.mockClear()
+    vi.mocked(createCloudBackend).mockClear()
+    deps().makeBackend(gdriveCred as never, 'w3')
+    expect(createCloudBackend).toHaveBeenCalledTimes(1)
+    const [calledCred, backendCb] = vi.mocked(createCloudBackend).mock.calls.at(-1)! as [unknown, (c: unknown) => void]
+    expect(calledCred).toEqual(gdriveCred)
+    expect(typeof backendCb).toBe('function')
+    backendCb({ ...gdriveCred, fileId: 'f-new' })
+    expect(saveSourceCredOp).toHaveBeenCalledWith('w3', expect.objectContaining({ fileId: 'f-new' }))
+    // Gist public 探测也转发 onCredChange；webdav 无该能力仍单参调用（既有测试兼容）
+    vi.mocked(createCloudBackend).mockClear()
+    deps().makeBackend({ backend: 'gist', token: 't', gistId: 'g' } as never, 'w4')
+    expect(vi.mocked(createCloudBackend).mock.calls.at(-1)![1]).toEqual(expect.any(Function))
+    vi.mocked(createCloudBackend).mockClear()
+    deps().makeBackend(WEBDAV_CRED)
+    expect(createCloudBackend).toHaveBeenCalledWith(WEBDAV_CRED)
   })
 })

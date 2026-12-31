@@ -49,7 +49,7 @@ const backupPlatform = createBackupPlatform({ getStore, getAdapter, tr })
 const cloudSync = createDesktopCloudSync({ getStore, getAdapter, tr })
 const cloudPlatform = createCloudPlatform({
   getStore, getAdapter, tr,
-  runVersionedManualSync: () => cloudSync.runVersionedManual(),
+  runVersionedManualSync: (pairs) => cloudSync.runVersionedManual(pairs),
   isVersionedPrimarySource: (id) => cloudSync.isVersionedPrimarySource(id),
 })
 // 自动备份双通道装配抽至 autoBackup.ts：store 未就绪时 isLocked 兜底 true → decideAutoRun skip，

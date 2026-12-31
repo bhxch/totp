@@ -15,7 +15,7 @@
  * deps 以 getStore/getAdapter/tr 注入(闭包实时读取,未就绪中文报错语义由 host requireRef 收敛)。
  */
 import type { StorageAdapter } from '@totp/core'
-import type { CloudPlatform, VersionedManualSyncResult, VueStore } from '@totp/ui'
+import type { CloudPlatform, ManualSyncPair, VersionedManualSyncResult, VueStore } from '@totp/ui'
 // host 工厂经 '@totp/ui/host' 子出口导入(不经主出口:宿主测试对 '@totp/ui' 的全量 vi.mock
 // 只需覆盖宿主直接消费的 runner/桥四件;host 内部自引用 '@totp/ui' 命中同一 mock,见 host/index.ts)
 import { createCloudSyncRunnerForStore, createStoreBackedCloudPlatform, createRevSeal } from '@totp/ui/host'
@@ -35,7 +35,7 @@ export interface CloudPlatformDeps {
   /** 壳层取词（runner 状态摘要/retention 提示记录时取词，随 locale 联动） */
   tr(key: string, params?: Record<string, unknown>): string
   /** [可选·版本化同步] 手动同步入口（App 注入同一 runner 实例的 v2 manual 轮；CloudCard 优先经此入口） */
-  runVersionedManualSync?(): Promise<VersionedManualSyncResult | null>
+  runVersionedManualSync?(pairs?: ManualSyncPair[]): Promise<VersionedManualSyncResult | null>
   /** [可选·版本化同步] 重置救济前置判定（该源是否 eligible v2 primary；true 时 CloudCard 拒绝旧式重置） */
   isVersionedPrimarySource?(sourceId: string): Promise<boolean>
 }
