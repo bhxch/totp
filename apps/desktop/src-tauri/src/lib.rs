@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{
@@ -69,6 +70,60 @@ use settings_io::{
     read_section, read_section_text, read_settings_text, read_shortcut_from_settings,
     settings_path, write_section,
 };
+
+// ---------- 跨上下文同步租约（版本化同步 Task 9）：进程级 key→owner 登记表 ----------
+/// desktop 多 WebView（main/mini）共享同一进程与本地存储，版本化同步按源互斥由本表保证；
+/// 仅存活于进程内存——进程退出（含崩溃）自动失效，不落盘、不残留死锁。
+static SYNC_LEASES: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+
+/// 登记表单点（首次访问惰性构造；Mutex 见上）
+fn sync_leases() -> &'static Mutex<HashMap<String, String>> {
+    SYNC_LEASES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 租约参数校验与登记表访问：key/owner 非空；锁中毒返回 Err 不 panic
+fn sync_leases_guard() -> Result<std::sync::MutexGuard<'static, HashMap<String, String>>, String> {
+    sync_leases()
+        .lock()
+        .map_err(|_| "同步租约表锁异常".to_string())
+}
+
+/// 获取租约（可测核心）：key 未被占用则登记 owner 返回 true；已占用（持有者不限）返回 false
+fn sync_lease_acquire(key: &str, owner: &str) -> Result<bool, String> {
+    if key.is_empty() || owner.is_empty() {
+        return Err("同步租约 key/owner 不能为空".to_string());
+    }
+    let mut leases = sync_leases_guard()?;
+    if leases.contains_key(key) {
+        return Ok(false);
+    }
+    leases.insert(key.to_string(), owner.to_string());
+    Ok(true)
+}
+
+/// 释放租约（可测核心）：仅持有者 owner 匹配才移除；未知 key / 非持有者安全 no-op
+fn sync_lease_release(key: &str, owner: &str) -> Result<(), String> {
+    if key.is_empty() || owner.is_empty() {
+        return Err("同步租约 key/owner 不能为空".to_string());
+    }
+    let mut leases = sync_leases_guard()?;
+    if leases.get(key).is_some_and(|held| held == owner) {
+        leases.remove(key);
+    }
+    Ok(())
+}
+
+/// 跨上下文同步租约获取命令（key 带 `totp-sync:` 前缀由前端封装统一添加）
+#[tauri::command]
+fn acquire_sync_lease(key: String, owner: String) -> Result<bool, String> {
+    sync_lease_acquire(&key, &owner)
+}
+
+/// 跨上下文同步租约释放命令（非持有者/未知 key 安全 no-op，保持释放幂等）
+#[tauri::command]
+fn release_sync_lease(key: String, owner: String) -> Result<(), String> {
+    sync_lease_release(&key, &owner)
+}
 
 // mini 最近一次因失焦而隐藏的时刻，用于缓解「托盘点击收起」与「失焦自动隐藏」的竞态
 static LAST_FOCUS_HIDE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1187,6 +1242,8 @@ pub fn run() {
             mcp_server::mcp_revoke_approvals,
             cloud_http::cloud_http_fetch,
             time_sync::time_calibrate,
+            acquire_sync_lease,
+            release_sync_lease,
             elevation_commands::abe_status,
             elevation_commands::abe_bind,
             elevation_commands::abe_wrap,
@@ -1553,5 +1610,49 @@ mod tests {
         assert!(matches!(resolve_tray_locale(Some("auto")), "zh" | "en"));
         assert!(matches!(resolve_tray_locale(Some("fr")), "zh" | "en"));
         assert!(matches!(resolve_tray_locale(None), "zh" | "en"));
+    }
+
+    // ---------- 跨上下文同步租约（版本化同步 Task 9） ----------
+    // 进程级静态登记表在测试线程间共享：各用例使用带 pid+用例名的唯一 key 防并行互扰
+    #[test]
+    fn sync_lease_acquire_release_owner_semantics() {
+        let key = format!("totp-sync:test-{}-owner", std::process::id());
+        assert!(sync_lease_acquire(&key, "owner-1").unwrap());
+        // 同 key 第二次获取失败（即便换 owner）
+        assert!(!sync_lease_acquire(&key, "owner-2").unwrap());
+        // 非持有者释放无效，原持有者租约不受影响
+        sync_lease_release(&key, "owner-2").unwrap();
+        assert!(!sync_lease_acquire(&key, "owner-3").unwrap());
+        // 持有者释放后可重新获取
+        sync_lease_release(&key, "owner-1").unwrap();
+        assert!(sync_lease_acquire(&key, "owner-3").unwrap());
+        sync_lease_release(&key, "owner-3").unwrap();
+        // 未知 key 释放安全 no-op
+        sync_lease_release("totp-sync:test-unknown-key", "owner-1").unwrap();
+    }
+
+    #[test]
+    fn sync_lease_different_keys_and_empty_validation() {
+        let base = format!("totp-sync:test-{}-multi", std::process::id());
+        let (a, b) = (format!("{base}-a"), format!("{base}-b"));
+        // 不同 key 可并发持有
+        assert!(sync_lease_acquire(&a, "o").unwrap());
+        assert!(sync_lease_acquire(&b, "o").unwrap());
+        sync_lease_release(&a, "o").unwrap();
+        sync_lease_release(&b, "o").unwrap();
+        // key/owner 非空校验：空值 Err 且不污染登记表
+        let probe = format!("{base}-probe");
+        assert!(sync_lease_acquire("", "owner").is_err());
+        assert!(sync_lease_acquire(&probe, "").is_err());
+        assert!(sync_lease_acquire(&probe, "owner").unwrap());
+        assert!(sync_lease_release("", "owner").is_err());
+        assert!(sync_lease_release(&probe, "").is_err());
+        sync_lease_release(&probe, "owner").unwrap();
+        // 命令薄壳（Tauri 注册面）与 helper 同语义
+        assert!(acquire_sync_lease(base.clone(), "cmd-owner".to_string()).unwrap());
+        assert!(!acquire_sync_lease(base.clone(), "other".to_string()).unwrap());
+        release_sync_lease(base.clone(), "cmd-owner".to_string()).unwrap();
+        assert!(acquire_sync_lease(base.clone(), "other".to_string()).unwrap());
+        release_sync_lease(base, "other".to_string()).unwrap();
     }
 }

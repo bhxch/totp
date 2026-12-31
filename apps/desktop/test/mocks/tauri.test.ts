@@ -64,8 +64,8 @@ describe('invoke 分发', () => {
     expect(tauriMock.invoke).toHaveBeenCalledWith('clipboard_clear_if_staged') // vi.fn 断言面同样可用
   })
 
-  it('命令清单覆盖盘点面（36 个 + P6 ABE 五命令 + cloud_http_fetch + time_calibrate，共 43 个=注册面一致）', async () => {
-    expect(INVOKE_COMMANDS).toHaveLength(43)
+  it('命令清单覆盖盘点面（36 个 + P6 ABE 五命令 + cloud_http_fetch + time_calibrate + 同步租约二命令，共 45 个=注册面一致）', async () => {
+    expect(INVOKE_COMMANDS).toHaveLength(45)
     for (const cmd of [
       'stage_clipboard_write', 'clipboard_clear_if_staged', 'take_stashed_dek', 'stash_dek', 'clear_stashed_dek',
       'set_mini_dek', 'peek_mini_dek', 'clear_mini_dek', 'mini_pin_get', 'mini_pin_set',
@@ -80,6 +80,7 @@ describe('invoke 分发', () => {
       'cloud_http_fetch',
       'abe_status', 'abe_bind', 'abe_wrap', 'abe_remove', 'abe_unwrap',
       'time_calibrate',
+      'acquire_sync_lease', 'release_sync_lease',
     ]) {
       expect(INVOKE_COMMANDS).toContain(cmd)
     }
@@ -87,6 +88,16 @@ describe('invoke 分发', () => {
     await expect(tauriMock.invoke('mini_pin_get')).resolves.toBe(false)
     await tauriMock.invoke('mini_pin_set', { pinned: true })
     await expect(tauriMock.invoke('mini_pin_get')).resolves.toBe(true)
+  })
+
+  it('同步租约默认 handler 对齐 Rust 语义：同 key 占用拒、owner 匹配才释放', async () => {
+    await expect(tauriMock.invoke('acquire_sync_lease', { key: 'totp-sync:s', owner: 'o1' })).resolves.toBe(true)
+    await expect(tauriMock.invoke('acquire_sync_lease', { key: 'totp-sync:s', owner: 'o2' })).resolves.toBe(false)
+    // 非持有者释放无效
+    await expect(tauriMock.invoke('release_sync_lease', { key: 'totp-sync:s', owner: 'o2' })).resolves.toBeNull()
+    await expect(tauriMock.invoke('acquire_sync_lease', { key: 'totp-sync:s', owner: 'o3' })).resolves.toBe(false)
+    await expect(tauriMock.invoke('release_sync_lease', { key: 'totp-sync:s', owner: 'o1' })).resolves.toBeNull()
+    await expect(tauriMock.invoke('acquire_sync_lease', { key: 'totp-sync:s', owner: 'o3' })).resolves.toBe(true)
   })
 })
 
