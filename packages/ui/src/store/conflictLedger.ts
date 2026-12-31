@@ -18,6 +18,9 @@ export interface ConflictLedgerDeps {
   /** 裁决成功后的未裁决计数回调（extension 桥到持久计数键 + action badge 即时对账；不传零行为）。
    *  计数为「legacy 条目冲突 + v2 字段冲突」合计未裁决数，与 runner onConflicts 口径一致 */
   onConflictCountChanged?: (count: number) => void
+  /** 自写抑制窗口（毫秒，createVueStore selfWriteSuppressMs 透传；缺省 500）：v2 账本自身写盘后
+   *  窗口内的 versionedConflicts/vault 变更通知视为自身回声跳过重载（防旧盘面覆盖刚裁决/镜像条目） */
+  selfWriteSuppressMs?: number
 }
 
 /** v2 冲突实际解决器（宿主 runner 工厂注入）：在源租约内以 core resolveConflict 持久化
@@ -52,8 +55,34 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
   const totalCount = computed(() => count.value + versionedCount.value)
   /** 宿主注入的 v2 冲突解决器（null=宿主未装配 v2/已注销） */
   let versionedResolver: VersionedConflictResolver | null = null
-  /** v2 账本写盘串行链（并发 add/prune/resolve 的写盘按调用顺序执行，每次读最新 ref） */
-  let versionedSaveChain: Promise<void> = Promise.resolve()
+  /** v2 账本 mutation/save/reload 串行链：并发 add/prune/resolve/reload 按调用顺序执行，写盘每次读最新
+   *  ref；reload 排在在途 save 之后且用 epoch 拒绝陈旧快照（不得覆盖请求后的本地 mutation） */
+  let versionedChain: Promise<void> = Promise.resolve()
+  /** 本地 mutation 代数（add/prune/resolve/drop/回滚均递增）；reload 以请求时 epoch 判定快照是否过期 */
+  let versionedEpoch = 0
+  /** v2 账本最近一次本地写盘/变更时间（自写回声抑制窗口） */
+  let lastSelfWriteVersioned = 0
+  const selfWriteSuppressMs = deps.selfWriteSuppressMs ?? 500
+
+  function entryKey(e: VersionedConflictEntry): string {
+    return `${e.sourceId}\u0000${e.record.id}`
+  }
+  function enqueueVersioned<T>(task: () => Promise<T>): Promise<T> {
+    const p = versionedChain.then(task)
+    versionedChain = p.then(() => {}, () => {})
+    return p
+  }
+  /** 本地 mutation 记点：递增 epoch（使在途 reload 快照作废）+ 自写抑制时间戳 */
+  function bumpVersioned(): void {
+    versionedEpoch++
+    lastSelfWriteVersioned = Date.now()
+  }
+  /** 当前 ref 写盘（串行链任务内调用）；锁定态拒绝写盘（避免锁定后的待写任务把清空态落盘） */
+  async function writeVersionedNow(): Promise<void> {
+    if (deps.isLocked()) throw new Error('库已锁定')
+    lastSelfWriteVersioned = Date.now()
+    await saveVersionedConflictEntries(adapter, versionedConflicts.value, sealFor())
+  }
 
   /** 冲突记录通道的 Seal 装配（load/save 共用）：未启用加密 null 回落原文/明文；锁定抛
    *  'vault locked'（load 侧由 core 捕获回落空列表，save 侧整体失败交调用方按下轮重做处理） */
@@ -77,17 +106,34 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
     } catch {
       conflicts.value = []
     }
-    await reloadVersioned()
+    await reloadVersionedInternal(true)
   }
 
-  /** 仅重载 v2 冲突镜像（多上下文同步通知：versionedMergeConflicts 键或 vault 变更时调用）；
-   *  锁定态清空不持明文；core load 自身保证不抛（adapter 故障/解密失败/损坏均回落 []） */
-  async function reloadVersioned(): Promise<void> {
-    if (deps.isLocked()) {
-      versionedConflicts.value = []
-      return
-    }
-    versionedConflicts.value = await loadVersionedConflictEntries(adapter, sealFor())
+  /** v2 镜像重载内部实现（串行排在在途写盘之后）：
+   *  - 自写抑制：非强制且处于自写窗口内的通知视为自身回声直接跳过（保护刚裁决/镜像的内存态）；
+   *  - 陈旧快照拒绝：请求后发生任何本地 mutation（epoch 变化）则丢弃本次盘面读取结果，不覆盖新状态；
+   *  - 锁定态清空不持明文；core load 自身保证不抛（adapter 故障/解密失败/损坏均回落 []）。 */
+  function reloadVersionedInternal(bypassSuppression: boolean): Promise<void> {
+    if (!bypassSuppression && Date.now() - lastSelfWriteVersioned < selfWriteSuppressMs) return Promise.resolve()
+    const requestEpoch = versionedEpoch
+    return enqueueVersioned(async () => {
+      if (deps.isLocked()) {
+        versionedConflicts.value = []
+        return
+      }
+      const loaded = await loadVersionedConflictEntries(adapter, sealFor())
+      if (deps.isLocked()) {
+        versionedConflicts.value = []
+        return
+      }
+      if (versionedEpoch !== requestEpoch) return // 请求后已有本地变更：拒绝陈旧盘面覆盖
+      versionedConflicts.value = loaded
+    })
+  }
+
+  /** 仅重载 v2 冲突镜像（多上下文同步通知：versionedMergeConflicts 键或 vault 变更时调用） */
+  function reloadVersioned(): Promise<void> {
+    return reloadVersionedInternal(false)
   }
 
   /** 追加合并冲突（宿主 runner onMergeConflicts 桥）：同 entryId 以新记录替换（最新胜），
@@ -130,39 +176,46 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
 
   /** v2 冲突镜像写入（宿主 runner onVersionedConflicts 桥）：按 sourceId 整体替换该源条目
    *  （incoming=最近一轮 v2 结果的 open 冲突；空数组=该源已无未裁决冲突，清空旧镜像）。
-   *  ref 在首个 await 之前同步更新——runner 轮末 onConflicts 读取 versionedConflictCount
-   *  时账本已是本轮最新值（宿主账本即计数源）。落盘失败仅告警（下轮重报） */
-  async function addVersioned(sourceId: string, records: ConflictRecord[]): Promise<void> {
+   *  ref 同步更新（首个 await 前）——runner 轮末 onConflicts 读取 versionedConflictCount 时账本
+   *  已是本轮最新值（宿主账本即计数源）；写盘经串行链读最新 ref。落盘失败保留内存最新镜像
+   *  （真实同步结果不回滚），下次写盘/解锁重载自愈。 */
+  function addVersioned(sourceId: string, records: ConflictRecord[]): Promise<void> {
     const others = versionedConflicts.value.filter((e) => e.sourceId !== sourceId)
     const incoming: VersionedConflictEntry[] = records.map((record) => ({ sourceId, record }))
+    bumpVersioned()
     versionedConflicts.value = normalizeVersionedConflictEntries([...others, ...incoming])
-    await saveVersioned()
+    return enqueueVersioned(() => writeVersionedNow())
   }
 
   /** v2 冲突镜像回收（Important 1）：仅保留当前活跃 v2 primary 源（activeSourceId=null 清空全部）；
    *  源移除/禁用/改 replica/改 keep/切换 primary/长期回退 legacy 后清掉旧源幽灵条目，避免计数残留。
-   *  无变化时跳过落盘；落盘失败回滚内存（与盘一致，下轮重试）。 */
-  async function pruneVersioned(activeSourceId: string | null): Promise<void> {
+   *  无变化跳过；落盘失败在当前 ref 上做逆操作（恢复本次移除条目，保留等待写盘期间的并发 add/reload，
+   *  不恢复旧引用覆盖新状态）后上抛。 */
+  function pruneVersioned(activeSourceId: string | null): Promise<void> {
     const prev = versionedConflicts.value
     const kept = activeSourceId === null ? [] : prev.filter((e) => e.sourceId === activeSourceId)
-    if (kept.length === prev.length) return
+    if (kept.length === prev.length) return Promise.resolve()
+    const removed = prev.filter((e) => !(activeSourceId === null ? false : e.sourceId === activeSourceId))
+    bumpVersioned()
     versionedConflicts.value = kept
-    try {
-      await saveVersioned()
-    } catch (err) {
-      if (!deps.isLocked()) versionedConflicts.value = prev
-      throw err
-    }
+    return enqueueVersioned(async () => {
+      try {
+        await writeVersionedNow()
+      } catch (err) {
+        if (!deps.isLocked()) {
+          const present = new Set(versionedConflicts.value.map(entryKey))
+          const restore = removed.filter((e) => !present.has(entryKey(e)))
+          bumpVersioned()
+          versionedConflicts.value = normalizeVersionedConflictEntries([...versionedConflicts.value, ...restore])
+        }
+        throw err
+      }
+    })
   }
 
-  /** v2 冲突镜像落盘（seal 语义同 legacy conflictStore）：串行链保证并发 add/prune/resolve 的
-   *  多次写盘按调用顺序执行且每次写最新 ref 快照（避免乱序完成把旧列表写回盘上） */
+  /** v2 冲突镜像落盘（seal 语义同 legacy conflictStore；调用方须自行处理失败回滚） */
   function saveVersioned(): Promise<void> {
-    const task = versionedSaveChain.then(async () => {
-      await saveVersionedConflictEntries(adapter, versionedConflicts.value, sealFor())
-    })
-    versionedSaveChain = task.catch(() => {})
-    return task
+    return enqueueVersioned(() => writeVersionedNow())
   }
 
   /** 注册 v2 冲突解决器（宿主 runner 工厂装配时调用；传 null 注销） */
@@ -172,11 +225,16 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
 
   /** 移除镜像条目并落盘+对账（sourceId+id 精确定位，Minor 1）；落盘失败仅告警（幽灵清理最佳努力） */
   async function dropVersionedEntry(sourceId: string, conflictId: string): Promise<void> {
-    versionedConflicts.value = versionedConflicts.value.filter(
-      (e) => !(e.sourceId === sourceId && e.record.id === conflictId),
+    const idx = versionedConflicts.value.findIndex(
+      (e) => e.sourceId === sourceId && e.record.id === conflictId,
+    )
+    if (idx === -1) return
+    bumpVersioned()
+    versionedConflicts.value = normalizeVersionedConflictEntries(
+      versionedConflicts.value.filter((_, i) => i !== idx),
     )
     try {
-      await saveVersioned()
+      await enqueueVersioned(() => writeVersionedNow())
     } catch (err) {
       console.warn('[conflictLedger] 版本化冲突账本落盘失败', err)
     }
@@ -188,8 +246,8 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
    *  即时对账计数。失败语义：
    *  - 解决器报「版本化冲突不存在」（源已移除/切换/已裁决的幽灵条目）→ 丢弃镜像条目并仍上抛；
    *  - 解决器其它错误 → 镜像保持不变可重试；
-   *  - 落盘失败 → 回滚内存镜像到旧值（与盘一致）并上抛；真实 state 已解决时下次同步镜像或
-   *    再次裁决（幽灵清理）自愈。 */
+   *  - 落盘失败 → 在当前 ref 上做逆操作（若该条目仍缺则补回；保留等待写盘期间并发 add/reload
+   *    的新增）并上抛；真实 state 已解决时下次同步镜像或再次裁决（幽灵清理）自愈。 */
   async function resolveVersioned(conflictId: string, pick: 0 | 1, sourceId?: string): Promise<void> {
     const entry = versionedConflicts.value.find(
       (e) => e.record.id === conflictId && (sourceId === undefined || e.sourceId === sourceId),
@@ -204,21 +262,40 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
       }
       throw err
     }
-    const prev = versionedConflicts.value
-    versionedConflicts.value = prev.filter(
-      (e) => !(e.sourceId === entry.sourceId && e.record.id === conflictId),
+    // resolver 等待期间账本可能已被并发 add/reload 更新：在 current ref 上重新定位目标条目
+    const currentEntry = versionedConflicts.value.find(
+      (e) => e.sourceId === entry.sourceId && e.record.id === conflictId,
     )
-    try {
-      await saveVersioned()
-    } catch (err) {
-      if (!deps.isLocked()) versionedConflicts.value = prev
-      throw err
-    }
-    deps.onConflictCountChanged?.(totalCount.value)
+    if (currentEntry === undefined) return
+    bumpVersioned()
+    versionedConflicts.value = normalizeVersionedConflictEntries(
+      versionedConflicts.value.filter(
+        (e) => !(e.sourceId === entry.sourceId && e.record.id === conflictId),
+      ),
+    )
+    return enqueueVersioned(async () => {
+      try {
+        await writeVersionedNow()
+      } catch (err) {
+        if (!deps.isLocked()) {
+          const present = new Set(versionedConflicts.value.map(entryKey))
+          if (!present.has(entryKey(currentEntry))) {
+            bumpVersioned()
+            versionedConflicts.value = normalizeVersionedConflictEntries([
+              ...versionedConflicts.value,
+              currentEntry,
+            ])
+          }
+        }
+        throw err
+      }
+      deps.onConflictCountChanged?.(totalCount.value)
+    })
   }
 
-  /** 锁定清空（记录含整条目秘密；盘上密文留待解锁重装载） */
+  /** 锁定清空（记录含整条目秘密；盘上密文留待解锁重装载）；epoch 递增使在途 reload 快照作废 */
   function clear(): void {
+    versionedEpoch++
     conflicts.value = []
     versionedConflicts.value = []
   }

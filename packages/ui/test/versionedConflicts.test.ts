@@ -7,7 +7,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { computed, ref } from 'vue'
 import {
   VAULT_KEY, VERSIONED_CONFLICTS_KEY, VERSIONED_SYNC_STATE_KEY, createMemoryStorage, isDirty,
-  loadVersionedSyncState, saveSources,
+  loadVersionedConflictEntries, loadVersionedSyncState, saveSources,
   type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type EntryConflict,
   type OtpEntry, type SyncLease, type SyncStore, type VersionedConflictEntry, type Vault,
 } from '@totp/core'
@@ -214,6 +214,84 @@ describe('store v2 冲突账本（conflictLedger 扩展）', () => {
     expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1', 'c2'])
   })
 
+  it('回声竞态：自写账本在途时 vault 回声触发 reload，串行排在 save 之后不覆盖新镜像（Issue 1）', async () => {
+    const adapter = createMemoryStorage()
+    let notify: (p: { vault?: boolean; settings?: boolean; secretBag?: boolean; versionedConflicts?: boolean }) => void = () => {}
+    const s = createVueStore(adapter, { registerSync: (cb) => { notify = cb }, selfWriteSuppressMs: 0 })
+    await s.initStore()
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    const origSet = adapter.set.bind(adapter)
+    let started!: () => void
+    const startedP = new Promise<void>((r) => { started = r })
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_CONFLICTS_KEY && armed) {
+        armed = false
+        started()
+        await gate
+      }
+      return origSet(key, val)
+    })
+    const addP = s.addVersionedConflictsOp('s1', [vRecord('c2')]) // ref 已 c2，写盘在途阻塞（盘面仍 c1）
+    await startedP
+    notify({ vault: true, versionedConflicts: true }) // 自身写 vault 回声触发 reload（supressMs=0 不抑制）
+    release()
+    await addP
+    await new Promise((r) => setTimeout(r, 0))
+    // 若 reload 未串行/未拒绝陈旧快照，会用旧盘面 c1 覆盖内存；正确结果 c2 且盘面一致
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c2'])
+    expect((await loadVersionedConflictEntries(adapter)).map((e) => e.record.id)).toEqual(['c2'])
+  })
+
+  it('自写回声抑制：自写窗口内的 versionedConflicts 通知直接跳过 reload（不读盘覆盖内存）', async () => {
+    const adapter = createMemoryStorage()
+    let notify: (p: { versionedConflicts?: boolean }) => void = () => {}
+    const s = createVueStore(adapter, { registerSync: (cb) => { notify = cb }, selfWriteSuppressMs: 60_000 })
+    await s.initStore()
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    // 模拟盘面为旧快照 + 自写窗口内回声通知
+    await adapter.set(VERSIONED_CONFLICTS_KEY, JSON.stringify([{ sourceId: 's1', record: vRecord('old') }]))
+    const getSpy = vi.spyOn(adapter, 'get')
+    notify({ versionedConflicts: true })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(getSpy).not.toHaveBeenCalled() // 窗口内视为自身回声跳过
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1'])
+  })
+
+  it('prune 落盘失败回滚在当前 ref 上做逆操作：等待写盘期间并发 add 的新镜像保留（Issue 3）', async () => {
+    const adapter = createMemoryStorage()
+    const s = createVueStore(adapter)
+    await s.initStore()
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    const origSet = adapter.set.bind(adapter)
+    let started!: () => void
+    const startedP = new Promise<void>((r) => { started = r })
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_CONFLICTS_KEY && armed) {
+        armed = false
+        started()
+        await gate
+        throw new Error('disk full')
+      }
+      return origSet(key, val)
+    })
+    const pruneP = s.pruneVersionedConflictsOp(null) // ref 同步清空，写盘在途阻塞
+    await startedP
+    const addP = s.addVersionedConflictsOp('s1', [vRecord('c2')]) // 等待写盘期间连发：ref=[c2]
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c2'])
+    release()
+    await expect(pruneP).rejects.toThrow('disk full')
+    await addP
+    // prune 失败逆操作把被移除的 c1 补回 current([c2])：c1/c2 均在（旧实现恢复 prev 引用会丢 c2）
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1', 'c2'])
+    expect((await loadVersionedConflictEntries(adapter)).map((e) => e.record.id)).toEqual(['c1', 'c2'])
+  })
+
   it('legacy 裁决回调合计计数含 v2 open（不双计）', async () => {
     const counts: number[] = []
     const { s } = await unlockedStore({ onConflictCountChanged: (n) => counts.push(n) })
@@ -298,7 +376,7 @@ interface Device {
   onConflicts: ReturnType<typeof vi.fn>
   onVersionedConflicts: ReturnType<typeof vi.fn>
   conflictCounts: number[]
-  leaseState: { busy: boolean }
+  leaseState: { busy: boolean; unavailable: boolean }
 }
 
 async function makeDevice(opts: {
@@ -324,10 +402,10 @@ async function makeDevice(opts: {
   const onVersionedConflicts = vi.fn()
   const recordStatus = vi.fn()
   const contentHash = opts.contentHash ?? new Map<string, string>()
-  const leaseState = { busy: false }
+  const leaseState = { busy: false, unavailable: false }
   const lease: SyncLease = {
-    acquire: async () => (leaseState.busy ? null : { release: async () => {} }),
-    isAvailable: () => true,
+    acquire: async () => (leaseState.busy || leaseState.unavailable ? null : { release: async () => {} }),
+    isAvailable: () => !leaseState.unavailable,
   }
   const o: CloudRunnerOverrides = {
     t,
@@ -462,7 +540,7 @@ describe('host runner v2 冲突镜像与解决器', () => {
     expect(a.store.versionedConflictCount.value).toBe(0)
   })
 
-  it('宿主镜像回收：移除源 / 改 keep 回退 legacy / 切换 primary 后旧源条目清除且计数归零', async () => {
+  it('宿主镜像回收①：移除源 / 改 keep 回退 legacy 后旧源条目清除且计数归零', async () => {
     // ① 移除源（active v2 primary = null → 清空全部）
     {
       const { a } = await seedConflict()
@@ -481,6 +559,9 @@ describe('host runner v2 冲突镜像与解决器', () => {
       expect(a.store.versionedConflictCount.value).toBe(0)
       expect(a.onConflicts).toHaveBeenLastCalledWith(0)
     }
+  })
+
+  it('宿主镜像回收②：切换 primary 保留新源回收旧源；租约不可用回退 legacy 同样回收', async () => {
     // ③ 切换 primary s1→s2：仅保留当前活跃源 s2（旧 s1 条目清除）
     {
       const storeForSource = { s1: fakeSyncStore(), s2: fakeSyncStore() }
@@ -494,6 +575,30 @@ describe('host runner v2 冲突镜像与解决器', () => {
       expect(a.onConflicts).toHaveBeenLastCalledWith(0)
       expect(a.onVersionedConflicts).toHaveBeenLastCalledWith([], 's2')
     }
+    // ④ 租约后端不可用（acquire null 且 isAvailable=false → 本轮回退 legacy）：不视 primary 活跃，回收条目
+    {
+      const { a } = await seedConflict()
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      a.leaseState.unavailable = true
+      await a.runner.run('auto')
+      expect(a.store.versionedConflicts.value).toEqual([])
+      expect(a.store.versionedConflictCount.value).toBe(0)
+      expect(a.onConflicts).toHaveBeenLastCalledWith(0)
+    }
+  })
+
+  it('runVersionedManual 前置 prune 与传入草稿 pairs 一致：未保存 primary 切换不按持久化旧源误清（观察项）', async () => {
+    const { a, conflict } = await seedConflict()
+    // 持久化源切到 s2（s1 降 replica），但卡内草稿未保存仍选 s1 为 primary
+    await saveSources(a.adapter, [src('s2'), src('s1', { role: 'replica' })])
+    a.store.credsCache.value = { s1: WEBDAV_CRED, s2: WEBDAV_CRED }
+    a.leaseState.busy = true // 本轮 manual 走 busy：若误按持久化 s2 前置 prune，s1 条目会被误清且不回填
+    await expect(a.runner.runVersionedManual([
+      { source: src('s1'), cred: WEBDAV_CRED },
+    ])).resolves.toEqual({ ok: false })
+    expect(a.store.versionedConflicts.value.map((e) => e.sourceId)).toEqual(['s1'])
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    expect(a.store.versionedConflicts.value[0]!.record.id).toBe(conflict.id)
   })
 
   it('两段持久化失败回滚：state 落盘失败 → vault 回滚到裁决前旧态，账本条目保留可重试', async () => {
@@ -521,6 +626,70 @@ describe('host runner v2 冲突镜像与解决器', () => {
     await a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
     expect(a.store.versionedConflictCount.value).toBe(0)
     expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe(expected)
+  })
+
+  it('两段持久化失败定向补偿：state 落盘失败期间其它条目并发 commit 保留，仅目标字段回退（Issue 2）', async () => {
+    const { a, conflict } = await seedConflict()
+    await a.store.addEntryOp(otpEntry('c', { label: 'C' }))
+    const pick: 0 | 1 = conflict.winner === 0 ? 1 : 0
+    const expected = conflict.sides[pick]!.value as string
+    const beforeLabel = a.store.vault.entries.find((e) => e.uuid === 'a')!.label
+    expect(expected).not.toBe(beforeLabel)
+    const origSet = a.adapter.set.bind(a.adapter)
+    let started!: () => void
+    const startedP = new Promise<void>((r) => { started = r })
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    a.adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_SYNC_STATE_KEY && armed) {
+        armed = false
+        started()
+        await gate
+        throw new Error('disk full')
+      }
+      return origSet(key, val)
+    })
+    const p = a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
+    await startedP
+    await a.store.updateEntryOp('c', { note: 'concurrent-commit' }) // state 落盘等待期间其它 commit
+    release()
+    await expect(p).rejects.toThrow('disk full')
+    // 定向补偿：其它条目 c 的并发 commit 保留（旧整库 prevVault 回滚会抹掉）；目标 a 字段回到裁决前
+    expect(a.store.vault.entries.find((e) => e.uuid === 'c')!.note).toBe('concurrent-commit')
+    expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe(beforeLabel)
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    // 重试成功且保留并发 commit
+    await a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
+    expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe(expected)
+    expect(a.store.vault.entries.find((e) => e.uuid === 'c')!.note).toBe('concurrent-commit')
+  })
+
+  it('两段持久化失败定向补偿：目标字段已被并发 commit 再改 → 补偿不回滚该字段（保留后续改动）', async () => {
+    const { a, conflict } = await seedConflict()
+    const pick: 0 | 1 = conflict.winner === 0 ? 1 : 0
+    const origSet = a.adapter.set.bind(a.adapter)
+    let started!: () => void
+    const startedP = new Promise<void>((r) => { started = r })
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    a.adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_SYNC_STATE_KEY && armed) {
+        armed = false
+        started()
+        await gate
+        throw new Error('disk full')
+      }
+      return origSet(key, val)
+    })
+    const p = a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
+    await startedP
+    await a.store.updateEntryOp('a', { label: 'later-change' })
+    release()
+    await expect(p).rejects.toThrow('disk full')
+    expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe('later-change')
+    expect(a.store.versionedConflictCount.value).toBe(1)
   })
 
   it('并发裁决（legacy + v2）经 store 提交队列基于实时 vault 计算，互不覆盖', async () => {

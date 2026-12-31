@@ -77,6 +77,7 @@ function fieldText(field: string): string {
 }
 
 function isSecretField(field: string): boolean {
+  // 仅 secret 掩码；pin（Yandex PIN）沿用既有 EntryForm 明文展示口径不掩码（如需一致掩码可在此扩展）
   return field === 'secret'
 }
 

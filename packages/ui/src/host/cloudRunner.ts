@@ -1,9 +1,9 @@
 import {
-  createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
+  canonicalJson, createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
   isVersionedPrimaryCandidate, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState,
   resolveConflict, saveSyncState, saveVersionedSyncState, withSyncLease,
-  type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease, type SyncMetaState,
-  type SyncStore, type Vault,
+  type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease,
+  type SyncLeaseHandle, type SyncMetaState, type SyncStore, type Vault,
 } from '@totp/core'
 // ui 基建(runner 编排/OAuth backend/确认与进度桥)经包名自引用导入(Node/TS 支持包名自引用):
 // 两端宿主测试对 '@totp/ui' 的 vi.mock 是唯一拦截点(cloudPlatforms.test/cloudRunnerFactory.test
@@ -35,7 +35,8 @@ import { createRevSeal } from './revSeal'
  *  → replaceAllOp + saveVersionedSyncState;下一轮同步提交 resolved 修订)。makeSyncLease 为可选 overrides
  *  注入(扩展 Web Locks /
  *  桌面 Tauri),缺省不传 → runner v2 不 eligible 回退旧同步路径。createCloudSyncRunnerForStore 返回
- *  { run, runVersionedManual, isVersionedPrimarySource }(后两项供 CloudCard 版本化手动入口与重置判定)。
+ *  { run, runVersionedManual, isVersionedPrimarySource, ensureVersionedConflictResolver }(后两项供 CloudCard
+ *  版本化手动入口与重置判定;ensureVersionedConflictResolver 供 desktop store 就绪点懒绑定冲突解决器)。
  * 注入差异(6 必选 + 1 可选 + 1 标志,全部已核实):
  * - t(非差异、必选注入):runner 状态摘要/retention 提示记录时取词,两端签名同型但绑定各自 i18n;
  * - contentHash(存储通道):desktop=localStorage cloudContentHash;extension=storage.local 同名键;
@@ -90,6 +91,84 @@ export interface CloudRunnerOverrides {
  * ui createCloudSyncRunner 同一编排,D6 共享实现)。锁定态零网络:runner 内部 isLocked/无 secret
  * 直接 return,调用侧调度器 gate 双保险。
  */
+function jsonCloneValue<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T
+}
+
+function sameFieldValue(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown): unknown => (v === undefined ? null : v)
+  return canonicalJson(norm(a)) === canonicalJson(norm(b))
+}
+
+/**
+ * 裁决 state 落盘失败后的 vault 定向补偿（Issue 2）：不整库覆盖（会抹掉并发 commit），只在
+ * current vault 上把本次裁决改动的目标条目/字段恢复为 before 值，且仅当该目标自裁决后未再被改动
+ * （条目/字段仍等于 after 值）；其间其它条目的并发 commit 完整保留；vault.updatedAt 仅在仍为裁决
+ * 时间戳 now 时恢复。
+ */
+function compensateResolvedVault(
+  current: Vault,
+  before: Vault,
+  after: Vault,
+  conflict: ConflictRecord,
+  now: number,
+): Vault {
+  const next = jsonCloneValue(current)
+  const field = conflict.field
+  if (conflict.kind === 'entry') {
+    const prevEntry = before.entries.find((e) => e.uuid === conflict.targetId)
+    const afterEntry = after.entries.find((e) => e.uuid === conflict.targetId)
+    const idx = next.entries.findIndex((e) => e.uuid === conflict.targetId)
+    if (field === 'present') {
+      if (afterEntry === undefined) {
+        // 裁决删除了条目（或条目本就不存在）：当前仍不存在才恢复 prev 条目
+        if (idx === -1 && prevEntry !== undefined) next.entries.push(jsonCloneValue(prevEntry))
+      } else if (idx !== -1 && canonicalJson(next.entries[idx]) === canonicalJson(afterEntry)) {
+        // 整条目替换类裁决：条目自裁决后未被改动才恢复 prev（或移除原本不存在的恢复项）
+        if (prevEntry !== undefined) next.entries[idx] = jsonCloneValue(prevEntry)
+        else next.entries.splice(idx, 1)
+      }
+    } else if (idx !== -1 && afterEntry !== undefined) {
+      const cur = next.entries[idx] as unknown as Record<string, unknown>
+      const afterRec = afterEntry as unknown as Record<string, unknown>
+      const prevRec = prevEntry as unknown as Record<string, unknown> | undefined
+      // 字段级定向补偿：仅目标字段仍为裁决后值时才回滚该字段（其它字段/条目的并发改动保留）
+      if (sameFieldValue(cur[field], afterRec[field])) {
+        const prevVal = prevRec?.[field]
+        if (prevVal === undefined) delete cur[field]
+        else cur[field] = jsonCloneValue(prevVal)
+        if (cur.updatedAt === now) {
+          if (prevRec?.updatedAt === undefined) delete cur.updatedAt
+          else cur.updatedAt = prevRec.updatedAt
+        }
+      }
+    }
+  } else {
+    const prevTag = before.tags.find((t) => t.id === conflict.targetId)
+    const afterTag = after.tags.find((t) => t.id === conflict.targetId)
+    const idx = next.tags.findIndex((t) => t.id === conflict.targetId)
+    if (field === 'present') {
+      if (afterTag === undefined) {
+        if (idx === -1 && prevTag !== undefined) next.tags.push(jsonCloneValue(prevTag))
+      } else if (idx !== -1 && canonicalJson(next.tags[idx]) === canonicalJson(afterTag)) {
+        if (prevTag !== undefined) next.tags[idx] = jsonCloneValue(prevTag)
+        else next.tags.splice(idx, 1)
+      }
+    } else if (idx !== -1 && afterTag !== undefined) {
+      const cur = next.tags[idx] as unknown as Record<string, unknown>
+      const afterRec = afterTag as unknown as Record<string, unknown>
+      const prevRec = prevTag as unknown as Record<string, unknown> | undefined
+      if (sameFieldValue(cur[field], afterRec[field])) {
+        const prevVal = prevRec?.[field]
+        if (prevVal === undefined) delete cur[field]
+        else cur[field] = jsonCloneValue(prevVal)
+      }
+    }
+  }
+  if (next.updatedAt === now) next.updatedAt = before.updatedAt
+  return next
+}
+
 export interface StoreCloudSyncRunner extends CloudSyncRunner {
   /** v2 冲突解决器懒绑定（Critical 1）：desktop store 在 onMounted 才就绪（setup 期 getStore()=null），
    *  宿主在 store 就绪点调用；run/runVersionedManual/onVersionedConflicts 入口也会自动确保注册。 */
@@ -164,42 +243,76 @@ export function createCloudSyncRunnerForStore(
       resolveVersionedConflict(conflictId, pick, sourceId))
     resolverBoundStore = s
   }
-  /** 当前活跃 v2 primary 源 id（源启用 + primary + v2 候选 + 有凭据 + 租约工厂可用且声明可用）；
-   *  无则 null → 账本回收全部旧源条目（源移除/禁用/改 replica/改 keep/切换/长期 legacy 后不残留） */
-  async function activeVersionedPrimaryId(): Promise<string | null> {
-    if (o.makeSyncLease === undefined) return null
-    const s = requireStore()
+  /** 租约可用性（与 runner leaseIsAvailable 同口径）：缺省/异常/false = 不可用（本轮回退 legacy） */
+  async function leaseIsAvailable(lease: SyncLease): Promise<boolean> {
+    if (typeof lease.isAvailable !== 'function') return true
     try {
+      return Boolean(await lease.isAvailable())
+    } catch {
+      return false
+    }
+  }
+  /** 统一租约不可用回退判定（观察项）：镜像 runner runVersioned 的探测顺序——acquire 抛错 / acquire
+   *  null 且 isAvailable=false / 拿到 handle 但 isAvailable=false → 不可用（回退 legacy，不视 primary
+   *  活跃）；acquire null 且 isAvailable=true 为 busy（仍活跃，保留冲突条目）。 */
+  async function probeLeaseActive(lease: SyncLease, sourceId: string): Promise<boolean> {
+    let handle: SyncLeaseHandle | null = null
+    try {
+      handle = await lease.acquire(sourceId)
+    } catch {
+      return false
+    }
+    if (handle === null) return leaseIsAvailable(lease)
+    const usable = await leaseIsAvailable(lease)
+    try {
+      await handle.release()
+    } catch { /* 释放失败不改变探测结论 */ }
+    return usable
+  }
+  /** 单个源是否当前活跃 v2 primary（源启用+primary+v2 候选+有凭据+租约工厂可用且探测可用） */
+  async function activeV2PrimaryIdOf(source: BackupSource, hasCred: boolean): Promise<string | null> {
+    if (!hasCred || !source.enabled || source.role !== 'primary' || !isVersionedPrimaryCandidate(source, source.kind)) {
+      return null
+    }
+    if (o.makeSyncLease === undefined) return null
+    let lease: SyncLease | null
+    try {
+      lease = o.makeSyncLease(source.id)
+    } catch {
+      lease = null
+    }
+    if (lease === null) return null
+    return (await probeLeaseActive(lease, source.id)) ? source.id : null
+  }
+  /** 当前活跃 v2 primary 源 id；pairs 传入时与 runner 本轮的源/草稿 pairs 一致（runVersionedManual
+   *  未保存的 primary 切换不被持久化旧源误清，观察项），缺省读持久化 sources×凭据。 */
+  async function activeVersionedPrimaryId(
+    pairs?: Array<{ source: BackupSource; cred?: CloudCred }>,
+  ): Promise<string | null> {
+    if (o.makeSyncLease === undefined) return null
+    try {
+      if (pairs !== undefined) {
+        const primary = pairs.find((p) => p.source.enabled && p.source.role === 'primary')
+        if (primary === undefined) return null
+        return await activeV2PrimaryIdOf(primary.source, primary.cred !== undefined)
+      }
+      const s = requireStore()
       const all = await loadSources(requireAdapter())
-      const primary = all.find(
-        (x) => x.enabled && x.role === 'primary' && isVersionedPrimaryCandidate(x, x.kind) &&
-          s.credsCache.value[x.id] !== undefined,
-      )
+      const primary = all.find((x) => x.enabled && x.role === 'primary')
       if (primary === undefined) return null
-      let lease: SyncLease | null
-      try {
-        lease = o.makeSyncLease(primary.id)
-      } catch {
-        lease = null
-      }
-      if (lease === null) return null
-      if (typeof lease.isAvailable === 'function') {
-        try {
-          if (!(await lease.isAvailable())) return null
-        } catch {
-          return null
-        }
-      }
-      return primary.id
+      return await activeV2PrimaryIdOf(primary, s.credsCache.value[primary.id] !== undefined)
     } catch {
       return null
     }
   }
   /** 按当前活跃 v2 primary 回收账本中其它源（或全部）的幽灵条目；无 prune op 的旧 store 替身跳过 */
-  async function pruneStaleVersionedConflicts(): Promise<void> {
+  async function pruneStaleVersionedConflicts(
+    pairs?: Array<{ source: BackupSource; cred?: CloudCred }>,
+  ): Promise<void> {
     const s = storeOf()
     if (s === null || s.locked.value || typeof s.pruneVersionedConflictsOp !== 'function') return
-    const active = await activeVersionedPrimaryId()
+    if ((s.versionedConflicts?.value.length ?? 0) === 0) return // 账本为空无需探测租约
+    const active = await activeVersionedPrimaryId(pairs)
     try {
       await s.pruneVersionedConflictsOp(active)
     } catch (err) {
@@ -250,30 +363,48 @@ export function createCloudSyncRunnerForStore(
       const deviceId = await loadDeviceId(adapter)
       const stamp = { logicalTime: (state.headDoc?.logicalTime ?? 0) + 1, deviceId }
       const now = Date.now()
-      const box: { meta: SyncMetaState | null; prevVault: Vault | null } = { meta: null, prevVault: null }
+      const box: { meta: SyncMetaState | null; before: Vault | null; after: Vault | null } = {
+        meta: null,
+        before: null,
+        after: null,
+      }
       // 在 store 提交队列内基于实时 vault 计算 resolveConflict（队列串行于 legacy/v2 其它 commit，
       // 并发裁决不会用旧快照覆盖对方改动）
       await s.commit((liveVault) => {
-        box.prevVault = JSON.parse(JSON.stringify(liveVault)) as Vault
+        box.before = jsonCloneValue(liveVault)
         const resolved = resolveConflict(liveVault, state.workingMeta, conflictId, pick, stamp, now)
         box.meta = resolved.meta
+        box.after = jsonCloneValue(resolved.vault)
         return resolved.vault
       })
       if (box.meta === null) throw new Error('版本化冲突不存在')
       try {
         await saveVersionedSyncState(adapter, sourceId, { ...state, workingMeta: box.meta }, createRevSeal(s))
       } catch (err) {
-        // 第二段（state）落盘失败：回滚 vault 至裁决前快照（内存+盘恢复旧态），账本条目保留可重试；
-        // 回滚失败（如锁定）仅告警，保持原错误上抛（解锁后 reload 自愈）
+        // 第二段（state）落盘失败：在提交队列内对 current vault 做定向补偿（仅把本次裁决改动的
+        // 目标条目/字段恢复为裁决前值，且该目标自裁决后未再变化），保留其间其它并发 commit；
+        // 补偿失败（如锁定）仅告警，保持原错误上抛（解锁后 reload 自愈）
         try {
-          if (box.prevVault !== null) await s.commit(() => box.prevVault!)
+          if (box.before !== null && box.after !== null) {
+            await s.commit((currentVault) =>
+              compensateResolvedVault(currentVault, box.before!, box.after!, conflict, now))
+          }
         } catch (rollbackErr) {
-          console.warn('[cloudAutoSync] 版本化冲突裁决回滚 vault 失败', rollbackErr)
+          console.warn('[cloudAutoSync] 版本化冲突裁决定向补偿失败', rollbackErr)
         }
         throw err
       }
+    }).catch(async (err: unknown) => {
+      // 租约不可用（acquire 抛错/isAvailable false，本轮回退 legacy）按源不再 active 处理 → 账本
+      // 按「版本化冲突不存在」丢弃幽灵条目；busy（isAvailable true）保持可重试错误
+      if (!(await leaseIsAvailable(lease))) throw new Error('版本化冲突不存在')
+      throw err
     })
-    if (!leased.acquired) throw new Error('另一上下文正在同步，请稍后重试')
+    if (!leased.acquired) {
+      // 租约不可用（acquire null 且 isAvailable=false → 本轮回退 legacy）按源不再 active 处理
+      if (!(await leaseIsAvailable(lease))) throw new Error('版本化冲突不存在')
+      throw new Error('另一上下文正在同步，请稍后重试')
+    }
   }
   const runner = createCloudSyncRunner({
     isLocked: () => storeOf()?.locked.value ?? true,
@@ -378,7 +509,8 @@ export function createCloudSyncRunnerForStore(
   /** 兼容 mock runner（既有测试只实现 run）：缺失的新版方法按「不 eligible/未处理」安全降级 */
   const runVersionedManual = async (pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) => {
     ensureVersionedConflictResolver()
-    await pruneStaleVersionedConflicts()
+    // 观察项：前置 prune 与本次 manual 的源/草稿 pairs 一致（未保存的 primary 切换不按持久化旧源误清）
+    await pruneStaleVersionedConflicts(pairs)
     return typeof runner.runVersionedManual === 'function' ? runner.runVersionedManual(pairs) : null
   }
   const isVersionedPrimarySource = async (sourceId: string) => {
