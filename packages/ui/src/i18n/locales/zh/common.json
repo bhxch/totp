@@ -901,6 +901,7 @@
     "lockedVault": "库已锁定",
     "noSecret": "未设置备份口令",
     "noSources": "未启用云源",
+    "busy": "另一上下文正在同步",
     "failed": "失败",
     "action": {
       "uploaded": "已上传",

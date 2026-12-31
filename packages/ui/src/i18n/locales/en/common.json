@@ -901,6 +901,7 @@
     "lockedVault": "Vault is locked",
     "noSecret": "No backup passphrase set",
     "noSources": "No cloud sources enabled",
+    "busy": "Another context is syncing",
     "failed": "Failed",
     "action": {
       "uploaded": "Uploaded",

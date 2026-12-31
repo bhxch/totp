@@ -10,7 +10,7 @@
  */
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { loadDeviceId, loadSources, loadSyncState, saveSources, SYNC_STATE_KEY, type BackupSource, type CloudCred } from '@totp/core'
+import { emptyVersionedSyncState, loadDeviceId, loadSources, loadSyncState, saveSources, SYNC_STATE_KEY, VERSIONED_SYNC_STATE_KEY, type BackupSource, type CloudCred } from '@totp/core'
 import { tauriMock } from '../test/mocks/tauri'
 import { echoTr, fakeStore, memoryAdapter } from '../test/helpers/fakes'
 import { createCloudPlatform, createDesktopCloudSync } from '../src/cloudPlatforms'
@@ -299,5 +299,51 @@ describe('createDesktopCloudSync：runner deps 接线（类型视图直调）', 
     createDesktopCloudSync({ getStore: () => fakeStore(), getAdapter: () => adapter, tr: echoTr })
     const backend = deps().makeBackend(cred) as { id: string }
     expect(backend.id).toBe('webdav')
+  })
+})
+
+describe('createDesktopCloudSync：版本化同步装配（Task 14）', () => {
+  it('makeSyncLease 注入 Tauri 进程级租约（acquire_sync_lease/release_sync_lease）；同 key 二次占用返回 null，释放后可重获', async () => {
+    const adapter = memoryAdapter()
+    createDesktopCloudSync({ getStore: () => fakeStore(), getAdapter: () => adapter, tr: echoTr })
+    const lease = deps().makeSyncLease!('w1')
+    expect(lease).not.toBeNull()
+    const h = await lease!.acquire('w1')
+    expect(h).not.toBeNull()
+    const acquireCalls = tauriMock.calls('acquire_sync_lease')
+    expect(acquireCalls).toHaveLength(1)
+    const args = acquireCalls[0]!.args as { key: string; owner: string }
+    expect(args.key).toBe('totp-sync:w1')
+    expect(typeof args.owner).toBe('string')
+    // 同 key 占用中 → Tauri 登记表拒（false）→ acquire 返回 null
+    expect(await lease!.acquire('w1')).toBeNull()
+    await h!.release()
+    expect(tauriMock.calls('release_sync_lease')).toHaveLength(1)
+    const again = await lease!.acquire('w1')
+    expect(again).not.toBeNull()
+    await again!.release()
+    expect(tauriMock.calls('acquire_sync_lease').at(-1)!.args).toMatchObject({ key: 'totp-sync:w1' })
+  })
+
+  it('makeSyncStore 走 core createSyncStore；loadVersionedState/saveVersionedState 分键 cloudSyncStateV2 经 revSeal 往返（旧键不触碰）', async () => {
+    const adapter = memoryAdapter()
+    const store = fakeStore({
+      sealWithDek: vi.fn(async (plain: string) => `ENC:${btoa(plain)}`),
+      unsealWithDek: vi.fn(async (sealed: string) => (sealed.startsWith('ENC:') ? atob(sealed.slice(4)) : null)),
+    })
+    createDesktopCloudSync({ getStore: () => store, getAdapter: () => adapter, tr: echoTr })
+    const syncStore = deps().makeSyncStore!(cred)
+    expect(typeof syncStore.list).toBe('function')
+    expect(typeof syncStore.get).toBe('function')
+    expect(typeof syncStore.put).toBe('function')
+    expect(typeof syncStore.delete).toBe('function')
+    const st = { ...emptyVersionedSyncState(), pendingPublish: true }
+    await deps().saveVersionedState!('w1', st)
+    expect(await deps().loadVersionedState!('w1')).toEqual(st)
+    const raw = await adapter.get(VERSIONED_SYNC_STATE_KEY)
+    expect(raw!.startsWith('ENC:')).toBe(true)
+    expect(raw).not.toContain('pendingPublish')
+    expect(await adapter.get(SYNC_STATE_KEY)).toBeNull() // 旧 rev 基线键不受影响
+    expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
   })
 })

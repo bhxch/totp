@@ -56,7 +56,7 @@ vi.mock('@totp/ui', async () => {
   }
 })
 
-import { createMemoryStorage, loadDeviceId, loadSyncState, saveSources, saveSyncState } from '@totp/core'
+import { createMemoryStorage, emptyVersionedSyncState, loadDeviceId, loadSyncState, saveSources, saveSyncState, SYNC_STATE_KEY, VERSIONED_SYNC_STATE_KEY } from '@totp/core'
 import { createExtensionCloudRunner } from '../src/cloudRunnerFactory'
 import { CONFLICT_COPIES_KEY, listConflictCopies } from '../src/conflictCopies'
 import { createCloudBackend, requestMergeConfirm, setSyncProgress } from '@totp/ui'
@@ -320,5 +320,88 @@ describe('run 包装（T4 凭据失效 → resolve 后转 reject）', () => {
     await expect(runner.run('auto')).rejects.toThrow('S3 请求失败')
     fail = false
     await expect(runner.run('auto')).resolves.toBeUndefined() // 复位：不再误抛
+  })
+})
+
+describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调）', () => {
+  it('makeSyncLease 注入 Web Locks 租约（ifAvailable 非阻塞）；缺 Web Locks API 返回 null（v2 不 eligible 回退旧路径）', async () => {
+    const requests: Array<{ name: string; options: unknown }> = []
+    const held = new Set<string>()
+    const fakeLocks = {
+      request(name: string, options: { ifAvailable?: boolean }, cb: (lock: { name: string } | null) => unknown) {
+        requests.push({ name, options })
+        if (options?.ifAvailable && held.has(name)) return Promise.resolve().then(() => cb(null))
+        held.add(name)
+        // 对齐 Web Locks：回调返回的 promise（租约 hold）完成即释放
+        return Promise.resolve().then(() => cb({ name })).finally(() => held.delete(name))
+      },
+    }
+    vi.stubGlobal('navigator', { locks: fakeLocks })
+    try {
+      createExtensionCloudRunner({ store: makeStore(), t })
+      const lease = deps().makeSyncLease!('w1')
+      expect(lease).not.toBeNull()
+      const h = await lease!.acquire('w1')
+      expect(h).not.toBeNull()
+      expect(requests[0]).toEqual({ name: 'totp-sync:w1', options: { ifAvailable: true } })
+      // 同 key 占用中 → ifAvailable 回调收 null → acquire 返回 null
+      expect(await lease!.acquire('w1')).toBeNull()
+      await h!.release()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    // 宿主缺 Web Locks API（navigator 缺失或 locks 缺失）→ 仍返回租约对象但 acquire 恒 null 且挂
+    // isAvailable=false → runner 判 v2 不 eligible 回退旧同步路径（区别于租约被占的 busy 跳过态）
+    for (const nav of [undefined, {}]) {
+      vi.stubGlobal('navigator', nav)
+      try {
+        createExtensionCloudRunner({ store: makeStore(), t })
+        const unavailable = deps().makeSyncLease!('w1')
+        expect(unavailable).not.toBeNull()
+        expect(await unavailable!.acquire('w1')).toBeNull()
+        expect((unavailable as unknown as { isAvailable: () => boolean }).isAvailable()).toBe(false)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+  })
+
+  it('loadVersionedState/saveVersionedState 分键 cloudSyncStateV2 经 revSeal 往返（加密库密文落盘，旧键不触碰）', async () => {
+    const store = makeStore({
+      sealWithDek: vi.fn(async (plain: string) => `ENC:${btoa(plain)}`),
+      unsealWithDek: vi.fn(async (sealed: string) => (sealed.startsWith('ENC:') ? atob(sealed.slice(4)) : null)),
+    })
+    createExtensionCloudRunner({ store, t })
+    const st = { ...emptyVersionedSyncState(), pendingPublish: true }
+    await deps().saveVersionedState!('w1', st)
+    expect(await deps().loadVersionedState!('w1')).toEqual(st)
+    const raw = testScope.adapterData[VERSIONED_SYNC_STATE_KEY]!
+    expect(raw.startsWith('ENC:')).toBe(true)
+    expect(raw).not.toContain('pendingPublish')
+    expect(testScope.adapterData[SYNC_STATE_KEY]).toBeUndefined() // 旧 rev 基线键不受影响
+    // 未启用加密（seal 返回 null）→ 明文回落（明文库语义）
+    const plainStore = makeStore()
+    createExtensionCloudRunner({ store: plainStore, t })
+    await deps().saveVersionedState!('w2', st)
+    expect(testScope.adapterData[VERSIONED_SYNC_STATE_KEY]).toContain('pendingPublish')
+    expect(await deps().loadVersionedState!('w2')).toEqual(st)
+  })
+
+  it('makeSyncStore 走 core createSyncStore（五 provider 适配器形状）；onVersionedConflicts 缺省 no-op', () => {
+    createExtensionCloudRunner({ store: makeStore(), t })
+    const syncStore = deps().makeSyncStore!(WEBDAV_CRED)
+    expect(typeof syncStore.list).toBe('function')
+    expect(typeof syncStore.get).toBe('function')
+    expect(typeof syncStore.put).toBe('function')
+    expect(typeof syncStore.delete).toBe('function')
+    expect(() => deps().makeSyncStore!({ backend: 'unknown' } as never)).toThrow('未知的同步 provider')
+    expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
+  })
+
+  it('锁定守护语义：store.locked=true 时 deps.isLocked 为真（runner runOnce 在此直接跳过，不上抛网络）', () => {
+    const store = makeStore({ locked: { value: true } })
+    createExtensionCloudRunner({ store, t })
+    expect(deps().isLocked()).toBe(true)
+    expect(deps().getSecret()).toBe('pw') // 口令读取不触达网络；runner 先判 isLocked 即 return
   })
 })

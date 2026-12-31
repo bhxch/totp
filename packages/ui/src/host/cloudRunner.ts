@@ -1,6 +1,8 @@
 import {
-  loadDeviceId, loadSources, loadSyncState, saveSyncState,
-  type BackupSource, type CloudCred, type StorageAdapter, type Vault,
+  createSyncStore, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState, saveSyncState,
+  saveVersionedSyncState,
+  type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease, type SyncStore,
+  type Vault,
 } from '@totp/core'
 // ui 基建(runner 编排/OAuth backend/确认与进度桥)经包名自引用导入(Node/TS 支持包名自引用):
 // 两端宿主测试对 '@totp/ui' 的 vi.mock 是唯一拦截点(cloudPlatforms.test/cloudRunnerFactory.test
@@ -19,6 +21,11 @@ import { createRevSeal } from './revSeal'
  * (rev 基线 + DEK seal,与手动通道共用 createRevSeal)/deviceId/makeBackend(五后端 switch)/
  * persistAdopted(replaceAllOp)/kdfProfile/sourceName/onMergeConflicts(fire-and-forget)/
  * conflictCount/onManualConfirm/onProgress/onError/onAuthFailure(条件注册)/run 包装。
+ * 版本化同步新增接线(Task 14):makeSyncStore(缺省 core createSyncStore;不转发 OAuth onCredChange
+ * 轮转回调,适配器直造可补齐)、loadVersionedState/saveVersionedState(core stateStore + 与旧 rev 基线
+ * 同款 createRevSeal,分键 cloudSyncStateV2 旧键保留)、onVersionedConflicts(Task 15 接冲突账本镜像,
+ * 当前透传可选宿主回调/缺省 no-op)。makeSyncLease 为可选 overrides 注入(扩展 Web Locks / 桌面 Tauri),
+ * 缺省不传 → runner v2 不 eligible 回退旧同步路径。
  * 注入差异(6 必选 + 1 可选 + 1 标志,全部已核实):
  * - t(非差异、必选注入):runner 状态摘要/retention 提示记录时取词,两端签名同型但绑定各自 i18n;
  * - contentHash(存储通道):desktop=localStorage cloudContentHash;extension=storage.local 同名键;
@@ -56,6 +63,14 @@ export interface CloudRunnerOverrides {
   onConflicts?(count: number): void
   /** 凭据失效转 run reject(extension 独有,T4):见文件头 overrides 清单 */
   authFailureThrows?: boolean
+  /** [可选·版本化同步] 凭据 → 版本化 SyncStore（缺省 core createSyncStore；测试可注入 fake） */
+  makeSyncStore?(cred: CloudCred): SyncStore
+  /** [可选·版本化同步] 按源跨上下文租约工厂（扩展=createWebLocksSyncLease；桌面=createTauriSyncLease）。
+   *  缺省不传 → runner v2 不 eligible 回退旧路径；宿主锁 API 不可用应返回 null（或挂 isAvailable=false
+   *  的租约，acquire 返回 null）→ 同样回退旧路径（区别于租约被占的 busy 跳过态） */
+  makeSyncLease?(sourceId: string): SyncLease | null
+  /** [可选·版本化同步] primary v2 未裁决冲突记录回调（Task 15 在此接入冲突账本镜像；缺省 no-op） */
+  onVersionedConflicts?(records: ConflictRecord[]): void
 }
 
 /**
@@ -87,6 +102,7 @@ export function createCloudSyncRunnerForStore(
   let authError: string | null = null
   let authStatus: number | undefined
 
+  const makeSyncStore = o.makeSyncStore ?? createSyncStore
   const runner = createCloudSyncRunner({
     isLocked: () => storeOf()?.locked.value ?? true,
     getSecret: () => storeOf()?.backupSecret.value ?? null,
@@ -128,7 +144,16 @@ export function createCloudSyncRunnerForStore(
     onMergeConflicts: (conflicts) => {
       void requireStore().addMergeConflictsOp(conflicts).catch((err) => console.warn('[cloudAutoSync] 冲突记录入库失败', err))
     },
-    // 未裁决冲突计数(宿主闭包读 store.conflictCount;未就绪按 0 上报)
+    // 版本化同步装配(Task 14):v2 状态密封与旧 rev 基线同款 createRevSeal(分键 cloudSyncStateV2,
+    // 旧 SourceSyncState 键保留);makeSyncStore 缺省 core createSyncStore(OAuth onCredChange 轮转
+    // 回调不转发,见文件头);makeSyncLease 由宿主 overrides 注入,缺省不传 → v2 不 eligible 回退旧路径
+    makeSyncStore,
+    loadVersionedState: (id) => loadVersionedSyncState(requireAdapter(), id, createRevSeal(requireStore())),
+    saveVersionedState: (id, state) => saveVersionedSyncState(requireAdapter(), id, state, createRevSeal(requireStore())),
+    ...(o.makeSyncLease ? { makeSyncLease: (id: string) => o.makeSyncLease!(id) } : {}),
+    // Task 15:此处桥接冲突账本镜像;Task 14 仅透传可选宿主回调(缺省 no-op)
+    onVersionedConflicts: (records) => { o.onVersionedConflicts?.(records) },
+    // 未裁决冲突计数(宿主闭包读 store.conflictCount;未就绪按 0 上报;runner 另加 v2 open 计数)
     conflictCount: () => storeOf()?.conflictCount.value ?? 0,
     // 冲突强提示(spec §4):console 留痕两端逐字内置;badge/横幅通道经 overrides(extension)
     onConflicts: (count) => {

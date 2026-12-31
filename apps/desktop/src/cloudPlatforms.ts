@@ -20,6 +20,7 @@ import type { CloudPlatform, VueStore } from '@totp/ui'
 // 只需覆盖宿主直接消费的 runner/桥四件;host 内部自引用 '@totp/ui' 命中同一 mock,见 host/index.ts)
 import { createCloudSyncRunnerForStore, createStoreBackedCloudPlatform, createRevSeal } from '@totp/ui/host'
 import { saveBackupFileOs, saveConflictBackupToDir, saveCloudSourcesPreservingLocal } from './backupService'
+import { createTauriSyncLease } from './tauriSyncLease'
 import {
   CLOUD_AUTO_STATUS_KEY, loadCloudPrefs, persistCloudPrefs, readAutoStatusText, recordAutoStatus,
   readCloudContentHash, writeCloudContentHash,
@@ -70,6 +71,9 @@ export function createDesktopCloudSync(deps: CloudPlatformDeps) {
     {
       // D2 抽串：runner 状态摘要经注入 t() 记录时取词（tr 内部读 locale ref；runner 回调均在 i18n 装入后触发）
       t: (key, params) => tr(key, params),
+      // 版本化同步租约（Task 14）：桌面进程级 Tauri 租约（Rust acquire_sync_lease/release_sync_lease
+      // 跨 webview 互斥）；invoke 失败/锁被占时 acquire 返回 null → engine 记 busy 跳过态；生产桌面恒在 Tauri 内
+      makeSyncLease: () => createTauriSyncLease(),
       // 内容门持久基线（spec §1.3）：localStorage 键 cloudContentHash（跨会话/页面重开生效）
       contentHash: { load: async () => readCloudContentHash(), save: async (h) => writeCloudContentHash(h) },
       // 审查 I9：Promise 原样交回 runner/core（syncWithCloudRev await 冲突回调）——写盘失败让该目标

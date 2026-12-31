@@ -29,11 +29,21 @@
  * - keep 源 outcome=uploaded 后 enforceRemoteRetention 远端滚动删除（逐源隔离，结果经
  *   onRetentionDeleted 交宿主记录）不变；
  * - 单目标失败由 core 编排隔离（outcome=null + error），仅全程意外抛错才走 onError。
+ * - 版本化 primary 路由（Task 14）：启用 + primary + retention=overwrite + 非 local + 白名单 provider +
+ *   宿主提供非空租约（makeSyncLease）且版本化 deps 齐备的源走 core syncVersionedPrimaryAndReplicas
+ *   （v2 引擎 + 旧 replica 收敛，二选一互斥）；其余源（keep/replica/非白名单/无租约/deps 缺失）沿用
+ *   既有 syncMultipleTargets/pullAll 旧路径不变。v2 无 manual 预览/确认门；本地落盘全部经编排
+ *   applyVaultJson（=persistAdopted）完成，返回后不按 adopted 二次 persist；primary 旧 SourceSyncState
+ *   不读不写（旧键保留供回退），replica 仍走旧 SourceSyncState；旧单对象只读经 legacy reader 导入。
+ *   auto 内容门命中时若 primary 可走 v2 → 以 pull 模式执行（零写云、仍能拉到对端新头，R-01）。
  */
 import {
-  contentHashVault, isAuthError, isAuthErrorCode, resolveObjectPath, syncMultipleTargets, syncWithCloudRev,
-  type BackupSource, type CloudBackend, type CloudCred, type ConflictBackupResult, type EntryConflict,
-  type KdfProfile, type RevSyncOutcome, type SourceSyncState, type TargetResult,
+  contentHashVault, isAuthError, isAuthErrorCode, isVersionedPrimaryEligible, isVersionedSyncProvider,
+  openBackupEnvelope, resolveObjectPath, syncMultipleTargets, syncVersionedPrimaryAndReplicas, syncWithCloudRev,
+  type BackupSource, type CloudBackend, type CloudCred, type ConflictBackupResult, type ConflictRecord,
+  type EntryConflict, type KdfProfile, type MultiTargetInput, type RevSyncOutcome, type SourceSyncState,
+  type SyncLease, type SyncStore, type TargetResult, type VersionedLegacyReader,
+  type VersionedPrimaryAndReplicasResult, type VersionedSyncState,
 } from '@totp/core'
 import {
   CLOUD_ACTION_STATUS_KEYS, actionStatusLabelKey, allTargetsSettled, buildSyncTargets, errorDigest,
@@ -113,6 +123,18 @@ export interface CloudRunnerDeps {
    *  （CloudHttpError 才有，缺省 undefined）。core 编排对目标级失败不抛错（outcome=null + error），
    *  宿主调度器无法经 reject 感知，经此钩子感知后暂停自动跟随；缺省不回调（desktop 零影响） */
   onAuthFailure?(err: string, status?: number): void
+  /** [可选·版本化同步] 凭据 → 版本化 SyncStore（宿主=core createSyncStore）；缺省不启用 v2（回退旧路径） */
+  makeSyncStore?(cred: CloudCred): SyncStore
+  /** [可选·版本化同步] 按源跨上下文同步租约工厂（扩展=Web Locks / 桌面=Tauri）；返回 null（宿主缺锁
+   *  API）或抛错 → 该源不满足 v2 准入，整源回退旧同步路径；缺省同不 eligible */
+  makeSyncLease?(sourceId: string): SyncLease | null
+  /** [可选·版本化同步] 该源 v2 持久状态（core loadVersionedSyncState；seal 装配为宿主职责） */
+  loadVersionedState?(sourceId: string): Promise<VersionedSyncState>
+  /** [可选·版本化同步] 该源 v2 持久状态回写（core saveVersionedSyncState） */
+  saveVersionedState?(sourceId: string, state: VersionedSyncState): Promise<void>
+  /** [可选·版本化同步] primary v2 未裁决冲突记录（open ConflictRecord[]）回调（fire-and-forget；
+   *  Task 15 接入宿主冲突账本镜像；缺省 no-op） */
+  onVersionedConflicts?(records: ConflictRecord[]): void
 }
 
 function errMsg(err: unknown): string {
@@ -166,10 +188,234 @@ function instrumentBackend(b: CloudBackend, onFirst: () => void): CloudBackend {
 }
 
 type MultiTargetRun = Awaited<ReturnType<typeof syncMultipleTargets>>
+type VersionedRun = Awaited<ReturnType<typeof syncVersionedPrimaryAndReplicas>>
+/** v2 primary 已结算结果（排除 busy：busy 走跳过态提前返回） */
+type SettledVersionedResult = Exclude<NonNullable<VersionedPrimaryAndReplicasResult['primaryResult']>, { action: 'busy' }>
+
+type EnabledPair = { source: BackupSource; cred: CloudCred }
+
+/** 宿主租约可选可用性探测：扩展 Web Locks 宿主缺锁 API 时租约 acquire 恒返回 null，此时由工厂给租约挂
+ *  isAvailable=()=>false，runner 据此判 v2 不 eligible 回退旧同步路径（区别于「另一上下文正持有租约」→
+ *  engine busy 记跳过态，两语义不可混用：K-01 vs K-05） */
+interface ProbeableSyncLease extends SyncLease {
+  isAvailable?(): boolean
+}
+
+interface VersionedContext {
+  primary: EnabledPair
+  replicas: EnabledPair[]
+  lease: SyncLease
+}
+
+/** 失败目标状态文案（legacy/v2 同口径）：失败（错误摘要单行截 60）；无消息仅「失败」 */
+function failedLabel(t: CloudRunnerDeps['t'], error: string | undefined): string {
+  const msg = errorDigest(error ?? '')
+  return msg ? `${t('cloudRunner.failed')}（${msg}）` : t('cloudRunner.failed')
+}
+
+/** v2 结果凭据失效判定：primary 失败（结构化 primaryErrorStatus 优先，缺失按消息定界兜底）→
+ *  replica 目标级失败（与 legacy isAuthFailureTarget 同口径）；均无命中返回 null */
+function versionedAuthFailure(r: VersionedPrimaryAndReplicasResult): { message: string; status?: number } | null {
+  if (r.primaryResult === null && r.primaryError !== undefined) {
+    const status = r.primaryErrorStatus
+    const auth = status !== undefined ? isAuthErrorCode(status) : isAuthError(new Error(r.primaryError))
+    if (auth) return { message: r.primaryError, ...(status !== undefined ? { status } : {}) }
+  }
+  for (const x of r.replica?.results ?? []) {
+    if (!isAuthFailureTarget(x)) continue
+    return { message: x.error!, ...(x.errorStatus !== undefined ? { status: x.errorStatus } : {}) }
+  }
+  return null
+}
 
 export function createCloudSyncRunner(deps: CloudRunnerDeps): { run(mode?: 'auto' | 'manual' | 'pull'): Promise<void> } {
   /** 显示名解析：sourceName 提供时用宿主名称，否则回退源 id（审查 I4） */
   const displayName = (id: string): string => deps.sourceName?.(id) ?? id
+
+  /** v2 primary 未裁决冲突计数（最近一轮非 busy v2 结果；onConflicts 与宿主 legacy conflictCount 相加
+   *  对账总提示数；Task 15 接入冲突账本镜像后仍按「legacy + v2 open」汇总口径） */
+  let versionedOpenConflictCount = 0
+
+  const versionedDepsReady = (): boolean =>
+    deps.makeSyncStore !== undefined &&
+    deps.makeSyncLease !== undefined &&
+    deps.loadVersionedState !== undefined &&
+    deps.saveVersionedState !== undefined
+
+  /** 版本化 primary 路由判定：启用 + primary + overwrite + 非 local + 白名单 provider + 租约非空。
+   *  任一不满足返回 null（调用方沿用既有 syncMultipleTargets/pullAll 旧路径，语义不变）。 */
+  async function resolveVersioned(pairs: EnabledPair[]): Promise<VersionedContext | null> {
+    if (!versionedDepsReady()) return null
+    const primary = pairs.find((p) => p.source.enabled && p.source.role === 'primary')
+    if (!primary) return null
+    const src = primary.source
+    // 源侧基础条件预判（与 core isVersionedPrimaryEligible 同条件集合）：不满足时不为该源申请租约/建 store
+    if (!(src.enabled && src.role === 'primary' && src.retention.type === 'overwrite'
+      && src.kind !== 'local' && isVersionedSyncProvider(src.kind))) return null
+    let lease: SyncLease | null
+    try {
+      lease = deps.makeSyncLease!(src.id)
+    } catch {
+      lease = null
+    }
+    // 宿主租约可声明不可用（isAvailable=false，如扩展缺 Web Locks API）：按无租约处理回退旧路径
+    const probe = lease as ProbeableSyncLease | null
+    const available = lease !== null && !(typeof probe!.isAvailable === 'function' && !probe!.isAvailable())
+    // 最终准入交 core 统一判定（传真实 hasLease；源侧条件已预判，不满足/无租约 → 旧路径）
+    if (!isVersionedPrimaryEligible(src, src.kind, available) || !available || lease === null) return null
+    return {
+      primary,
+      replicas: pairs.filter((p) => p.source.enabled && p.source.role === 'replica'),
+      lease,
+    }
+  }
+
+  /**
+   * 版本化 primary 同步（v2 引擎 + 旧 replica 收敛，core syncVersionedPrimaryAndReplicas 编排）。
+   * - apply=推拉落盘；pull=只读云（零云写，本地合并/pending 照常落地），replica 走 preview 零写；
+   * - 本地落盘全部经编排 applyVaultJson（=persistAdopted）完成，返回后不得按 adopted 二次 persist；
+   * - primary 旧 SourceSyncState 不读不写（旧键保留供回退）；replica 仍走旧 loadSyncState/saveSyncState；
+   * - 旧单对象只读经 legacy reader（后端 GET resolveObjectPath → openBackupEnvelope 解 v2/v3 →
+   *   contentHashVault）在租约内、访问 refs/revisions 前导入；写侧只走 SyncStore 命名空间。
+   */
+  async function runVersioned(ctx: VersionedContext, mode: 'apply' | 'pull', secret: string, vaultJson: string): Promise<void> {
+    const { primary, replicas, lease } = ctx
+    const primaryBackend = deps.makeBackend(primary.cred)
+    const store = deps.makeSyncStore!(primary.cred)
+    // replica 目标组装复用既有 buildSyncTargets（keep 源 readPath/时间戳写路径语义不变；primary 不参与）
+    const replicaInputs = replicas.length === 0
+      ? []
+      : await buildSyncTargets({
+          pairs: replicas,
+          makeBackend: (cred) => deps.makeBackend(cred),
+          loadState: (id) => deps.loadSyncState(id),
+        })
+    const total = 1 + replicaInputs.length
+    // 逐源进度：replica i 首个后端调用到来 = primary 与 0..i-1 replica 已完成（core 串行编排）
+    const wrappedReplicas = replicaInputs.map((input, i) => ({
+      ...input,
+      backend: instrumentBackend(input.backend, () => deps.onProgress?.(1 + i, total)),
+    }))
+    const legacyPath = resolveObjectPath(primary.cred)
+    const legacy: VersionedLegacyReader = {
+      async load() {
+        const bytes = await primaryBackend.get(legacyPath)
+        if (bytes === null) return null
+        let env: unknown
+        try {
+          env = JSON.parse(new TextDecoder().decode(bytes))
+        } catch {
+          throw new Error('旧格式对象无效：信封 JSON 无法解析')
+        }
+        const oldJson = await openBackupEnvelope(env, secret)
+        return { vaultJson: oldJson, hash: await contentHashVault(oldJson) }
+      },
+    }
+    let r: VersionedRun
+    try {
+      r = await syncVersionedPrimaryAndReplicas({
+        primary: { key: primary.source.id, source: primary.source, cred: primary.cred, backend: primaryBackend },
+        replicas: wrappedReplicas,
+        store,
+        vaultJson,
+        password: secret,
+        profile: deps.kdfProfile?.(),
+        deviceId: await deps.deviceId(),
+        lease,
+        mode,
+        loadVersionedState: (id) => deps.loadVersionedState!(id),
+        saveVersionedState: (id, state) => deps.saveVersionedState!(id, state),
+        // 编排已对 primary 采纳/合并与 replica 推进 final 全部调用 applyVaultJson（不可再二次 persist）
+        applyVaultJson: deps.persistAdopted,
+        legacy,
+        onConflictBackup: (key, bytes) => deps.saveConflictBackup?.(key, bytes),
+      })
+    } finally {
+      deps.onProgress?.(total, total)
+    }
+    await finishVersioned(r, primary, replicaInputs, mode)
+  }
+
+  /** v2 结果收尾：冲突回调 / replica 旧状态回写与 keep 保留 / 内容门基线 / 凭据失效 / 状态摘要。 */
+  async function finishVersioned(
+    r: VersionedRun,
+    primary: EnabledPair,
+    replicaInputs: MultiTargetInput[],
+    mode: 'apply' | 'pull',
+  ): Promise<void> {
+    const rawPrimary = r.primaryResult
+    if (rawPrimary !== null && rawPrimary.action === 'busy') {
+      // 租约被另一上下文持有：编排保证零副本写入/零状态推导；记跳过态（与锁定/无口令同口径）
+      deps.recordStatus?.(null, deps.t('cloudRunner.busy'))
+      return
+    }
+    const primaryResult = rawPrimary as SettledVersionedResult | null
+    const replica = r.replica
+    const replicaResults = replica?.results ?? []
+    // v2 primary 未裁决冲突（open）→ 宿主镜像回调（Task 15 接入冲突账本；fire-and-forget）
+    if (primaryResult !== null) {
+      versionedOpenConflictCount = primaryResult.conflicts.length
+      deps.onVersionedConflicts?.(primaryResult.conflicts)
+    }
+    // replica 旧路径条目冲突入库（与 legacy 通道同口径）
+    if (replica !== null && replica.conflicts.length > 0) deps.onMergeConflicts?.(replica.conflicts)
+    // replica 旧 SourceSyncState 回写 + keep 源滚动删除（仅 apply；primary 旧状态键保持不动）
+    let stateWriteFailed = false
+    if (mode === 'apply' && replica !== null) {
+      for (const t of replicaInputs) {
+        // 活动 replica 的 states 恒有键（syncReplicaTargets 成功/失败均回写 t.key）
+        const st = replica.states[t.key]!
+        try {
+          await deps.saveSyncState(t.key, st)
+        } catch {
+          stateWriteFailed = true
+        }
+      }
+      await runKeepRetention(replicaInputs, replica.results, (id, deleted) => deps.onRetentionDeleted?.(displayName(id), deleted))
+    }
+    // 内容门基线（仅 apply；pull 轮与 legacy pullAll 同口径不推门，避免 pending 合并被门永久吸收）：
+    // 全部目标确定结果且基线回写无失败 → final 内容 hash；否则 null 强制下轮全量重试（防门吸收部分失败）
+    if (mode === 'apply') {
+      const allSettled = primaryResult !== null && (replica === null || allTargetsSettled(replica.results)) && !stateWriteFailed
+      try {
+        await deps.saveContentHash(allSettled ? await contentHashVault(r.finalVaultJson) : null)
+      } catch { /* 基线落盘失败：保留下轮重试 */ }
+    }
+    // 凭据失效（primaryErrorStatus 结构化优先，消息定界兜底；replica 目标级失败同 legacy 判定）
+    const auth = versionedAuthFailure(r)
+    if (auth !== null) {
+      if (auth.status !== undefined) deps.onAuthFailure?.(auth.message, auth.status)
+      else deps.onAuthFailure?.(auth.message)
+    }
+    // 失败目标全量现场（与 legacy apply 同口径）
+    if (primaryResult === null) {
+      console.error('[cloudRunner]', displayName(primary.source.id), 'failed:', r.primaryError, r.primaryErrorStatus)
+    }
+    for (const x of replicaResults) {
+      if (!x.outcome) console.error('[cloudRunner]', displayName(x.key), 'failed:', x.error, x.errorStatus)
+    }
+    // summary 逐源拼接（primary 前、replica 后；文案沿用 cloudRunner.action.*；pull 通道 uploaded/in-sync
+    // 统一记「已是最新」——pull-only 通道不推送，与 legacy pullAll 同口径）
+    const labels: string[] = []
+    if (primaryResult === null) {
+      labels.push(`${displayName(primary.source.id)}: ${failedLabel(deps.t, r.primaryError)}`)
+    } else {
+      const key = CLOUD_ACTION_STATUS_KEYS[mode === 'pull' && primaryResult.action === 'uploaded' ? 'in-sync' : primaryResult.action]
+      labels.push(`${displayName(primary.source.id)}: ${deps.t(key)}`)
+    }
+    for (const x of replicaResults) {
+      labels.push(`${displayName(x.key)}: ${replicaResultLabel(x, mode)}`)
+    }
+    deps.recordStatus?.(primaryResult !== null && allTargetsSettled(replicaResults), labels.join('; '))
+  }
+
+  const replicaResultLabel = (x: TargetResult, mode: 'apply' | 'pull'): string => {
+    if (!x.outcome) return failedLabel(deps.t, x.error)
+    if (mode === 'pull' && (x.outcome.action === 'in-sync' || x.outcome.action === 'uploaded')) {
+      return deps.t(CLOUD_ACTION_STATUS_KEYS['in-sync'])
+    }
+    return deps.t(actionStatusLabelKey(x.outcome))
+  }
 
   /**
    * 跟随拉取（pull-only 通道，extension popup/options）：对每源走 syncWithCloudRev 只读形态
@@ -184,11 +430,18 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): { run(mode?: 'auto
    * 逐源隔离：单源失败（网络/口令/采纳落盘）不动该源 state（下轮重做），不中断其余源；
    * 凭据失效经 onAuthFailure 上抛（宿主转 reject → 调度器停轮询，与推拉通道同口径）。
    */
-  async function pullAll(secret: string): Promise<void> {
+  async function pullAll(secret: string, preloaded?: EnabledPair[]): Promise<void> {
     const vaultJson = deps.getVaultJson()
-    const pairs = (await deps.loadSources()).filter((p) => p.source.enabled)
+    const pairs = preloaded ?? (await deps.loadSources()).filter((p) => p.source.enabled)
     if (pairs.length === 0) {
       deps.recordStatus?.(null, deps.t('cloudRunner.noSources'))
+      return
+    }
+    // 版本化 primary 路由（Task 14）：eligible → v2 pull（只读云/零云写，本地合并 pending 照常落地，
+    // replica 走 preview 零写）；不 eligible 走下方既有 pull-only 循环不变
+    const versioned = await resolveVersioned(pairs)
+    if (versioned !== null) {
+      await runVersioned(versioned, 'pull', secret, vaultJson)
       return
     }
     let current = vaultJson // 多源顺序处理：某源采纳后，其余源的「本地内容」以采纳后的最新值为准（同 core 收敛口径）
@@ -260,12 +513,22 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): { run(mode?: 'auto
    * 一轮多目标同步。apply=落盘/推导/通知全套；preview=整轮只读（core 侧零写零推导，runner 侧
    * 也不落任何盘面），返回编排结果供 manual 确认流消费。返回 null=空源跳过态（已记 recordStatus）。
    */
-  async function runTargets(mode: 'apply' | 'preview', secret: string): Promise<MultiTargetRun | null> {
+  async function runTargets(mode: 'apply' | 'preview', secret: string, preloaded?: EnabledPair[]): Promise<MultiTargetRun | null> {
     const vaultJson = deps.getVaultJson()
-    const pairs = (await deps.loadSources()).filter((p) => p.source.enabled)
+    const pairs = preloaded ?? (await deps.loadSources()).filter((p) => p.source.enabled)
     if (pairs.length === 0) {
       deps.recordStatus?.(null, deps.t('cloudRunner.noSources'))
       return null
+    }
+    // 版本化 primary 路由（Task 14）：仅 apply 轮判定（preview 为旧路径 manual 确认流专用；可走 v2 的
+    // 源在 runOnce manual 入口已直接走 v2 apply，无预览/确认门）。eligible → v2 编排并返回 null
+    // （调用方 apply 轮不使用返回值）；不 eligible → 下方既有 syncMultipleTargets 流程原样不变
+    if (mode === 'apply') {
+      const versioned = await resolveVersioned(pairs)
+      if (versioned !== null) {
+        await runVersioned(versioned, 'apply', secret, vaultJson)
+        return null
+      }
     }
     const total = pairs.length
     // targets 组装收敛至 cloudSyncShared（R1）：keep 源 readPath 读/写分离、path 解析、基线装载
@@ -351,8 +614,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): { run(mode?: 'auto
       if (x.outcome) return deps.t(actionStatusLabelKey(x.outcome))
       // R2-M3：归一空白+截断下沉 cloudSyncShared.errorDigest（CloudHttpError message 内嵌 \n
       // 的 bodySnippet 前缀），与手动卡 trunc 共用单一口径
-      const msg = errorDigest(x.error ?? '')
-      return msg ? `${deps.t('cloudRunner.failed')}（${msg}）` : deps.t('cloudRunner.failed')
+      return failedLabel(deps.t, x.error)
     }
     for (const x of r.results) {
       if (!x.outcome) console.error('[cloudRunner]', displayName(x.key), 'failed:', x.error, x.errorStatus)
@@ -395,9 +657,22 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): { run(mode?: 'auto
         }
       }
       if (mode === 'manual') {
+        // 版本化 primary 无预览/确认门（设计裁决：v2 合并结果直接应用，手动与后台一致）：版本化 deps
+        // 齐备时先探明 primary 是否可走 v2，eligible 直接 v2 apply；否则沿用下方旧路径 manual 流
+        // （预读的 pairs 传给 preview，保持旧路径 loadSources 次数语义不变）
+        let previewPairs: EnabledPair[] | undefined
+        if (versionedDepsReady()) {
+          const pairs = (await deps.loadSources()).filter((p) => p.source.enabled)
+          const versioned = await resolveVersioned(pairs)
+          if (versioned !== null) {
+            await runVersioned(versioned, 'apply', secret, vaultJson)
+            return
+          }
+          previewPairs = pairs
+        }
         // 手动合并预览确认（spec §4）：先只读预览，任一目标 merged 才征询；无 onManualConfirm（缺省）
         // =直接执行。确认 false 中止本轮记跳过态（预览只读，本地/云端零痕迹）；true 重跑 apply 落盘
-        const pv = await runTargets('preview', secret)
+        const pv = await runTargets('preview', secret, previewPairs)
         if (pv === null) return // 空源跳过态已记录
         const mergedResults = pv.results.filter((x) => x.outcome?.action === 'merged')
         if (mergedResults.length > 0 && deps.onManualConfirm) {
@@ -427,7 +702,8 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): { run(mode?: 'auto
   const run = (mode: 'auto' | 'manual' | 'pull' = 'auto'): Promise<void> =>
     runExclusive(async () => {
       await runOnce(mode).finally(() => {
-        deps.onConflicts?.(deps.conflictCount?.() ?? 0)
+        // 冲突强提示对账：宿主 legacy 未裁决数 + 最近一轮 v2 未裁决数（Task 15 接入镜像后同口径汇总）
+        deps.onConflicts?.((deps.conflictCount?.() ?? 0) + versionedOpenConflictCount)
       })
     })
   return { run }
