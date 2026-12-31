@@ -91,15 +91,15 @@ function makeSeal(key: string): Seal {
   }
   return {
     seal: async (plain: string): Promise<string> => {
-      const bytes = xor(new TextEncoder().encode(plain))
+      const bytes = xor(new TextEncoder().encode(`OK:${plain}`))
       return `SEAL:${Buffer.from(bytes).toString('base64')}`
     },
     unseal: async (sealed: string): Promise<string> => {
       if (!sealed.startsWith('SEAL:')) throw new Error('bad seal key')
       const bytes = xor(new Uint8Array(Buffer.from(sealed.slice(5), 'base64')))
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      JSON.parse(text)
-      return text
+      if (!text.startsWith('OK:')) throw new Error('bad seal key')
+      return text.slice(3)
     },
   }
 }
@@ -401,41 +401,57 @@ describe('N-06 修订不可变：每修订 key 最多一次 PUT 且字节不变�
 })
 
 describe('N-07 多源隔离与密封状态；错误消息不含明文/口令', () => {
-  it('不同源/口令经 seal 落盘无明文、互不串解密；错误消息不泄漏哨兵或口令', async () => {
-    const sharedStorage = createMemoryStorage()
-    const splitStorage = (vaultStore: StorageAdapter): StorageAdapter => ({
-      get: (key) => (key === VAULT_KEY ? vaultStore.get(key) : sharedStorage.get(key)),
-      set: (key, value) => (key === VAULT_KEY ? vaultStore.set(key, value) : sharedStorage.set(key, value)),
-      delete: (key) => (key === VAULT_KEY ? vaultStore.delete(key) : sharedStorage.delete(key)),
+  it('不同源/口令经不同 seal 密钥落盘无明文、互不串解；错误消息不泄漏哨兵或口令', async () => {
+    // 说明：库锁态零网络/零落盘由宿主调度与解锁门控保证（应用集成 Task 13/14 范围）；
+    // 本引擎层测试覆盖密封状态落盘、跨源/跨口密钥域隔离与错误消息脱敏。
+    const stateStorage1 = createMemoryStorage()
+    const stateStorage2 = createMemoryStorage()
+    const splitStorage = (vaultStore: StorageAdapter, stateStore: StorageAdapter): StorageAdapter => ({
+      get: (key) => (key === VAULT_KEY ? vaultStore.get(key) : stateStore.get(key)),
+      set: (key, value) => (key === VAULT_KEY ? vaultStore.set(key, value) : stateStore.set(key, value)),
+      delete: (key) => (key === VAULT_KEY ? vaultStore.delete(key) : stateStore.delete(key)),
     })
     const env1 = await makeEnv({ password: '口令一' })
     const env2 = await makeEnv({ password: '口令二' })
-    const p1 = env1.addPeer('p1', { storage: splitStorage(createMemoryStorage()), sourceId: 'src1', deviceId: 'dev-1' })
-    const p2 = env2.addPeer('p2', { storage: splitStorage(createMemoryStorage()), sourceId: 'src2', deviceId: 'dev-2' })
-    const seal = makeSeal('shared-key')
-    const seal1 = seal
-    const seal2 = seal
+    const p1 = env1.addPeer('p1', {
+      storage: splitStorage(createMemoryStorage(), stateStorage1),
+      sourceId: 'src1',
+      deviceId: 'dev-1',
+    })
+    const p2 = env2.addPeer('p2', {
+      storage: splitStorage(createMemoryStorage(), stateStorage2),
+      sourceId: 'src2',
+      deviceId: 'dev-2',
+    })
+    const seal1 = makeSeal('seal-key-one')
+    const seal2 = makeSeal('seal-key-two')
     const sentinel = 'SENTINEL-MULTISOURCE-SECRET'
     await p1.writeVault(mkVault([mkEntry('e1', { issuer: sentinel, secret: 'JBSWY3DPEHPK3PXP' })]))
     await p2.writeVault(mkVault([mkEntry('e2', { issuer: 'other-source' })]))
     const r1 = notBusy(await p1.sync(sealedStateOverrides(p1, seal1)))
     const r2 = notBusy(await p2.sync(sealedStateOverrides(p2, seal2)))
-    // 各自状态可独立加载，按源隔离、互不污染
-    const s1 = await loadVersionedSyncState(sharedStorage, 'src1', seal1)
-    const s2 = await loadVersionedSyncState(sharedStorage, 'src2', seal2)
+    // 各自状态仅能被自身 seal 密钥解开，按源隔离、互不污染
+    const s1 = await loadVersionedSyncState(stateStorage1, 'src1', seal1)
+    const s2 = await loadVersionedSyncState(stateStorage2, 'src2', seal2)
     expect(s1.localHead).toBe(r1.state.localHead)
     expect(s2.localHead).toBe(r2.state.localHead)
     expect(s1.headDoc!.vault.entries.some((e) => e.uuid === 'e1')).toBe(true)
     expect(s2.headDoc!.vault.entries.some((e) => e.uuid === 'e2')).toBe(true)
-    // 错误 seal 钥匙无法解开本地状态（回落空状态，不泄漏/不串源）
-    await expect(loadVersionedSyncState(sharedStorage, 'src1', makeSeal('wrong-key'))).resolves.toEqual(
+    // 用对方的 seal 密钥无法解开（回落空状态，互不串解/不泄漏）
+    await expect(loadVersionedSyncState(stateStorage1, 'src1', seal2)).resolves.toEqual(
+      expect.objectContaining({ localHead: null }),
+    )
+    await expect(loadVersionedSyncState(stateStorage2, 'src2', seal1)).resolves.toEqual(
       expect.objectContaining({ localHead: null }),
     )
     // 本地存储原文无哨兵/口令/密钥明文
-    const raw = await sharedStorage.get(VERSIONED_SYNC_STATE_KEY)
-    expect(raw).not.toBeNull()
-    for (const secret of [sentinel, '口令一', '口令二', 'JBSWY3DPEHPK3PXP', 'shared-key']) {
-      expect(raw!).not.toContain(secret)
+    for (const [storage, forbidden] of [
+      [stateStorage1, [sentinel, '口令一', '口令二', 'JBSWY3DPEHPK3PXP', 'seal-key-one']],
+      [stateStorage2, [sentinel, '口令一', '口令二', 'JBSWY3DPEHPK3PXP', 'seal-key-two']],
+    ] as const) {
+      const raw = await storage.get(VERSIONED_SYNC_STATE_KEY)
+      expect(raw).not.toBeNull()
+      for (const secret of forbidden) expect(raw!).not.toContain(secret)
     }
     // 跨源修订口令不通用：env2 口令解 env1 修订失败
     const rev1Bytes = env1.server.readObject(`${env1.root}/revisions/${r1.state.localHead}.rev`)!

@@ -195,6 +195,9 @@ describe('H-04 墓碑随快照复制且清理不丢墓碑', () => {
       const r = notBusy(await sync(a, { historyWindow: 2 }))
       expect(r.state.headDoc!.tombstones).toContainEqual(tomb)
     }
+    // 发布写入轮跳过清理；稳态 in-sync 轮触发历史清理
+    const cleaned = notBusy(await sync(a, { historyWindow: 2 }))
+    expect(cleaned.action).toBe('in-sync')
     const graph = await env.loadGraph()
     expect(graph.nodes.size).toBeLessThan(7)
     // 最新头修订仍包含墓碑
@@ -266,6 +269,8 @@ describe('H-06 降级 base 不可得：逐字段比较、冲突与胜者全序',
     })
     const rb = notBusy(await sync(b))
     expect(rb.action).toBe('merged')
+    const mergedId = rb.newRevisionId!
+    expect(mergedId).toBeDefined()
     const mergedX = findEntry(await b.readVault(), 'x')
     // 不同字段均保留（逐字段胜者）：issuer 冲突按 stamp (lt2 tie: dev-b > dev-a) 取 B；note 取 A(lt3)
     expect(mergedX.issuer).toBe('B-issuer')
@@ -296,8 +301,17 @@ describe('H-06 降级 base 不可得：逐字段比较、冲突与胜者全序',
     expect(findEntry(await a.readVault(), 'x').label).toBe('B-label')
     const sa = await a.readState()
     const sb = await b.readState()
-    expect(sa.localHead).toBe(sb.localHead)
-    expect(sa.headDoc!.id).toBe(a2 === sa.localHead ? a2 : sa.localHead)
+    expect(sa.localHead).toBe(mergedId)
+    expect(sb.localHead).toBe(mergedId)
+    expect(sa.headDoc!.id).toBe(mergedId)
+    expect(sb.headDoc!.id).toBe(mergedId)
+    const graph = await env.loadGraph()
+    expect(graph.isAncestor(a2, mergedId)).toBe(true)
+    const mergedDoc = graph.nodes.get(mergedId)!
+    expect(findEntry(mergedDoc.vault, 'x').issuer).toBe('B-issuer')
+    expect(findEntry(mergedDoc.vault, 'x').note).toBe('A-note')
+    expect(findEntry(mergedDoc.vault, 'x').label).toBe('B-label')
+    expect(findEntry(sa.headDoc!.vault, 'x')).toEqual(mergedX)
   })
 })
 

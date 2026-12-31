@@ -226,6 +226,46 @@ describe('M-02 首次迁移 + 本地已有未同步改动：本地与旧对象�
     expect(notBusy(await legacySync(a, host)).action).toBe('in-sync')
     expectZeroWrite(env.server, mark)
   })
+  it('本地 vault 空但 workingMeta 带墓碑/冲突：不算空库纯采纳，走两方合并保留本地元数据', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const legacyVault = mkVault([mkEntry('x1', { note: 'legacy' })])
+    const hash = await host.setVault(legacyVault)
+    const initial = await a.readState()
+    initial.workingMeta.tombstones.push({
+      kind: 'entry',
+      id: 'ghost-local',
+      stamp: { logicalTime: 7, deviceId: 'dev-a' },
+    })
+    initial.workingMeta.conflicts.push({
+      id: 'local-conflict',
+      kind: 'entry',
+      targetId: 'x1',
+      field: 'note',
+      base: null,
+      sides: [
+        { value: 'side-a', stamp: { logicalTime: 7, deviceId: 'dev-a' } },
+        { value: 'side-b', stamp: { logicalTime: 8, deviceId: 'dev-z' } },
+      ],
+      winner: 1,
+      resolved: false,
+      resolvedStamp: null,
+    })
+    await a.writeState(initial)
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('uploaded')
+    expect(res.state.headDoc!.parents).toEqual([])
+    expect(res.state.legacyImportedHash).toBe(hash)
+    // 纯采纳 legacy 会丢弃本地元数据；两方合并须保留墓碑与冲突
+    expect(res.state.headDoc!.tombstones).toContainEqual({
+      kind: 'entry',
+      id: 'ghost-local',
+      stamp: { logicalTime: 7, deviceId: 'dev-a' },
+    })
+    expect(res.state.workingMeta.conflicts.map((c) => c.id)).toContain('local-conflict')
+    expect(findEntry(await a.readVault(), 'x1').note).toBe('legacy')
+  })
 })
 
 describe('M-03 旧客户端继续写旧对象：hash 变化时作为无父来源合并，不改旧对象', () => {

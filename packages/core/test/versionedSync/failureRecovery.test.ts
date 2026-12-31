@@ -56,6 +56,10 @@ function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
   }
 }
 
+function mkTag(id: string, name: string): Tag {
+  return { id, name }
+}
+
 function mkVault(entries: OtpEntry[] = [], tags: Tag[] = []): Vault {
   return { version: 2, entries, tags, updatedAt: 1000 }
 }
@@ -456,12 +460,42 @@ describe('F-11..F-13 网络错误、无效 ref 与坏 ref', () => {
     expect(env.server.since(mark).some((e) => e.method === 'PUT' && (e.path.includes('/revisions/') || badRefs.some(([n]) => e.path.endsWith(`/refs/${n}`))))).toBe(false)
     for (const [name] of badRefs) expect(env.server.readObject(`${env.root}/refs/${name}`)).not.toBeNull()
     expect(env.server.readObject(`${env.root}/refs/extra.json`)).not.toBeNull()
-    expect(await converged([a, b]) || (await a.readVault()).entries.some((e) => e.uuid === 'y1')).toBe(true)
+    expect(await converged([a, b])).toBe(true)
+    expect((await a.readVault()).entries.some((e) => e.uuid === 'y1')).toBe(true)
   })
 })
 
 describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
-  it('F-14 pull 应用 vault 失败：零云写、状态/vault 不前移，重试成功', async () => {
+  it('F-14 本地 vault 应用失败（apply 合并 / pull 合并）：状态与本地写入不前移、重试成功', async () => {
+    // apply 合并：合并修订已发布但 applyVaultJson 失败 → 状态停在本地提交头，不写 vault；重试收敛
+    {
+      const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+      await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
+      await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'local-edit'; v.updatedAt = 2002 })
+      const stateBefore = await a.readState()
+      const vaultBefore = await a.readVaultJson()
+      const mark = env.server.mark()
+      await expect(
+        a.sync({ applyVaultJson: async () => { throw new Error('apply merge boom') } }),
+      ).rejects.toThrow('apply merge boom')
+      const afterFail = await a.readState()
+      // 本地提交已保存（新本地头），但未前移到合并结果；vault 未被半应用
+      expect(afterFail.localHead).not.toBe(stateBefore.localHead)
+      expect(afterFail.headDoc!.parents).toEqual([stateBefore.localHead])
+      expect(await a.readVaultJson()).toBe(vaultBefore)
+      // 云端允许已有合并修订（无本端 ref 指向亦无害），不得指向缺失修订
+      assertNoRefToMissing(env)
+      expect(env.server.since(mark).some((e) => e.method === 'DELETE')).toBe(false)
+      const retry = notBusy(await sync(a))
+      expect(['downloaded', 'merged']).toContain(retry.action)
+      await sync(b)
+      expect(await converged([a, b])).toBe(true)
+      expect(findEntry(await a.readVault(), 'x1').note).toBe('local-edit')
+      expect(findEntry(await a.readVault(), 'y1').order).toBe(1)
+    }
+    // pull 合并：零云写、状态/vault 不前移，重试成功
+    {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
     await sync(b)
@@ -484,6 +518,7 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
     await sync(b)
     expect(await converged([a, b])).toBe(true)
     expect(findEntry(await b.readVault(), 'x1').note).toBe('local-edit')
+    }
   })
 
   it('F-15 本地状态保存失败：vault/云端结果不丢，重启重试收敛且不产生分支爆炸/重复 RC', async () => {
@@ -709,10 +744,24 @@ describe("mode:'pull' 模式与 pending 发布", () => {
   it('pull 预检错误（损坏修订/错口令）：零云写、本地不变；pull lease 被占返回 busy 零请求', async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1')]))
     await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })) })
-    await sync(b)
+    const bHead = notBusy(await sync(b)).newRevisionId!
     const stateBefore = await a.readState()
     const vaultBefore = await a.readVaultJson()
-    const mark = env.server.mark()
+    // 损坏远端修订：预检解码失败，零写、本地不变
+    const revPath = `${env.root}/revisions/${bHead}.rev`
+    const original = env.server.readObject(revPath)!
+    env.server.corruptObject(revPath, (d) => {
+      d[0] = d[0]! ^ 0xff
+      return d
+    })
+    let mark = env.server.mark()
+    await expect(a.sync({ mode: 'pull' })).rejects.toThrow()
+    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+    expect(await a.readState()).toEqual(stateBefore)
+    expect(await a.readVaultJson()).toBe(vaultBefore)
+    env.server.seedObject(revPath, original)
+    // 错口令
+    mark = env.server.mark()
     await expect(a.sync({ mode: 'pull', password: '错误口令' })).rejects.toThrow()
     expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
     expect(await a.readState()).toEqual(stateBefore)
@@ -951,5 +1000,121 @@ describe("mode:'pull' 模式与 pending 发布", () => {
     await sync(b)
     expect(await converged([a, b])).toBe(true)
     expectNoViolations(env.server)
+  })
+
+  it('pull 脏本地且条目/标签数组乱序重排：首次应用规范化 vault（applied=true），二次 pull in-sync 零写', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(
+      mkVault(
+        [mkEntry('x2', { order: 2 }), mkEntry('x1', { order: 1 })],
+        [mkTag('t2', 'Two'), mkTag('t1', 'One')],
+      ),
+    )
+    expect(notBusy(await sync(a)).action).toBe('uploaded')
+    // 仅乱序重排本地数组（内容不变），使本地 vault 与规范化 headDoc.vault 字节序不同
+    await edit(a, (v) => {
+      v.entries.reverse()
+      v.tags.reverse()
+    })
+    const mark = env.server.mark()
+    const first = notBusy(await a.sync({ mode: 'pull' }))
+    expect(first.action).toBe('uploaded')
+    expect(first.applied).toBe(true)
+    expect(first.state.pendingPublish).toBe(true)
+    const headId = first.state.localHead
+    const vaultAfter = await a.readVault()
+    expect(vaultAfter.entries.map((e) => e.uuid)).toEqual(['x1', 'x2'])
+    expect(vaultAfter.tags.map((t) => t.id)).toEqual(['t1', 't2'])
+    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+    // 二次 pull：规范化 vault 已落地，不再重复生成 pending，零写 in-sync
+    const mark2 = env.server.mark()
+    const second = notBusy(await a.sync({ mode: 'pull' }))
+    expect(second.action).toBe('in-sync')
+    expect(second.applied).toBe(false)
+    expect(second.state.localHead).toBe(headId)
+    expect(second.state.pendingPublish).toBe(true)
+    expect(env.server.since(mark2).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+  })
+
+  it('pending 补发布前先做 refs/远端解码预检：错口令/损坏远端零 PUT/DELETE、状态仍 pending、pending 修订未上传', async () => {
+    for (const fault of ['wrong-password', 'corrupt-remote'] as const) {
+      const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'pending-local'; v.updatedAt = 2001 })
+      const pulled = notBusy(await a.sync({ mode: 'pull' }))
+      expect(pulled.state.pendingPublish).toBe(true)
+      const pendingId = pulled.state.localHead!
+      await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2002 })
+      const bHead = notBusy(await sync(b)).newRevisionId!
+      const stateBefore = await a.readState()
+      const vaultBefore = await a.readVaultJson()
+      const ownRefBefore = env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!
+      let restore: (() => void) | null = null
+      if (fault === 'corrupt-remote') {
+        const revPath = `${env.root}/revisions/${bHead}.rev`
+        const original = env.server.readObject(revPath)!
+        env.server.corruptObject(revPath, (d) => {
+          d[0] = d[0]! ^ 0xff
+          return d
+        })
+        restore = () => env.server.seedObject(revPath, original)
+      }
+      const mark = env.server.mark()
+      await expect(
+        a.sync(fault === 'wrong-password' ? { password: '错误口令' } : {}),
+        fault,
+      ).rejects.toThrow()
+      expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE'), fault).toEqual([])
+      expect(await a.readState(), fault).toEqual(stateBefore)
+      expect((await a.readState()).pendingPublish, fault).toBe(true)
+      expect(await a.readVaultJson(), fault).toBe(vaultBefore)
+      expect(env.server.readObject(`${env.root}/revisions/${pendingId}.rev`), fault).toBeNull()
+      expect(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`), fault).toEqual(ownRefBefore)
+      restore?.()
+      const ok = notBusy(await sync(a))
+      expect(ok.state.pendingPublish, fault).toBe(false)
+      await sync(b)
+      expect(await converged([a, b]), fault).toBe(true)
+      expect(findEntry(await b.readVault(), 'x1').note, fault).toBe('pending-local')
+      expect(findEntry(await b.readVault(), 'y1').order, fault).toBe(1)
+    }
+  })
+
+  it('pull 快进后首次 apply 补写本端 ref（缺失或滞后）；list 滞后时读比对避免冗余 PUT', async () => {
+    const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+    const rootHead = (await a.readState()).localHead!
+    await edit(b, (v) => { findEntry(v, 'x1').note = 'remote-pull'; v.updatedAt = 2001 })
+    const bHead = notBusy(await sync(b)).newRevisionId!
+    const pulled = notBusy(await a.sync({ mode: 'pull' }))
+    expect(pulled.action).toBe('downloaded')
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(rootHead)
+    // 下一次 apply in-sync：补写本端 ref 到本地头，不产生修订写
+    const mark = env.server.mark()
+    const apply1 = notBusy(await sync(a))
+    expect(apply1.action).toBe('in-sync')
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(bHead)
+    expect(putCounts(env.server.since(mark), /\/revisions\//)).toEqual({})
+    expect(putCounts(env.server.since(mark), new RegExp(`/refs/${a.deviceId}\\.json`))).toEqual({
+      [`${env.root}/refs/${a.deviceId}.json`]: 1,
+    })
+    // 已对齐后再同步零写
+    const markIdle = env.server.mark()
+    expect(notBusy(await sync(a)).action).toBe('in-sync')
+    expectZeroWrite(env.server, markIdle)
+    // 本端 ref 缺失：apply 补建
+    env.server.deleteObject(`${env.root}/refs/${a.deviceId}.json`)
+    const markMissing = env.server.mark()
+    expect(notBusy(await sync(a)).action).toBe('in-sync')
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(bHead)
+    expect(putCounts(env.server.since(markMissing), new RegExp(`/refs/${a.deviceId}\\.json`))).toEqual({
+      [`${env.root}/refs/${a.deviceId}.json`]: 1,
+    })
+    // list 滞后隐藏本端 ref：读取比对发现已同头，不冗余 PUT
+    env.server.control.hideFromList(`${env.root}/refs/${a.deviceId}.json`, 1)
+    const markLag = env.server.mark()
+    expect(notBusy(await sync(a)).action).toBe('in-sync')
+    expect(putCounts(env.server.since(markLag), /\/refs\//)).toEqual({})
+    expectZeroWrite(env.server, markLag)
+    expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(bHead)
   })
 })

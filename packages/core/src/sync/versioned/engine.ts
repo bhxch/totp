@@ -6,7 +6,6 @@ import { DEFAULT_KDF_PROFILE, type KdfProfile } from '../../crypto/kdfProfile'
 import type { Vault } from '../../model'
 import { validateVaultObject } from '../../storage/vaultStore'
 import { RevisionGraph, synthesizeBaseSnapshot } from './dag'
-import { selectGarbageRevisions } from './gc'
 import { refDeviceOf, REF_PREFIX, refKey, REV_PREFIX, revisionKey } from './keys'
 import { withSyncLease } from './lease'
 import { buildLocalDoc, docMeta, isDirty } from './localCommit'
@@ -162,12 +161,13 @@ async function putOwnRefIfNeeded(
   deviceId: string,
   head: string,
   updatedAt: number,
-): Promise<void> {
+): Promise<boolean> {
   const ownKey = refKey(deviceId)
   const ownBytes = await store.get(ownKey)
   const ownRef = ownBytes === null ? null : parseRef(ownBytes)
-  if (ownRef !== null && ownRef.head === head) return
+  if (ownRef !== null && ownRef.head === head) return false
   await store.put(ownKey, serializeRef(head, updatedAt))
+  return true
 }
 
 function freshRevisionId(newId: () => string, isTaken: (id: string) => boolean): string {
@@ -185,6 +185,8 @@ function freshRevisionId(newId: () => string, isTaken: (id: string) => boolean):
   return candidate
 }
 
+/** 本地是否为空库：条目/标签为空且工作元数据无墓碑/冲突（仅 emptiness 才可直接采纳旧对象；
+ *  带墓碑/冲突的本地空 vault 属于有同步意图的本地状态，须走两方合并而非纯采纳）。 */
 function isEmptyLocal(vault: Vault, meta: SyncMetaState): boolean {
   const stripped = stripVaultRev(vault)
   return (
@@ -279,6 +281,9 @@ async function runVersionedSyncLocked(
   const vault = JSON.parse(await opts.loadVaultJson()) as Vault
   const dirty = isDirty(state.headDoc, state.workingMeta, vault)
   const pendingAtStart = state.pendingPublish && state.headDoc !== null
+  // 本轮是否发生本地提交/合并/ref 修复等写入：是则跳过本轮 GC，避免删除其他设备并发在途
+  // （修订已 PUT、ref 尚未可见）的新修订；下一轮稳态再清理。
+  let localOrMergeWrite = false
 
   // ---- 0. 旧格式对象读取/预校验：租约内、读取任何 refs/revisions 与任何云端写之前 ----
   const loadedLegacy = await loadLegacyForImport(opts, state.legacyImportedHash)
@@ -363,28 +368,8 @@ async function runVersionedSyncLocked(
     }
   }
 
-  // ---- 1. 待发布 pending 文档补发布（仅 apply 模式，BEFORE 正常对账）----
-  let pendingUploaded = false
-  let pendingUploadedId: string | undefined
-  if (mode === 'apply' && pendingAtStart) {
-    const pendingDoc = state.headDoc!
-    await ensureRevisionPublished(opts.store, pendingDoc, opts.password, profile)
-    await putOwnRefIfNeeded(opts.store, opts.deviceId, pendingDoc.id, now())
-    state = {
-      ...state,
-      pendingPublish: false,
-      legacyImportedHash: legacyHashSafeAtNextSave ?? state.legacyImportedHash,
-    }
-    await opts.saveState(state)
-    pendingUploaded = true
-    pendingUploadedId = pendingDoc.id
-  }
-
-  /** 最终保存状态下应写入的 legacyImportedHash：成功的旧格式处理完成后记录新 hash。 */
-  const effectiveLegacyHash = (): string | null =>
-    legacyHashToRecord ?? state.legacyImportedHash
-
-  // ---- 2. 读 refs（忽略畸形 key/ref 与指向缺失修订的 ref；损坏修订/口令错误直接抛出）----
+  // ---- 1. 读 refs（忽略畸形 key/ref 与指向缺失修订的 ref；损坏修订/口令错误直接抛出）----
+  // （旧格式读取/预校验已在本节之前完成；pending 补发布移到 refs/解码预检全部通过之后）
   const refKeys = (await opts.store.list(REF_PREFIX)).slice().sort(compareString)
   const graph = new RevisionGraph()
   const localKnownIds = new Set<string>()
@@ -415,6 +400,7 @@ async function runVersionedSyncLocked(
   }
 
   const refHeadDocs = new Map<string, RevisionDoc>()
+  const otherRefHeadIds = new Set<string>()
   let ownRefHead: string | null = null
   for (const key of refKeys) {
     const deviceId = refDeviceOf(key)
@@ -436,6 +422,7 @@ async function runVersionedSyncLocked(
       continue
     }
     refHeadDocs.set(head.id, head)
+    if (deviceId !== opts.deviceId) otherRefHeadIds.add(head.id)
   }
 
   // 沿 parents 向上 BFS 补齐祖先（仅当存在非本地已知的 ref 头时）：
@@ -477,6 +464,34 @@ async function runVersionedSyncLocked(
     graph.add(legacySyntheticDoc)
   }
 
+  /** 最终保存状态下应写入的 legacyImportedHash：成功的旧格式处理完成后记录新 hash。 */
+  const effectiveLegacyHash = (): string | null =>
+    legacyHashToRecord ?? state.legacyImportedHash
+
+  // ---- 2c. 待发布 pending 文档补发布（仅 apply 模式；refs 与外部头/父链解码预检通过后，
+  //          仍早于本地提交/合并）：先修订→回读→own ref→清 pending 保存状态 ----
+  let pendingUploaded = false
+  let pendingUploadedId: string | undefined
+  if (mode === 'apply' && pendingAtStart) {
+    const pendingDoc = state.headDoc!
+    const previousOwnHead = ownRefHead
+    await ensureRevisionPublished(opts.store, pendingDoc, opts.password, profile)
+    await putOwnRefIfNeeded(opts.store, opts.deviceId, pendingDoc.id, now())
+    ownRefHead = pendingDoc.id
+    // 本端 ref 前移后，旧 own ref 头不再是当前 ref 头（其他设备若仍指向则保留）
+    if (previousOwnHead !== null && previousOwnHead !== pendingDoc.id && !otherRefHeadIds.has(previousOwnHead)) {
+      refHeadDocs.delete(previousOwnHead)
+    }
+    state = {
+      ...state,
+      pendingPublish: false,
+      legacyImportedHash: legacyHashSafeAtNextSave ?? state.legacyImportedHash,
+    }
+    await opts.saveState(state)
+    pendingUploaded = true
+    pendingUploadedId = pendingDoc.id
+  }
+
   // ---- 3. 本地提交（仅 apply 模式；预检全部通过后才执行）：写修订→回读校验→写本端 ref→保存状态 ----
   let headDoc: RevisionDoc | null = state.headDoc
   let newRevisionId: string | undefined
@@ -487,6 +502,7 @@ async function runVersionedSyncLocked(
     await ensureRevisionPublished(opts.store, doc, opts.password, profile)
     await opts.store.put(refKey(opts.deviceId), serializeRef(doc.id, doc.createdAt))
     ownRefHead = doc.id
+    localOrMergeWrite = true
     const vaultChanged = pendingVaultApply || !sameVaultContent(doc.vault, vault)
     if (vaultChanged) {
       await opts.applyVaultJson(JSON.stringify(doc.vault))
@@ -523,7 +539,7 @@ async function runVersionedSyncLocked(
     nextState: VersionedSyncState,
     result: VersionedSyncResult,
   ): Promise<VersionedSyncResult> => {
-    if (mode === 'apply') {
+    if (mode === 'apply' && !localOrMergeWrite) {
       await runGcSafe(opts, nextState, historyWindow, cloudDocs, refKeys, ownRefHead, refHeadDocs)
     }
     return result
@@ -533,7 +549,7 @@ async function runVersionedSyncLocked(
   if (remoteIds.length === 0) {
     let nextState = state
     if (mode === 'pull' && pendingLocalDoc !== null) {
-      const vaultChanged = pendingVaultApply
+      const vaultChanged = pendingVaultApply || !sameVaultContent(pendingLocalDoc.vault, vault)
       if (vaultChanged) await opts.applyVaultJson(JSON.stringify(pendingLocalDoc.vault))
       nextState = makeState(pendingLocalDoc, {
         pendingPublish: true,
@@ -566,6 +582,14 @@ async function runVersionedSyncLocked(
         newRevisionId: pendingUploadedId!,
       })
     }
+    // pull 快进后首次 apply（或 own ref 缺失/滞后）：无远端变更时补写本端 ref；
+    // 读取比对后再写，list 滞后/已同头时避免冗余 PUT。
+    if (mode === 'apply' && state.headDoc !== null && ownRefHead !== state.headDoc.id) {
+      if (await putOwnRefIfNeeded(opts.store, opts.deviceId, state.headDoc.id, now())) {
+        localOrMergeWrite = true
+      }
+      ownRefHead = state.headDoc.id
+    }
     // 无任何本地/远端变更：in-sync 零写；若旧对象等价仅需持久化 legacyImportedHash
     const desiredLegacy = effectiveLegacyHash()
     if (desiredLegacy !== state.legacyImportedHash) {
@@ -591,6 +615,7 @@ async function runVersionedSyncLocked(
     if (vaultChanged) await opts.applyVaultJson(JSON.stringify(remoteDoc.vault))
     if (mode === 'apply' && ownRefHead !== remoteDoc.id) {
       await opts.store.put(refKey(opts.deviceId), serializeRef(remoteDoc.id, now()))
+      localOrMergeWrite = true
     }
     const nextState = makeState(remoteDoc, {
       pendingPublish: false,
@@ -665,6 +690,7 @@ async function runVersionedSyncLocked(
     if (vaultChanged) await opts.applyVaultJson(JSON.stringify(adopted.vault))
     if (mode === 'apply' && ownRefHead !== adopted.id) {
       await opts.store.put(refKey(opts.deviceId), serializeRef(adopted.id, now()))
+      localOrMergeWrite = true
     }
     const nextState = makeState(adopted, {
       pendingPublish: false,
@@ -714,6 +740,7 @@ async function runVersionedSyncLocked(
   if (mode === 'apply') {
     await ensureRevisionPublished(opts.store, mergeDoc, opts.password, profile)
     await opts.store.put(refKey(opts.deviceId), serializeRef(mergeDoc.id, mergeDoc.createdAt))
+    localOrMergeWrite = true
     const vaultChanged = !sameVaultContent(mergeDoc.vault, vault)
     if (vaultChanged) await opts.applyVaultJson(JSON.stringify(mergeDoc.vault))
     const nextState = makeState(mergeDoc, {
@@ -763,6 +790,19 @@ async function runGcSafe(
   }
 }
 
+// 按 store 实例缓存 GC 已解码的可达修订文档：稳态复扫不再 GET/解密修订（P-04），
+// 每次成功清理后按本轮保留集重建缓存，淘汰已删除/旧条目。
+const gcDocCache = new WeakMap<SyncStore, Map<string, Map<string, RevisionDoc>>>()
+
+function gcStoreCache(store: SyncStore): Map<string, Map<string, RevisionDoc>> {
+  let perStore = gcDocCache.get(store)
+  if (perStore === undefined) {
+    perStore = new Map()
+    gcDocCache.set(store, perStore)
+  }
+  return perStore
+}
+
 async function runGarbageCollection(
   opts: VersionedSyncSourceOpts,
   state: VersionedSyncState,
@@ -782,8 +822,15 @@ async function runGarbageCollection(
   if (!refKeys.includes(ownKey) || ownRefHead === null) return
   const freshRefHeads = sortedUniqueStrings([...refHeadDocs.keys(), state.localHead])
 
-  // 2. 列出修订；修订数 ≤ 窗口+1 时任何头可达修订必在窗口内（仅可能为不可达孤儿/分支），
-  //    延迟到历史增长或小窗口时再清，避免稳态无谓的修订解密 GET。
+  // 1b. 小历史快路径：当前所有 ref 头最大 generation ≤ 窗口时，任何可达修订深度必在窗口内，
+  //     且任何不可达修订 generation ≥ 1 > maxHeadGen - window 必受窗口保护 → 本轮无任何可清对象，
+  //     直接返回（不 list revisions、不解码、稳态零修订 GET）。
+  const headDocsAll = [...refHeadDocs.values(), state.headDoc!]
+  const maxHeadGeneration = Math.max(1, ...headDocsAll.map((doc) => doc.generation))
+  if (maxHeadGeneration <= historyWindow) return
+
+  // 2. 列出修订；仅按可达性遍历需要的节点才 GET+解码（头不可达/窗口外的列出 key 直接判垃圾，
+  //    不解码，因此坏孤儿不阻断清理；仅可达路径上解码失败时保守中止本轮清理）。
   const listedKeys = [...new Set(await store.list(REV_PREFIX))].sort(compareString)
   const listedIds = new Map<string, string>()
   for (const key of listedKeys) {
@@ -796,30 +843,59 @@ async function runGarbageCollection(
     }
     listedIds.set(id, key)
   }
-  if (listedIds.size <= historyWindow + 1) return
 
-  // 3. 构建清理用修订图：已读云上文档 + 列出修订（按需解码；损坏/口令错误跳过本轮清理）
+  // 3. 从全部当前 ref 头出发按窗口深度做多源 BFS，按需解码可达集（已知云上文档 + 缓存优先）
   const gcGraph = new RevisionGraph()
   for (const doc of knownDocs.values()) gcGraph.add(doc)
   // 状态校验保证 localHead 非空时 headDoc 非空
   gcGraph.add(state.headDoc!)
-  for (const [id, key] of listedIds) {
-    if (gcGraph.get(id) !== undefined) continue
-    const bytes = await store.get(key)
-    if (bytes === null) continue
-    try {
-      const doc = await decodeRevisionDoc(bytes, opts.password, id)
-      gcGraph.add(doc)
-    } catch (err) {
-      console.warn(`[versionedSync] 清理跳过：无法解析修订 ${id}：${(err as Error).message}`)
-      return
+  const prevCache = gcDocCache.get(store)?.get(opts.sourceId)
+
+  const ensureGcDoc = async (id: string): Promise<RevisionDoc | null> => {
+    const known = gcGraph.get(id)
+    if (known !== undefined) return known
+    // 未入图的可达节点必来自列出集合（父节点发现时已校验 listedIds/图）
+    const key = listedIds.get(id)!
+    const cached = prevCache?.get(id)
+    if (cached !== undefined) {
+      gcGraph.add(cached)
+      return cached
     }
+    const bytes = await store.get(key)
+    if (bytes === null) return null
+    const doc = await decodeRevisionDoc(bytes, opts.password, id)
+    gcGraph.add(doc)
+    return doc
   }
 
-  // 4. 选择窗口外不可达修订并删除（仅删本次列表可见 key；头/窗口内由选择器保证保留）
-  const garbageSet = new Set(selectGarbageRevisions(gcGraph, freshRefHeads, historyWindow))
+  const kept = new Set<string>()
+  let frontier: string[] = [...freshRefHeads]
+  for (const head of freshRefHeads) kept.add(head)
+  for (let depth = 0; depth < historyWindow && frontier.length > 0; depth++) {
+    const next: string[] = []
+    for (const id of frontier) {
+      let doc: RevisionDoc | null
+      try {
+        doc = await ensureGcDoc(id)
+      } catch (err) {
+        console.warn(`[versionedSync] 清理跳过：可达修订 ${id} 读取或解析失败：${(err as Error).message}`)
+        return
+      }
+      if (doc === null) continue
+      for (const parent of doc.parents) {
+        if (kept.has(parent)) continue
+        if (gcGraph.get(parent) === undefined && !listedIds.has(parent)) continue
+        kept.add(parent)
+        next.push(parent)
+      }
+    }
+    frontier = next
+  }
+
+  // 4. 头不可达/窗口外的列出 key 直接判垃圾删除（无需解码，坏孤儿不阻断清理）；
+  //    仅删本次列表可见 key。窗口内历史（maxHeadGen ≤ window）已由 1b 快路径整体保护。
   for (const [id, key] of listedIds) {
-    if (!garbageSet.has(id)) continue
+    if (kept.has(id)) continue
     try {
       await store.delete(key)
     } catch (err) {
@@ -829,4 +905,12 @@ async function runGarbageCollection(
       return
     }
   }
+
+  // 清理成功：按本轮可达保留集重建缓存，稳态后续轮零修订 GET
+  const nextCache = new Map<string, RevisionDoc>()
+  for (const id of kept) {
+    const doc = gcGraph.get(id)
+    if (doc !== undefined) nextCache.set(id, doc)
+  }
+  gcStoreCache(store).set(opts.sourceId, nextCache)
 }
