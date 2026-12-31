@@ -263,7 +263,7 @@ runS3Contract(
 )
 
 describe('S3 SyncStore 工厂与 provider 白名单（O-13）', () => {
-  it('createSyncStore 分发 s3；isVersionedSyncProvider 仅放行 webdav/s3，其余仍抛未实现', () => {
+  it('createSyncStore 分发 s3；isVersionedSyncProvider 放行 webdav/s3/gdrive/onedrive，gist 仍抛未实现', () => {
     const store = createSyncStore(defaultCred())
     expect(typeof store.list).toBe('function')
     expect(typeof store.get).toBe('function')
@@ -271,16 +271,11 @@ describe('S3 SyncStore 工厂与 provider 白名单（O-13）', () => {
     expect(typeof store.delete).toBe('function')
     const direct = createS3SyncStore(defaultCred())
     expect(typeof direct.list).toBe('function')
-    expect(isVersionedSyncProvider('s3')).toBe(true)
-    expect(isVersionedSyncProvider('webdav')).toBe(true)
-    for (const provider of ['gdrive', 'onedrive', 'gist'] as const) {
-      expect(isVersionedSyncProvider(provider)).toBe(false)
+    for (const provider of ['webdav', 's3', 'gdrive', 'onedrive'] as const) {
+      expect(isVersionedSyncProvider(provider)).toBe(true)
     }
-    const unsupported: CloudCred[] = [
-      { backend: 'gdrive', accessToken: 't' },
-      { backend: 'onedrive', accessToken: 't' },
-      { backend: 'gist', token: 't', gistId: 'g' },
-    ]
+    expect(isVersionedSyncProvider('gist')).toBe(false)
+    const unsupported: CloudCred[] = [{ backend: 'gist', token: 't', gistId: 'g' }]
     for (const cred of unsupported) expect(() => createSyncStore(cred)).toThrow('同步适配器尚未实现')
     expect(() => createSyncStore({ backend: 'ftp' } as unknown as CloudCred)).toThrow('未知的同步 provider')
   })
