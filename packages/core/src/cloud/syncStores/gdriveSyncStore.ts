@@ -1,5 +1,7 @@
 // packages/core/src/cloud/syncStores/gdriveSyncStore.ts
-// SyncStore 的 Google Drive 适配器：逻辑 key 映射为 <syncRoot 各段目录>/<key 各段目录>/<末段文件>。
+// SyncStore 的 Google Drive 适配器：逻辑 key 映射为 <syncRoot>/<key> 目录树（每段一个目录，末段为文件）。
+// syncRoot 定位：无 fileId 时在 root 下按 objectPath 各段建树；有 fileId 时其父目录代表 objectPath 父级，
+// 只在其中建 basename.sync（fileId 失效时多级 objectPath 按路径解析、平铺 objectPath 抛明确错误）。
 // files.list 按 parent + trashed=false 圈定范围（目录/文件按名查询另加 mimeType 限定），跟随 nextPageToken 分页；
 // 目录创建后重查并按 id 取确定性最小者，化解并发建同名目录竞争；无锁/无条件请求；OAuth 刷新经 createAuthFetch。
 import type { GDriveCred } from '../backend'
@@ -21,6 +23,13 @@ interface DriveItem {
   id?: string
   name?: string
   mimeType?: string
+}
+
+interface RootLocation {
+  /** 同步根目录的容器父目录 id（Drive 根为别名 'root'，或主对象所在父目录 id）。 */
+  containerId: string
+  /** 相对 containerId 的同步根目录路径各段。 */
+  segments: string[]
 }
 
 function escapeQueryValue(value: string): string {
@@ -46,30 +55,51 @@ export function createGDriveSyncStore(
   opts: { onCredChange?: (cred: GDriveCred) => void } = {},
 ): SyncStore {
   const syncRoot = resolveSyncRoot(cred)
-  const rootSegments = syncRoot.split('/')
+  const syncRootSegments = syncRoot.split('/')
+  const syncFolderName = syncRootSegments[syncRootSegments.length - 1]!
+  /** syncRoot 的 objectPath 目录段（去掉末段 *.sync）。 */
+  const objectDirSegments = syncRootSegments.slice(0, -1)
   const { auth, authFetch } = createAuthFetch(cred, LABEL, opts)
-  let containerPromise: Promise<string> | null = null
+  let rootPromise: Promise<RootLocation> | null = null
 
-  /** 同步根目录的容器父目录：主对象有 fileId 时取其所在父目录（在对象父目录下建树），否则 Drive 根。 */
-  async function containerId(): Promise<string> {
-    if (!cred.fileId) return 'root'
-    if (containerPromise === null) {
+  /** 主对象 fileId 无法定位父目录时的保守语义（不静默迁 root 造成命名空间分裂）：
+   *  - 多级 objectPath（有目录段）：按路径从 Drive root 解析完整 syncRoot 各段（与无 fileId 布局一致）；
+   *  - 平铺 objectPath（无目录段）：没有可依据的目录信息，抛明确错误。 */
+  function fallbackRootLocation(): RootLocation {
+    if (objectDirSegments.length > 0) return { containerId: 'root', segments: syncRootSegments }
+    throw new Error(
+      'Google Drive 无法确定同步根目录位置：主文件（fileId）不存在或缺少父目录信息，且 objectPath 无目录段可解析',
+    )
+  }
+
+  /** 同步根目录定位：
+   *  - 无 fileId：在 Drive root 下按完整 syncRoot 路径各段建目录树（与 objectPath 多级目录一致）；
+   *  - 有 fileId 且可取其父目录：主对象父目录即 objectPath 的父级（设计「在对象父目录下建同步根目录树」），
+   *    因此只在其中建 basename.sync，不重复嵌套 objectPath 的目录段；
+   *  - fileId 404/缺 parents：见 fallbackRootLocation（多级按路径，平铺抛错）。 */
+  async function resolveRoot(): Promise<RootLocation> {
+    if (!cred.fileId) return { containerId: 'root', segments: syncRootSegments }
+    if (rootPromise === null) {
       const fileId = encodeURIComponent(cred.fileId)
-      containerPromise = (async () => {
+      rootPromise = (async (): Promise<RootLocation> => {
         const res = await authFetch(`${DRIVE_API}/files/${fileId}?fields=parents`, { method: 'GET', headers: auth })
         if (res.status === 404) {
           await res.arrayBuffer()
-          return 'root'
+          return fallbackRootLocation()
         }
         await ensureHttpOk(LABEL, res, 'GET')
         const json = (await res.json()) as { parents?: string[] }
-        return json.parents?.[0] ?? 'root'
+        const parent = json.parents?.[0]
+        if (typeof parent === 'string' && parent !== '') {
+          return { containerId: parent, segments: [syncFolderName] }
+        }
+        return fallbackRootLocation()
       })().catch((err: unknown) => {
-        containerPromise = null
+        rootPromise = null
         throw err
       })
     }
-    return containerPromise
+    return rootPromise
   }
 
   /** files.list：按 q 过滤并跟随 nextPageToken 取全量（防 token 重复循环与页数失控）。 */
@@ -124,8 +154,8 @@ export function createGDriveSyncStore(
   }
 
   /** 追踪目录路径，返回各层所有同名候选目录（并发建重复目录时可能 >1 个），按 id 升序确定性排列。 */
-  async function findFolders(segments: string[]): Promise<string[]> {
-    let parentIds = [await containerId()]
+  async function findFolders(containerId: string, segments: string[]): Promise<string[]> {
+    let parentIds = [containerId]
     for (const segment of segments) {
       const next: string[] = []
       for (const parentId of parentIds) {
@@ -151,8 +181,8 @@ export function createGDriveSyncStore(
     return best
   }
 
-  async function ensureFolderPath(segments: string[]): Promise<string> {
-    let parentId = await containerId()
+  async function ensureFolderPath(containerId: string, segments: string[]): Promise<string> {
+    let parentId = containerId
     for (const segment of segments) parentId = await ensureFolder(parentId, segment)
     return parentId
   }
@@ -186,8 +216,9 @@ export function createGDriveSyncStore(
   return {
     async get(key) {
       validateKey(key)
+      const root = await resolveRoot()
       const { dirs, name } = splitKey(key)
-      const folderIds = await findFolders([...rootSegments, ...dirs])
+      const folderIds = await findFolders(root.containerId, [...root.segments, ...dirs])
       if (folderIds.length === 0) return null
       const file = await findFile(folderIds, name)
       if (file === null) return null
@@ -204,7 +235,8 @@ export function createGDriveSyncStore(
     },
     async list(prefix) {
       validatePrefix(prefix)
-      const rootIds = await findFolders(rootSegments)
+      const root = await resolveRoot()
+      const rootIds = await findFolders(root.containerId, root.segments)
       if (rootIds.length === 0) return []
       const keys: string[] = []
       async function walk(folderId: string, relDir: string): Promise<void> {
@@ -224,16 +256,22 @@ export function createGDriveSyncStore(
     },
     async put(key, data) {
       validateKey(key)
+      const root = await resolveRoot()
       const { dirs, name } = splitKey(key)
-      const parentId = await ensureFolderPath([...rootSegments, ...dirs])
-      const existing = pickItem(await listFiles(fileQuery(name, parentId)))
-      const id = existing === null ? await createItem(name, FILE_MIME, parentId) : existing.id
+      const pathSegments = [...root.segments, ...dirs]
+      const canonicalParentId = await ensureFolderPath(root.containerId, pathSegments)
+      // 与 get 完全相同的跨重复目录候选集 + 全局最小 file id 选择：已有文件（即便只存在于非规范重复目录）
+      // 必须就地更新，不能另建到规范目录——否则 get 仍按更小 id 读到旧副本，违反 put→get。
+      const folderIds = await findFolders(root.containerId, pathSegments)
+      const existing = await findFile(folderIds, name)
+      const id = existing === null ? await createItem(name, FILE_MIME, canonicalParentId) : existing.id
       await uploadMedia(id, data)
     },
     async delete(key) {
       validateKey(key)
+      const root = await resolveRoot()
       const { dirs, name } = splitKey(key)
-      const folderIds = await findFolders([...rootSegments, ...dirs])
+      const folderIds = await findFolders(root.containerId, [...root.segments, ...dirs])
       if (folderIds.length === 0) return
       const doomed = new Set<string>()
       for (const parentId of folderIds) {

@@ -6,6 +6,16 @@ import type { CloudCred, CloudProxy, GDriveCred } from '../../src/cloud/backend'
 import { __resetOAuthCacheForTest } from '../../src/cloud/oauthRefresh'
 import { createGDriveSyncStore, createSyncStore, isVersionedSyncProvider, resolveSyncRoot } from '../../src/cloud/syncStore'
 import { runStoreContract } from './storeContract'
+import {
+  assertNoConditional,
+  bodyBytesOf,
+  bytesEqual,
+  headersOf,
+  jsonRes,
+  parseJsonBody,
+  textBytes,
+} from './helpers/cloudStoreTestUtils'
+import type { BaseFakeCall } from './helpers/cloudStoreTestUtils'
 
 const GDRIVE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const DRIVE_API = 'https://www.googleapis.com/drive/v3'
@@ -21,37 +31,7 @@ function defaultCred(over: Partial<GDriveCred> = {}): GDriveCred {
   return { backend: 'gdrive', accessToken: 'tok', ...over }
 }
 
-function textBytes(text: string): Uint8Array {
-  return new TextEncoder().encode(text)
-}
-
-function jsonRes(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
-}
-
-function headersOf(init?: RequestInit): Record<string, string> {
-  return { ...((init?.headers as Record<string, string> | undefined) ?? {}) }
-}
-
-function bodyBytesOf(init?: RequestInit): Uint8Array | null {
-  const body = init?.body
-  if (typeof body === 'string') return new TextEncoder().encode(body)
-  if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString())
-  if (body instanceof Uint8Array) return body.slice()
-  return null
-}
-
-interface FakeCall {
-  label: string
-  method: string
-  url: string
-  path: string
-  query: Record<string, string>
-  headers: Record<string, string>
-  body: Uint8Array | null
-  proxy: CloudProxy | undefined
-  json: unknown
-}
+type FakeCall = BaseFakeCall
 
 interface FakeNode {
   id: string
@@ -180,14 +160,7 @@ class FakeGDrive {
     const method = init?.method ?? 'GET'
     const headers = headersOf(init)
     const body = bodyBytesOf(init)
-    let json: unknown = null
-    if (body !== null && /json/i.test(headers['Content-Type'] ?? '')) {
-      try {
-        json = JSON.parse(new TextDecoder().decode(body))
-      } catch {
-        json = null
-      }
-    }
+    const json = parseJsonBody(headers, body)
     const call: FakeCall = {
       label,
       method,
@@ -325,21 +298,8 @@ class FakeGDrive {
   }
 }
 
-function assertNoConditional(call: FakeCall): void {
-  const conditional = Object.keys(call.headers).filter((name) => /^if-(match|none-match)$/i.test(name))
-  expect(conditional, `${call.method} ${call.url} 不得发送条件头`).toEqual([])
-}
-
 function callJson(call: FakeCall): Record<string, unknown> {
   return call.json as Record<string, unknown>
-}
-
-function bytesEqual(a: Uint8Array | null, b: Uint8Array): boolean {
-  if (a === null || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
 }
 
 function runGDriveContract(credOver: Partial<GDriveCred> = {}, fakeOpts: { pageSize?: number } = {}): void {
@@ -616,6 +576,25 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     expect(firstFile.id).toBeTruthy()
   })
 
+  it('O-09 文件仅在非规范重复目录：put 复用与 get 相同的跨目录 findFile 选择并更新旧文件，put 后 get 得新字节', async () => {
+    const { fake, store, root } = setup()
+    await store.put('seed/init.json', textBytes('init'))
+    const rootFolder = fake.foldersNamed(root, 'root')[0]!
+    const canonical = fake.addFolder('dup', rootFolder.id, 'aaa-dup')
+    const nonCanonical = fake.addFolder('dup', rootFolder.id, 'zzz-dup')
+    const oldFile = fake.addFile('key.json', FILE_MIME, nonCanonical.id, textBytes('old'))
+    // oldFile id 小于随后新建文件的 id：若 put 新建到规范目录，get 按全局最小 id 仍会读到旧副本
+    await store.put('dup/key.json', textBytes('new'))
+    expect(fake.filesNamed('key.json', canonical.id)).toHaveLength(0)
+    const updated = fake.filesNamed('key.json', nonCanonical.id)
+    expect(updated).toHaveLength(1)
+    expect(updated[0]!.id).toBe(oldFile.id)
+    expect(bytesEqual(updated[0]!.content, textBytes('new'))).toBe(true)
+    expect(bytesEqual(await store.get('dup/key.json'), textBytes('new'))).toBe(true)
+    // put 未新建文件：仅一次 PATCH upload（无 POST 创建文件）
+    expect(fake.calls.filter((call) => call.method === 'POST' && callJson(call).name === 'key.json')).toHaveLength(0)
+  })
+
   it('O-09 候选列表异常条目容错：缺 id/空 id 跳过、重复目录 id 去重、新建后列表仍空回落本次创建 id', async () => {
     // 1) 重复目录列表含缺 id / 空 id / 重复 id：过滤去重后按最小 id 选目录
     const fake = new FakeGDrive()
@@ -667,7 +646,7 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     fake2.install()
     const store2 = createGDriveSyncStore(defaultCred())
     await store2.put('newdir/f.json', textBytes('f'))
-    expect(newdirQueries).toBe(2)
+    expect(newdirQueries).toBe(3) // ensureFolder 前查/后查 + put 跨候选 findFolders 各一次
     const syncFolder = fake2.foldersNamed('totp-backup.totpbackup.sync', 'root')[0]!
     const newdirFolder = fake2.foldersNamed('newdir', syncFolder.id)[0]!
     expect(fake2.filesNamed('f.json', newdirFolder.id)).toHaveLength(1)
@@ -752,24 +731,61 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
       ),
     ).toBe(false)
 
-    // fileId 指向已删文件（404）→ 回落 root
+    // fileId 指向已删文件（404）+ 平铺 objectPath：无目录段可依据 → 抛明确错误，不静默迁 root 造成命名空间分裂
     const credGone = defaultCred({ fileId: 'gone-id', objectPath: 'gone-target.totpbackup' })
     const storeGone = createGDriveSyncStore(credGone)
-    await storeGone.put('k.json', textBytes('G'))
-    expect(fake.foldersNamed('gone-target.totpbackup.sync', 'root')).toHaveLength(1)
-    expect(await storeGone.list('')).toEqual(['k.json'])
+    await expect(storeGone.put('k.json', textBytes('G'))).rejects.toThrow('无法确定同步根目录位置')
+    await expect(storeGone.list('')).rejects.toThrow('无法确定同步根目录位置')
+    expect(fake.foldersNamed('gone-target.totpbackup.sync', 'root')).toHaveLength(0)
 
-    // fileId 元数据响应缺 parents 字段 → 回落 root
+    // fileId 元数据响应缺 parents 字段 + 平铺 objectPath：同样保守抛错，不迁 root
     fake.addFile('primary2.totpbackup', FILE_MIME, 'root', textBytes('p2'), 'legacy2')
     fake.override = (call) => {
       if (call.method === 'GET' && call.path === '/drive/v3/files/legacy2') return jsonRes({})
       return null
     }
     const storeNoParents = createGDriveSyncStore(defaultCred({ fileId: 'legacy2', objectPath: 'noparents.totpbackup' }))
-    await storeNoParents.put('k.json', textBytes('N'))
-    expect(fake.foldersNamed('noparents.totpbackup.sync', 'root')).toHaveLength(1)
-    expect(await storeNoParents.list('')).toEqual(['k.json'])
+    await expect(storeNoParents.put('k.json', textBytes('N'))).rejects.toThrow('无法确定同步根目录位置')
+    expect(fake.foldersNamed('noparents.totpbackup.sync', 'root')).toHaveLength(0)
     fake.override = null
+
+    // 多级 objectPath + fileId 404：按路径从 root 解析完整 syncRoot 各段（与无 fileId 的路径布局一致）
+    const storeGoneNested = createGDriveSyncStore(
+      defaultCred({ fileId: 'gone-id', objectPath: 'nested/dir/gone.totpbackup' }),
+    )
+    await storeGoneNested.put('k.json', textBytes('N'))
+    const goneNested = fake.foldersNamed('nested', 'root')[0]!
+    const goneDir = fake.foldersNamed('dir', goneNested.id)[0]!
+    const goneSync = fake.foldersNamed('gone.totpbackup.sync', goneDir.id)[0]!
+    expect(goneSync).toBeDefined()
+    expect(await storeGoneNested.list('')).toEqual(['k.json'])
+  })
+
+  it('O-05 多级 objectPath + fileId：fileId 父目录代表 objectPath 父级，只在其中建 basename.sync（不重复嵌套目录段）', async () => {
+    const fake = new FakeGDrive()
+    fake.install()
+    const leveled = fake.addFolder('nested', 'root')
+    const container = fake.addFolder('dir', leveled.id, 'pid-multi')
+    const primary = fake.addFile('target.totpbackup', FILE_MIME, container.id, textBytes('legacy'), 'fid-multi')
+    const cred = defaultCred({ fileId: 'fid-multi', objectPath: 'nested/dir/target.totpbackup' })
+    const store = createGDriveSyncStore(cred)
+    await store.put('refs/dev-a.json', textBytes('A'))
+
+    // 父目录 dir 已代表 objectPath 的父级：只在其中建 target.totpbackup.sync，不再重复嵌套 nested/dir
+    const syncFolder = fake.foldersNamed('target.totpbackup.sync', container.id)[0]!
+    expect(syncFolder).toBeDefined()
+    expect(fake.foldersNamed('nested', container.id)).toHaveLength(0)
+    expect(fake.foldersNamed('nested', 'root')).toHaveLength(1)
+    expect(fake.foldersNamed('target.totpbackup.sync', 'root')).toHaveLength(0)
+    const refs = fake.foldersNamed('refs', syncFolder.id)[0]!
+    expect(fake.filesNamed('dev-a.json', refs.id)).toHaveLength(1)
+    expect(await store.list('')).toEqual(['refs/dev-a.json'])
+    expect(bytesEqual(await store.get('refs/dev-a.json'), textBytes('A'))).toBe(true)
+    expect(bytesEqual(primary.content, textBytes('legacy'))).toBe(true)
+    // fileId 父目录只解析一次（缓存）：后续 list/get 不再查询 fileId 元数据
+    fake.calls = []
+    expect(await store.list('')).toEqual(['refs/dev-a.json'])
+    expect(fake.calls.some((call) => call.path === '/drive/v3/files/fid-multi')).toBe(false)
   })
 
   it('O-09 多页 nextPageToken 完整跟随：跨根目录与子目录分页；pageToken URL 编码透传', async () => {
@@ -1092,8 +1108,8 @@ describe('Google Drive SyncStore OAuth 刷新回归与错误语义（O-12）', (
     expect(tokenCalls[0]!.method).toBe('POST')
     expect(tokenCalls[0]!.headers['Content-Type']).toBe('application/x-www-form-urlencoded')
     const tokenBody = tokenCalls[0]!.body
-      expect(tokenBody).not.toBeNull()
-      const form = new URLSearchParams(new TextDecoder().decode(tokenBody!))
+    expect(tokenBody).not.toBeNull()
+    const form = new URLSearchParams(new TextDecoder().decode(tokenBody!))
     expect(form.get('grant_type')).toBe('refresh_token')
     expect(form.get('client_id')).toBe('cid-1')
     expect(form.get('client_secret')).toBe('sec-1')

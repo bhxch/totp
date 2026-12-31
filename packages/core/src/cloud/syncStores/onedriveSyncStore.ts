@@ -24,9 +24,13 @@ function couldMatch(dirKey: string, prefix: string): boolean {
   return prefix.startsWith(`${dirKey}/`) || `${dirKey}/`.startsWith(prefix)
 }
 
-export function createOneDriveSyncStore(cred: OneDriveCred): SyncStore {
+export function createOneDriveSyncStore(
+  cred: OneDriveCred,
+  opts: { onCredChange?: (cred: OneDriveCred) => void } = {},
+): SyncStore {
   const syncRoot = resolveSyncRoot(cred)
-  const { auth, authFetch } = createAuthFetch(cred, LABEL)
+  // opts.onCredChange 与 GDrive 对齐：OAuth 刷新响应含轮转 refresh_token 时经此上抛新凭据供宿主回存。
+  const { auth, authFetch } = createAuthFetch(cred, LABEL, opts)
 
   const contentUrl = (path: string): string => `${GRAPH}/me/drive/root:/${encodeDrivePath(path)}:/content`
   const itemUrl = (path: string): string => `${GRAPH}/me/drive/root:/${encodeDrivePath(path)}:`

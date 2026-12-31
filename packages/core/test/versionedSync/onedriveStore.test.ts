@@ -1,11 +1,21 @@
 // packages/core/test/versionedSync/onedriveStore.test.ts
 // Task 11：OneDrive（Microsoft Graph）SyncStore 适配器契约（O-01..O-05/O-10/O-12/O-13）与 fake HTTP 行为测试。
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CloudHttpError, __resetCloudFetchForTest, isAuthError, setCloudFetch } from '../../src/cloud/backend'
 import type { CloudCred, CloudProxy, OneDriveCred } from '../../src/cloud/backend'
 import { __resetOAuthCacheForTest } from '../../src/cloud/oauthRefresh'
 import { createOneDriveSyncStore, createSyncStore, isVersionedSyncProvider, resolveSyncRoot } from '../../src/cloud/syncStore'
 import { runStoreContract } from './storeContract'
+import {
+  assertNoConditional,
+  bodyBytesOf,
+  bytesEqual,
+  headersOf,
+  jsonRes,
+  parseJsonBody,
+  textBytes,
+} from './helpers/cloudStoreTestUtils'
+import type { BaseFakeCall } from './helpers/cloudStoreTestUtils'
 
 const GRAPH = 'https://graph.microsoft.com/v1.0'
 const ONEDRIVE_TOKEN_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/token'
@@ -18,36 +28,7 @@ function defaultCred(over: Partial<OneDriveCred> = {}): OneDriveCred {
   return { backend: 'onedrive', accessToken: 'tok', ...over }
 }
 
-function textBytes(text: string): Uint8Array {
-  return new TextEncoder().encode(text)
-}
-
-function jsonRes(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
-}
-
-function headersOf(init?: RequestInit): Record<string, string> {
-  return { ...((init?.headers as Record<string, string> | undefined) ?? {}) }
-}
-
-function bodyBytesOf(init?: RequestInit): Uint8Array | null {
-  const body = init?.body
-  if (typeof body === 'string') return new TextEncoder().encode(body)
-  if (body instanceof URLSearchParams) return new TextEncoder().encode(body.toString())
-  if (body instanceof Uint8Array) return body.slice()
-  return null
-}
-
-interface FakeCall {
-  label: string
-  method: string
-  url: string
-  path: string
-  query: Record<string, string>
-  headers: Record<string, string>
-  body: Uint8Array | null
-  proxy: CloudProxy | undefined
-  json: unknown
+interface FakeCall extends BaseFakeCall {
   graph: GraphTarget | null
 }
 
@@ -189,14 +170,7 @@ class FakeOneDrive {
     const method = init?.method ?? 'GET'
     const headers = headersOf(init)
     const body = bodyBytesOf(init)
-    let json: unknown = null
-    if (body !== null && /json/i.test(headers['Content-Type'] ?? '')) {
-      try {
-        json = JSON.parse(new TextDecoder().decode(body))
-      } catch {
-        json = null
-      }
-    }
+    const json = parseJsonBody(headers, body)
     const call: FakeCall = {
       label,
       method,
@@ -308,19 +282,6 @@ class FakeOneDrive {
     parent.children.delete(name)
     return new Response(null, { status: 204 })
   }
-}
-
-function assertNoConditional(call: FakeCall): void {
-  const conditional = Object.keys(call.headers).filter((name) => /^if-(match|none-match)$/i.test(name))
-  expect(conditional, `${call.method} ${call.url} 不得发送条件头`).toEqual([])
-}
-
-function bytesEqual(a: Uint8Array | null, b: Uint8Array): boolean {
-  if (a === null || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false
-  }
-  return true
 }
 
 function isUnderOrPrefixOfRoot(segments: string[], rootSegments: string[]): boolean {
@@ -491,13 +452,14 @@ describe('OneDrive SyncStore 路径映射与协议行为（O-05/O-10）', () => 
     expect(bytesEqual(await store.get('deep/a/b/c.rev'), v1)).toBe(true)
   })
 
-  it('O-10 路径逐段编码：空格/中文/+/%/#/?/单引号 往返正确，URL 编码不破坏段边界', async () => {
+  it('O-10 路径逐段编码：允许的特殊字符（空格/中文/+/%/#/&/单引号）往返正确，URL 编码不破坏段边界', async () => {
+    // OneDrive 文件名不允许 " * : < > ? / \ |（/ 为路径分隔符），此处只用服务端允许的特殊字符。
     const { fake, store, root } = setup()
     const keys = [
       '中文/标签 名称.json',
       'pct/%2F+plus.json',
       "it's/a'b.json",
-      'hash/#q?.json',
+      'hash/#q&x.json',
     ]
     const bodies = keys.map((_, i) => textBytes(`body-${i}`))
     for (let i = 0; i < keys.length; i++) await store.put(keys[i]!, bodies[i]!)
@@ -507,17 +469,17 @@ describe('OneDrive SyncStore 路径映射与协议行为（O-05/O-10）', () => 
     expect(await store.list('')).toEqual([...keys].sort())
     expect(await store.list('中文/')).toEqual(['中文/标签 名称.json'])
     expect(await store.list('pct/')).toEqual(['pct/%2F+plus.json'])
-    expect(await store.list('hash/')).toEqual(['hash/#q?.json'])
+    expect(await store.list('hash/')).toEqual(['hash/#q&x.json'])
 
     const putUrls = fake.calls.filter((call) => call.method === 'PUT').map((call) => call.url)
     expect(putUrls).toContain(
       `${GRAPH}/me/drive/root:/${root}/%E4%B8%AD%E6%96%87/%E6%A0%87%E7%AD%BE%20%E5%90%8D%E7%A7%B0.json:/content`,
     )
     expect(putUrls).toContain(`${GRAPH}/me/drive/root:/${root}/pct/%252F%2Bplus.json:/content`)
-    expect(putUrls).toContain(`${GRAPH}/me/drive/root:/${root}/hash/%23q%3F.json:/content`)
+    expect(putUrls).toContain(`${GRAPH}/me/drive/root:/${root}/hash/%23q%26x.json:/content`)
     // fake 解码后的段保持原样（%2F 未被当成路径分隔符）
     expect(fake.nodeAt(`${root}/pct/%2F+plus.json`)).not.toBeNull()
-    expect(fake.nodeAt(`${root}/hash/#q?.json`)).not.toBeNull()
+    expect(fake.nodeAt(`${root}/hash/#q&x.json`)).not.toBeNull()
   })
 
   it('O-05 objectPath 派生 syncRoot 路径；尾斜杠归一；不同源隔离；旧单对象与其他目录不被触碰', async () => {
@@ -884,6 +846,47 @@ describe('OneDrive SyncStore 错误语义、代理与 OAuth 回归（O-12）', (
       fake.calls = []
       expect(await store.list('')).toEqual([])
       expect(fake.calls.every((call) => call.headers.Authorization === 'Bearer ms-newtok')).toBe(true)
+    })
+
+    it('刷新响应含轮转 refresh_token → 经 opts.onCredChange 上抛合并凭据；未传回调时安全丢弃', async () => {
+      const fake = new FakeOneDrive()
+      fake.tokenJson = { access_token: 'ms-newtok', refresh_token: 'rtok-2', expires_in: 3600 }
+      let apiCalls = 0
+      fake.override = (call) => {
+        if (call.label === 'OneDrive') {
+          apiCalls++
+          if (apiCalls === 1) return new Response('unauthorized', { status: 401 })
+        }
+        return null
+      }
+      fake.install()
+      const onCredChange = vi.fn()
+      const store = createOneDriveSyncStore(defaultCred({ accessToken: 'stale', oauth: OAUTH }), { onCredChange })
+      expect(await store.get('missing.json')).toBeNull()
+      expect(onCredChange).toHaveBeenCalledOnce()
+      expect(onCredChange).toHaveBeenCalledWith({
+        backend: 'onedrive',
+        accessToken: 'stale',
+        oauth: { clientId: 'cid-1', clientSecret: 'sec-1', refreshToken: 'rtok-2' },
+      })
+      expect(JSON.stringify(onCredChange.mock.calls[0]![0])).not.toContain('rtok-1')
+
+      // 未提供 onCredChange：刷新照常成功，轮转字段安全丢弃（不抛错）
+      __resetOAuthCacheForTest()
+      const bareFake = new FakeOneDrive()
+      bareFake.tokenJson = { access_token: 'ms-bare', refresh_token: 'rtok-3', expires_in: 3600 }
+      let bareCalls = 0
+      bareFake.override = (call) => {
+        if (call.label === 'OneDrive') {
+          bareCalls++
+          if (bareCalls === 1) return new Response('unauthorized', { status: 401 })
+        }
+        return null
+      }
+      bareFake.install()
+      const bare = createOneDriveSyncStore(defaultCred({ accessToken: 'stale', oauth: OAUTH }))
+      expect(await bare.get('missing.json')).toBeNull()
+      expect(bareFake.calls.filter((call) => call.label === 'oauth')).toHaveLength(1)
     })
 
     it('重试仍 401 → CloudHttpError 401（API 两次/token 一次）；无 oauth → 401 直接抛', async () => {
