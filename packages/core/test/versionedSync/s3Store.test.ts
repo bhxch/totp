@@ -350,6 +350,48 @@ describe('S3 SyncStore 路径映射与协议行为（O-05/O-08）', () => {
     for (const call of fake.calls) assertSignedShape(call, cred)
   })
 
+  it('校验 key/prefix：拒绝空值/空段/前后斜杠/相对段/反斜杠且不发任何请求，旧单对象未改', async () => {
+    const { fake, store } = makeSetup({ objectPath: 'dir/target.totpbackup' })
+    const legacy = textBytes('legacy-single-object')
+    fake.objects.set('dir/target.totpbackup', legacy)
+    fake.calls = []
+    const badKeys = ['', '/a', 'a/', 'a//b', 'a/./b', 'a/../b', '.', '..', 'a\\b', '../target.totpbackup']
+    for (const key of badKeys) {
+      await expect(store.get(key), `get ${key}`).rejects.toThrow('无效的同步 key')
+      await expect(store.put(key, textBytes('x')), `put ${key}`).rejects.toThrow('无效的同步 key')
+      await expect(store.delete(key), `delete ${key}`).rejects.toThrow('无效的同步 key')
+    }
+    const badPrefixes = ['/refs/', 'refs//', 'refs/./x', 'refs/../x', 'a\\b', '.', '..', '/', 'a//', '../']
+    for (const prefix of badPrefixes) {
+      await expect(store.list(prefix), `list ${prefix}`).rejects.toThrow('无效的同步前缀')
+    }
+    expect(fake.calls).toEqual([])
+    expect(fake.objects.get('dir/target.totpbackup')).toEqual(legacy)
+
+    // 合法边界：空 prefix、单尾斜杠前缀、含 '..' 字符（非相对段）的 key
+    expect(await store.list('')).toEqual([])
+    await store.put('a..b/rev..1.rev', textBytes('ok'))
+    expect(await store.list('a..b/')).toEqual(['a..b/rev..1.rev'])
+    expect(await store.list('a..b')).toEqual(['a..b/rev..1.rev'])
+    expect(fake.objects.get('dir/target.totpbackup')).toEqual(legacy)
+  })
+
+  it('O-08 list 跨页重复 key 去重', async () => {
+    const { fake, store, root } = makeSetup()
+    const pages = [
+      `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next&amp;1</NextContinuationToken><Contents><Key>${root}/refs/a.json</Key></Contents></ListBucketResult>`,
+      `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>${root}/refs/a.json</Key></Contents><Contents><Key>${root}/refs/b.json</Key></Contents></ListBucketResult>`,
+    ]
+    fake.override = (call) => {
+      if (call.method === 'GET' && call.query['list-type'] === '2') {
+        return new Response(pages[call.query['continuation-token'] === undefined ? 0 : 1]!, { status: 200 })
+      }
+      return null
+    }
+    expect(await store.list('refs/')).toEqual(['refs/a.json', 'refs/b.json'])
+    expect(fake.calls).toHaveLength(2)
+  })
+
   it('O-05 objectPath 派生 syncRoot、旧单对象并存、不同源隔离、尾斜杠归一、forcePathStyle', async () => {
     const { fake, store, root } = makeSetup({ objectPath: 'dir/target.totpbackup' })
     const legacy = textBytes('legacy-single-object')

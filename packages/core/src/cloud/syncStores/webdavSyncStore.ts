@@ -7,29 +7,9 @@ import { encodeBasicAuth } from '../basicAuth'
 import type { SyncStore } from '../../sync/versioned/types'
 import { resolveSyncRoot } from '../syncStore'
 import { decodeXmlText } from './xml'
+import { validateKey, validatePrefix } from './pathValidation'
 
 const LABEL = 'WebDAV'
-const KEY_ERROR = '无效的同步 key'
-const PREFIX_ERROR = '无效的同步前缀'
-
-/** 校验逻辑 key/前缀：拒绝空值、空段、前后斜杠、`.`/`..` 段与反斜杠，防路径穿越与碰撞。
- *  前缀允许单个尾斜杠（`refs/` 是合法前缀边界，如 REF_PREFIX）。 */
-function validateSegments(value: string, label: string, allowTrailingSlash: boolean): void {
-  const body = allowTrailingSlash && value.endsWith('/') ? value.slice(0, -1) : value
-  if (body === '' || value.includes('\\') || value.startsWith('/')) throw new Error(label)
-  for (const segment of body.split('/')) {
-    if (segment === '' || segment === '.' || segment === '..') throw new Error(label)
-  }
-}
-
-function validateKey(key: string): void {
-  validateSegments(key, KEY_ERROR, false)
-}
-
-function validatePrefix(prefix: string): void {
-  if (prefix === '') return
-  validateSegments(prefix, PREFIX_ERROR, true)
-}
 
 function safeDecode(segment: string): string {
   try {

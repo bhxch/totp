@@ -7,6 +7,7 @@ import { createS3Signer } from '../s3'
 import { resolveSyncRoot } from '../syncStore'
 import type { SyncStore } from '../../sync/versioned/types'
 import { decodeXmlText } from './xml'
+import { validateKey, validatePrefix } from './pathValidation'
 
 const LABEL = 'S3'
 /** ListObjectsV2 单页最多 1000 键；上限 100 页（10 万键）防服务端异常无限续页。 */
@@ -31,6 +32,7 @@ export function createS3SyncStore(cred: S3Cred): SyncStore {
   const urlOf = (key: string): string => signer.urlOf(`${syncRoot}/${key}`)
 
   async function get(key: string): Promise<Uint8Array | null> {
+    validateKey(key)
     const url = urlOf(key)
     const res = await cloudFetch(
       LABEL,
@@ -47,6 +49,7 @@ export function createS3SyncStore(cred: S3Cred): SyncStore {
   }
 
   async function list(prefix: string): Promise<string[]> {
+    validatePrefix(prefix)
     const listPrefix = `${rootSlash}${prefix}`
     const keys: string[] = []
     const seenTokens = new Set<string>()
@@ -79,13 +82,14 @@ export function createS3SyncStore(cred: S3Cred): SyncStore {
       seenTokens.add(next)
       token = next
     }
-    return keys.sort()
+    return [...new Set(keys)].sort()
   }
 
   return {
     list,
     get,
     async put(key, data) {
+      validateKey(key)
       const url = urlOf(key)
       const bytes = new Uint8Array(data)
       const res = await cloudFetch(
@@ -98,6 +102,7 @@ export function createS3SyncStore(cred: S3Cred): SyncStore {
       await res.arrayBuffer()
     },
     async delete(key) {
+      validateKey(key)
       const url = urlOf(key)
       const res = await cloudFetch(
         LABEL,
