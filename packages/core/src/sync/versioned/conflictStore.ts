@@ -6,7 +6,7 @@
  *  - 损坏/换 DEK/形态不符 → 回落空列表（不抛错阻断同步，下轮同步重建）；
  *  - 逐条校验：单条坏记录逐条丢弃，不报废整份账本；
  *  - 上限：未裁决记录全量保留，已裁决保留最新 VERSIONED_CONFLICTS_RESOLVED_MAX（100）条；
- *    输出按 (sourceId, record.id, canonicalJson) 确定性排序，同一集合不同输入顺序落盘一致。 */
+ *    输出按 (sourceId, record.id) 确定性排序，同一集合不同输入顺序落盘一致。 */
 import type { Seal } from '../../cloud/syncState'
 import type { StorageAdapter } from '../../storage/adapter'
 import { compareStamp } from './stamps'

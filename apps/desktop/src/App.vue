@@ -119,6 +119,8 @@ const shell = createDesktopShell({
   runLegacyMigrations,
   approvalQueue,
   mcpDeps,
+  // Critical 1：store onMounted 就绪后懒绑定 v2 冲突解决器（setup 期 getStore() 仍为 null）
+  onStoreReady: () => cloudSync.ensureVersionedConflictResolver(),
 })
 onMounted(() => { void shell.init() })
 onScopeDispose(() => shell.dispose())

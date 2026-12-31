@@ -1,4 +1,4 @@
-import { SECRET_BAG_KEY } from '@totp/core'
+import { SECRET_BAG_KEY, VERSIONED_CONFLICTS_KEY } from '@totp/core'
 import { ref } from 'vue'
 import { createVueStore, type VueStore } from '@totp/ui'
 import { createDekSession } from './dekSession'
@@ -52,8 +52,15 @@ export function createExtensionStore(
       ext?.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local') return
         // secretBag（审查 I7）：另一上下文（popup/options）写保管区 → 本上下文重读前进内存视图，
-        // 否则两个 options 页并发写保管区可丢失先写者数据（键名取 core SECRET_BAG_KEY 常量防漂移）
-        cb({ vault: !!changes['vault'], settings: !!changes['settings'], secretBag: !!changes[SECRET_BAG_KEY] })
+        // 否则两个 options 页并发写保管区可丢失先写者数据（键名取 core SECRET_BAG_KEY 常量防漂移）；
+        // versionedConflicts（Minor 5）：v2 冲突账本键或 vault 变更（另一上下文裁决先写 vault 再
+        // 落账本）→ 重载 v2 冲突镜像，多上下文列表/计数刷新（键名取 core 常量防漂移）
+        cb({
+          vault: !!changes['vault'],
+          settings: !!changes['settings'],
+          secretBag: !!changes[SECRET_BAG_KEY],
+          versionedConflicts: !!changes[VERSIONED_CONFLICTS_KEY] || !!changes['vault'],
+        })
       }),
     onCommitted: () => {
       scheduleSyncPush(s)

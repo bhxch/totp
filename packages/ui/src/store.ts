@@ -19,7 +19,7 @@ import { createSecretBagStore } from './store/secretBagStore'
 export function createVueStore(
   adapter: StorageAdapter,
   opts: {
-    registerSync?: (cb: (payload: { vault?: boolean; settings?: boolean; secretBag?: boolean }) => void) => void
+    registerSync?: (cb: (payload: { vault?: boolean; settings?: boolean; secretBag?: boolean; versionedConflicts?: boolean }) => void) => void
     /** 队列内写操作（commit/commitSettings/enable/disable/changePassphrase 等 op）成功后的统一回调：
      *  extension 场景用于触发浏览器同步推送调度，保证所有写路径无遗漏（desktop 不传则零行为） */
     onCommitted?: () => void
@@ -390,6 +390,9 @@ export function createVueStore(
       if (payload.secretBag && Date.now() - lastSelfWrite.bag >= suppressMs) {
         void bagStore.reloadFromDisk().catch(() => {})
       }
+      // v2 冲突镜像远端变更（Minor 5：另一上下文裁决/镜像后刷新本上下文计数与列表；vault 键变更
+      // 也随 payload.versionedConflicts 透传——解决器先写 vault 再落账本，两者任一到达均重载）
+      if (payload.versionedConflicts) void conflicts.reloadVersioned()
     })
   }
 
@@ -448,6 +451,8 @@ export function createVueStore(
     resolveMergeConflictOp: conflicts.resolve,
     /** v2 字段级冲突镜像写入（runner onVersionedConflicts 桥：按 sourceId 整体替换 open 记录） */
     addVersionedConflictsOp: conflicts.addVersioned,
+    /** v2 冲突镜像回收（宿主 runner 按当前活跃 v2 primary 清理旧源幽灵条目；null=清空全部） */
+    pruneVersionedConflictsOp: conflicts.pruneVersioned,
     /** v2 字段级冲突裁决（CloudCard VersionedConflictList 消费）：经宿主注入解决器持久化 state/vault */
     resolveVersionedConflictOp: conflicts.resolveVersioned,
     /** 注册 v2 冲突解决器（宿主 runner 工厂装配时注入；传 null 注销） */

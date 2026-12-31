@@ -121,6 +121,7 @@ function makeStore(over: Partial<Record<string, unknown>> = {}): Parameters<type
     replaceAllOp: vi.fn(async () => {}),
     addMergeConflictsOp: vi.fn(async () => {}),
     addVersionedConflictsOp: vi.fn(async () => {}),
+    pruneVersionedConflictsOp: vi.fn(async () => {}),
     resolveVersionedConflictOp: vi.fn(async () => {}),
     setVersionedConflictResolver: vi.fn(),
     saveSourceCredOp: vi.fn(async () => {}),
@@ -467,19 +468,22 @@ describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调
     expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
   })
 
-  it('版本化冲突账本接线（Task 15）：镜像桥 addVersionedConflictsOp、versionedConflictCount 独立计数、注册解决器', async () => {
+  it('版本化冲突账本接线（Task 15）：镜像桥 add/prune、versionedConflictCount 独立计数、注册解决器', async () => {
     const addVersionedConflictsOp = vi.fn(async () => {})
+    const pruneVersionedConflictsOp = vi.fn(async () => {})
     const setVersionedConflictResolver = vi.fn()
     const store = makeStore({
       conflictCount: { value: 1 },
       versionedConflictCount: { value: 2 },
       addVersionedConflictsOp,
+      pruneVersionedConflictsOp,
       setVersionedConflictResolver,
     })
     createExtensionCloudRunner({ store, t })
     expect(setVersionedConflictResolver).toHaveBeenCalledWith(expect.any(Function))
     const recs = [{ id: 'c1' }] as never
     expect(() => deps().onVersionedConflicts!(recs as never, 'webdav')).not.toThrow()
+    expect(pruneVersionedConflictsOp).toHaveBeenCalledWith('webdav') // 按活跃源回收其它源幽灵条目
     expect(addVersionedConflictsOp).toHaveBeenCalledWith('webdav', recs)
     // legacy 与 v2 分源计数：legacy conflictCount 不被 versionedConflictCount 污染
     expect(deps().conflictCount!()).toBe(1)
@@ -487,6 +491,12 @@ describe('版本化同步装配（Task 14：租约/状态/SyncStore/冲突回调
     // 注册的解决器：源不存在（adapter 无 backupSources）→ 抛「版本化冲突不存在」
     const resolver = setVersionedConflictResolver.mock.calls[0]![0] as (id: string, pick: 0 | 1, sourceId: string) => Promise<void>
     await expect(resolver('c1', 0, 'webdav')).rejects.toThrow('版本化冲突不存在')
+    // 锁定态统一中文错误「库已锁定」（Minor 6）
+    const lockedResolver = vi.fn()
+    const lockedStore = makeStore({ locked: { value: true }, setVersionedConflictResolver: lockedResolver })
+    createExtensionCloudRunner({ store: lockedStore, t })
+    const lockedFn = lockedResolver.mock.calls[0]![0] as (id: string, pick: 0 | 1, sourceId: string) => Promise<void>
+    await expect(lockedFn('c1', 0, 'webdav')).rejects.toThrow('库已锁定')
     // 镜像入库失败仅告警不扩散（fire-and-forget）
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {

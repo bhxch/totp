@@ -1,12 +1,13 @@
 // packages/ui/test/versionedConflicts.test.ts
-// Task 15：v2 冲突账本（store/conflictLedger 扩展）+ 宿主 runner 镜像/解决器（真实 VueStore 加密落盘）
-// + CloudCard/SyncPage 合计计数与双列表渲染（legacy + v2 不双计）。
+// Task 15：v2 冲突账本（store/conflictLedger 扩展）+ 宿主 runner 镜像/解决器（真实 VueStore）
+// + CloudCard/SyncPage 合计计数与双列表渲染（legacy + v2 不双计）+ 评审修复回归
+// （懒绑定/幽灵回收/并发裁决/两段持久化失败回滚/多上下文重载）。
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { computed, ref } from 'vue'
 import {
-  VERSIONED_CONFLICTS_KEY, MemorySyncLease, createMemoryStorage, isDirty, loadVersionedSyncState,
-  saveSources,
+  VAULT_KEY, VERSIONED_CONFLICTS_KEY, VERSIONED_SYNC_STATE_KEY, createMemoryStorage, isDirty,
+  loadVersionedSyncState, saveSources,
   type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type EntryConflict,
   type OtpEntry, type SyncLease, type SyncStore, type VersionedConflictEntry, type Vault,
 } from '@totp/core'
@@ -100,34 +101,117 @@ describe('store v2 冲突账本（conflictLedger 扩展）', () => {
     await expect(s.resolveVersionedConflictOp('c-open', 0)).rejects.toThrow('版本化冲突解决器未注册')
   })
 
-  it('resolveVersionedConflictOp：注入解决器收 (id,pick,sourceId)，成功移除镜像条目并落盘，失败保留条目', async () => {
+  it('resolveVersionedConflictOp：按 sourceId+id 精确定位；注入解决器收 (id,pick,sourceId)，成功移除并落盘，失败保留', async () => {
     const counts: number[] = []
     const { s } = await unlockedStore({ onConflictCountChanged: (n) => counts.push(n) })
     await s.addMergeConflictsOp([legacyConflict('e1')])
     await s.addVersionedConflictsOp('s1', [vRecord('c1'), vRecord('c2')])
-    // 同冲突 id 不同源：仅移除被裁决策源对应条目
+    // 同冲突 id 不同源：带 sourceId 定位只移除该源条目（Minor 1）
     await s.addVersionedConflictsOp('s2', [vRecord('c1')])
     const resolver = vi.fn(async () => {})
     s.setVersionedConflictResolver(resolver)
-    await s.resolveVersionedConflictOp('c1', 1)
-    expect(resolver).toHaveBeenCalledWith('c1', 1, 's1')
-    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s1:c2', 's2:c1'])
+    await s.resolveVersionedConflictOp('c1', 1, 's2')
+    expect(resolver).toHaveBeenCalledWith('c1', 1, 's2')
+    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s1:c1', 's1:c2'])
     expect(s.versionedConflictCount.value).toBe(2)
     expect(counts).toEqual([3]) // legacy 1 + v2 open 2（裁决后合计，与 runner onConflicts 同口径）
     // 落盘同步：解锁重载仍无被裁决条目
     s.lock()
     await s.unlock(PW)
-    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s1:c2', 's2:c1'])
-    // 解决器失败：条目保留可重试
+    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s1:c1', 's1:c2'])
+    // 解决器失败（非「不存在」）：条目保留可重试
     const failing = vi.fn(async () => {
       throw new Error('boom')
     })
     s.setVersionedConflictResolver(failing)
     await expect(s.resolveVersionedConflictOp('c2', 0)).rejects.toThrow('boom')
     expect(s.versionedConflicts.value.some((e) => e.record.id === 'c2')).toBe(true)
+    // 解决器报「版本化冲突不存在」：幽灵条目丢弃（Important 1）并照常上抛
+    const ghostResolver = vi.fn(async () => {
+      throw new Error('版本化冲突不存在')
+    })
+    s.setVersionedConflictResolver(ghostResolver)
+    await expect(s.resolveVersionedConflictOp('c2', 0)).rejects.toThrow('版本化冲突不存在')
+    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s1:c1'])
+    expect(s.versionedConflictCount.value).toBe(1)
     // 注销解决器
     s.setVersionedConflictResolver(null)
-    await expect(s.resolveVersionedConflictOp('c2', 0)).rejects.toThrow('版本化冲突解决器未注册')
+    await expect(s.resolveVersionedConflictOp('c1', 0)).rejects.toThrow('版本化冲突解决器未注册')
+  })
+
+  it('pruneVersionedConflictsOp 只保留活跃源（null 清空全部）；无变化不写盘；落盘失败回滚内存', async () => {
+    const { adapter, s } = await unlockedStore()
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    await s.addVersionedConflictsOp('s2', [vRecord('c2')])
+    await s.pruneVersionedConflictsOp('s2')
+    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s2:c2'])
+    // 无变化（仅保留 s2 仍全为 s2）跳过写盘（不触发 adapter.set）
+    const setSpy = vi.spyOn(adapter, 'set')
+    await s.pruneVersionedConflictsOp('s2')
+    expect(setSpy).not.toHaveBeenCalled()
+    setSpy.mockRestore()
+    // 落盘失败 → 回滚内存（与盘一致），下次重试
+    const origSet = adapter.set.bind(adapter)
+    adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_CONFLICTS_KEY) throw new Error('disk full')
+      return origSet(key, val)
+    })
+    await expect(s.pruneVersionedConflictsOp(null)).rejects.toThrow('disk full')
+    expect(s.versionedConflicts.value.map((e) => `${e.sourceId}:${e.record.id}`)).toEqual(['s2:c2'])
+    adapter.set = origSet
+    await s.pruneVersionedConflictsOp(null)
+    expect(s.versionedConflicts.value).toEqual([])
+    expect(s.versionedConflictCount.value).toBe(0)
+  })
+
+  it('resolveVersioned 镜像落盘失败回滚内存；随后解决器报不存在时幽灵清理自愈', async () => {
+    const counts: number[] = []
+    const { adapter, s } = await unlockedStore({ onConflictCountChanged: (n) => counts.push(n) })
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    s.setVersionedConflictResolver(vi.fn(async () => {}))
+    const origSet = adapter.set.bind(adapter)
+    let failOnce = true
+    adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_CONFLICTS_KEY && failOnce) {
+        failOnce = false
+        throw new Error('disk full')
+      }
+      return origSet(key, val)
+    })
+    await expect(s.resolveVersionedConflictOp('c1', 0, 's1')).rejects.toThrow('disk full')
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1']) // 回滚内存（与盘旧值一致）
+    expect(counts).toEqual([]) // 失败不误报计数
+    adapter.set = origSet
+    // 真实 state 已解决 → 再次裁决遇「不存在」幽灵清理：条目移除、落盘、计数回调
+    s.setVersionedConflictResolver(vi.fn(async () => {
+      throw new Error('版本化冲突不存在')
+    }))
+    await expect(s.resolveVersionedConflictOp('c1', 0, 's1')).rejects.toThrow('版本化冲突不存在')
+    expect(s.versionedConflicts.value).toEqual([])
+    expect(counts).toEqual([0])
+    s.lock()
+    await s.unlock(PW)
+    expect(s.versionedConflicts.value).toEqual([])
+  })
+
+  it('addVersioned 落盘失败：内存保留本轮镜像（真实同步结果不回滚），后续写盘/解锁重载自愈', async () => {
+    const { adapter, s } = await unlockedStore()
+    const origSet = adapter.set.bind(adapter)
+    let failOnce = true
+    adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_CONFLICTS_KEY && failOnce) {
+        failOnce = false
+        throw new Error('disk full')
+      }
+      return origSet(key, val)
+    })
+    await expect(s.addVersionedConflictsOp('s1', [vRecord('c1')])).rejects.toThrow('disk full')
+    expect(s.versionedConflictCount.value).toBe(1) // 内存保留本轮真实 open 记录（不回滚）
+    adapter.set = origSet
+    await s.addVersionedConflictsOp('s1', [vRecord('c1'), vRecord('c2')]) // 后续写盘覆盖旧盘面
+    s.lock()
+    await s.unlock(PW)
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1', 'c2'])
   })
 
   it('legacy 裁决回调合计计数含 v2 open（不双计）', async () => {
@@ -222,6 +306,8 @@ async function makeDevice(opts: {
   shared: FakeSyncStore
   entries: OtpEntry[]
   contentHash?: Map<string, string>
+  /** 按源 id 分命名空间（默认全部走 shared；切换 primary 测试用） */
+  storeForSource?: Record<string, FakeSyncStore>
 }): Promise<Device> {
   const adapter = createMemoryStorage()
   await saveSources(adapter, [src('s1')])
@@ -257,7 +343,7 @@ async function makeDevice(opts: {
     recordStatus,
     onConflicts,
     onVersionedConflicts,
-    makeSyncStore: () => opts.shared,
+    makeSyncStore: (_cred, sourceId) => opts.storeForSource?.[sourceId ?? 's1'] ?? opts.shared,
     makeSyncLease: () => lease,
   }
   const runner = createCloudSyncRunnerForStore(store, adapter, o)
@@ -268,13 +354,14 @@ beforeEach(() => {
   mockState.backend = () => fakeBackend()
 })
 
-async function seedConflict() {
-  const shared = fakeSyncStore()
+async function seedConflict(extra: { storeForSource?: Record<string, FakeSyncStore> } = {}) {
+  const shared = extra.storeForSource?.['s1'] ?? fakeSyncStore()
   const initial = [otpEntry('a', { label: 'A' })]
-  const a = await makeDevice({ id: 'dev-a', shared, entries: initial })
+  const storeForSource = extra.storeForSource
+  const a = await makeDevice({ id: 'dev-a', shared, entries: initial, ...(storeForSource ? { storeForSource } : {}) })
   await a.runner.run('auto')
   expect(a.onVersionedConflicts).toHaveBeenLastCalledWith([], 's1')
-  const b = await makeDevice({ id: 'dev-b', shared, entries: initial })
+  const b = await makeDevice({ id: 'dev-b', shared, entries: initial, ...(storeForSource ? { storeForSource } : {}) })
   await b.runner.run('pull')
   await b.store.updateEntryOp('a', { label: 'B-change' })
   await b.runner.run('auto')
@@ -288,7 +375,7 @@ async function seedConflict() {
 }
 
 describe('host runner v2 冲突镜像与解决器', () => {
-  it('冲突入账密封镜像；裁决（改选另一方）更新 vault/workingMeta/账本，下一轮同步提交 resolved 元数据', async () => {
+  it('冲突入账镜像；裁决（改选另一方）更新 vault/workingMeta/账本，下一轮同步提交 resolved 元数据', async () => {
     const { a, conflict } = await seedConflict()
     // 宿主镜像回调：open 记录 + primary 源 id
     const lastCall = a.onVersionedConflicts.mock.calls.at(-1)!
@@ -355,22 +442,132 @@ describe('host runner v2 冲突镜像与解决器', () => {
     expect(a.store.versionedConflictCount.value).toBe(0)
   })
 
-  it('解决器边界：租约被占用/冲突已不在 state/源不再 active → 明确报错且账本条目保留', async () => {
+  it('解决器边界：租约占用保留条目；state 无此冲突/源不再 active → 报不存在并丢弃幽灵条目', async () => {
     const { a, conflict } = await seedConflict()
     // 租约被占用（busy）
     a.leaseState.busy = true
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('另一上下文正在同步，请稍后重试')
     expect(a.store.versionedConflictCount.value).toBe(1)
     a.leaseState.busy = false
-    // 账本含 state 中不存在的冲突 id（ghost）：解决器加载 state 后判不存在 → 报错且镜像保留
+    // 账本含 state 中不存在的冲突 id（ghost）：解决器加载 state 后判不存在 → 报错且镜像丢弃幽灵条目
     const ghost = vRecord('ghost')
     await a.store.addVersionedConflictsOp('s1', [conflict, ghost])
     await expect(a.store.resolveVersionedConflictOp('ghost', 0)).rejects.toThrow('版本化冲突不存在')
-    expect(a.store.versionedConflicts.value.some((e) => e.record.id === 'ghost')).toBe(true)
-    // 源不再 active（被移除/禁用）
+    expect(a.store.versionedConflicts.value.map((e) => e.record.id)).toEqual([conflict.id])
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    // 源不再 active（被移除）：同样按「不存在」丢弃旧源条目
     await saveSources(a.adapter, [])
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('版本化冲突不存在')
-    expect(a.store.versionedConflictCount.value).toBe(2)
+    expect(a.store.versionedConflicts.value).toEqual([])
+    expect(a.store.versionedConflictCount.value).toBe(0)
+  })
+
+  it('宿主镜像回收：移除源 / 改 keep 回退 legacy / 切换 primary 后旧源条目清除且计数归零', async () => {
+    // ① 移除源（active v2 primary = null → 清空全部）
+    {
+      const { a } = await seedConflict()
+      await saveSources(a.adapter, [])
+      await a.runner.run('auto')
+      expect(a.store.versionedConflicts.value).toEqual([])
+      expect(a.store.versionedConflictCount.value).toBe(0)
+      expect(a.onConflicts).toHaveBeenLastCalledWith(0)
+    }
+    // ② 改 keep（不再 v2 候选，本轮回退旧同步路径）→ 旧条目回收
+    {
+      const { a } = await seedConflict()
+      await saveSources(a.adapter, [src('s1', { retention: { type: 'keep', n: 2 } })])
+      await a.runner.run('auto')
+      expect(a.store.versionedConflicts.value).toEqual([])
+      expect(a.store.versionedConflictCount.value).toBe(0)
+      expect(a.onConflicts).toHaveBeenLastCalledWith(0)
+    }
+    // ③ 切换 primary s1→s2：仅保留当前活跃源 s2（旧 s1 条目清除）
+    {
+      const storeForSource = { s1: fakeSyncStore(), s2: fakeSyncStore() }
+      const { a } = await seedConflict({ storeForSource })
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      await saveSources(a.adapter, [src('s2'), src('s1', { role: 'replica' })]) // 归一后首个启用源为 primary（s2）
+      a.store.credsCache.value = { s1: WEBDAV_CRED, s2: WEBDAV_CRED }
+      await a.runner.run('auto')
+      expect(a.store.versionedConflicts.value).toEqual([])
+      expect(a.store.versionedConflictCount.value).toBe(0)
+      expect(a.onConflicts).toHaveBeenLastCalledWith(0)
+      expect(a.onVersionedConflicts).toHaveBeenLastCalledWith([], 's2')
+    }
+  })
+
+  it('两段持久化失败回滚：state 落盘失败 → vault 回滚到裁决前旧态，账本条目保留可重试', async () => {
+    const { a, conflict } = await seedConflict()
+    const pick: 0 | 1 = conflict.winner === 0 ? 1 : 0
+    const expected = conflict.sides[pick]!.value as string
+    const before = a.store.vault.entries.find((e) => e.uuid === 'a')!.label
+    expect(expected).not.toBe(before)
+    const origSet = a.adapter.set.bind(a.adapter)
+    let failOnce = true
+    a.adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_SYNC_STATE_KEY && failOnce) {
+        failOnce = false
+        throw new Error('disk full')
+      }
+      return origSet(key, val)
+    })
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')).rejects.toThrow('disk full')
+    expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe(before) // vault 回滚
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    const state = await loadVersionedSyncState(a.adapter, 's1', createRevSeal(a.store))
+    expect(state.workingMeta.conflicts.find((c) => c.id === conflict.id)!.resolved).toBe(false)
+    a.adapter.set = origSet
+    // 重试成功
+    await a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
+    expect(a.store.versionedConflictCount.value).toBe(0)
+    expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe(expected)
+  })
+
+  it('并发裁决（legacy + v2）经 store 提交队列基于实时 vault 计算，互不覆盖', async () => {
+    const { a, conflict } = await seedConflict()
+    await a.store.addEntryOp(otpEntry('b', { label: 'B' }))
+    await a.store.addEntryOp(otpEntry('c', { label: 'C' }))
+    await a.store.addMergeConflictsOp([{
+      entryId: 'b', issuer: 'GitHub', label: 'B',
+      ours: otpEntry('b', { label: 'legacy-ours' }),
+      theirs: otpEntry('b', { label: 'theirs' }),
+      base: otpEntry('b', { label: 'B' }),
+    }])
+    const pick: 0 | 1 = conflict.winner === 0 ? 1 : 0
+    const expected = conflict.sides[pick]!.value as string
+    // 门控首个 vault 写盘：让队列停在首个 commit 的 save 阶段，legacy 与 v2 裁决依次排队
+    const origSet = a.adapter.set.bind(a.adapter)
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    a.adapter.set = vi.fn(async (key, val) => {
+      if (key === VAULT_KEY && armed) {
+        armed = false
+        await gate
+      }
+      return origSet(key, val)
+    })
+    const holder = a.store.updateEntryOp('c', { note: 'holder' })
+    await Promise.resolve()
+    await Promise.resolve()
+    const legacy = a.store.resolveMergeConflictOp('b', 'ours')
+    // 包装 store.commit 观测 v2 解决器已把 commit 任务排入队列（在首个阻塞写释放之前）
+    let v2CommitCalled = false
+    const origCommit = a.store.commit
+    ;(a.store as unknown as { commit: typeof origCommit }).commit = (fn) => {
+      v2CommitCalled = true
+      return origCommit(fn)
+    }
+    const v2 = a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
+    await vi.waitFor(() => expect(v2CommitCalled).toBe(true))
+    release()
+    await Promise.all([holder, legacy, v2])
+    const entryOf = (uuid: string): OtpEntry => a.store.vault.entries.find((e) => e.uuid === uuid)!
+    expect(entryOf('c').note).toBe('holder') // 首个 commit 改动保留
+    expect(entryOf('b').label).toBe('legacy-ours') // legacy 裁决改动保留（不被旧快照覆盖）
+    expect(entryOf('a').label).toBe(expected) // v2 裁决生效
+    expect(a.store.versionedConflictCount.value).toBe(0)
+    expect(a.store.conflictCount.value).toBe(0)
   })
 })
 
@@ -435,7 +632,7 @@ describe('CloudCard / SyncPage 合计计数与字段级列表', () => {
     expect(row.text()).toContain('GitHub me@example.com')
     await row.findAll('button.versioned-conflict-pick')[1]!.trigger('click')
     await flushPromises()
-    expect(resolveVersionedConflictOp).toHaveBeenCalledWith('c1', 1)
+    expect(resolveVersionedConflictOp).toHaveBeenCalledWith('c1', 1, 's1')
     expect(w.text()).toContain('冲突已裁决')
   })
 
@@ -449,7 +646,7 @@ describe('CloudCard / SyncPage 合计计数与字段级列表', () => {
     expect(w.find('.versioned-conflict-row').exists()).toBe(true)
   })
 
-  it('CloudCard：已裁决镜像记录不计入合计/不渲染 v2 列表（legacy-only 仍正常）', async () => {
+  it('CloudCard：已裁决镜像记录不计入合计/不渲染 v2 列表（legacy-only 仍正常，无空 legacy ul）', async () => {
     const { store } = fakeCloudStore({
       legacy: [legacyConflict('e1')],
       versioned: [{
@@ -461,6 +658,34 @@ describe('CloudCard / SyncPage 合计计数与字段级列表', () => {
     expect(w.find('.conflict-banner').text()).toContain('1')
     expect(w.findComponent(MergeConflictList).exists()).toBe(true)
     expect(w.findComponent(VersionedConflictList).exists()).toBe(false)
+  })
+
+  it('CloudCard：v2-only 渲染字段级列表并带 subtitle，不输出空 legacy ul（Minor 3）', async () => {
+    const { store } = fakeCloudStore({ versioned: [{ sourceId: 's1', record: vRecord('c1') }] })
+    const w = await mountCard(store)
+    expect(w.find('ul.conflict-list').exists()).toBe(false)
+    expect(w.findComponent(MergeConflictList).exists()).toBe(false)
+    expect(w.findComponent(VersionedConflictList).exists()).toBe(true)
+    expect(w.find('.conflict-subtitle').text()).toBe('字段级冲突')
+  })
+
+  it('CloudCard：legacy 与 v2 列表共用 in-flight 禁用（一侧裁决在途时另一侧按钮全禁用）（Important 3）', async () => {
+    const { store, resolveVersionedConflictOp } = fakeCloudStore({
+      legacy: [legacyConflict('e1')],
+      versioned: [{ sourceId: 's1', record: vRecord('c1') }],
+    })
+    let release!: () => void
+    const pending = new Promise<void>((r) => { release = r })
+    resolveVersionedConflictOp.mockImplementation(() => pending)
+    const w = await mountCard(store)
+    await w.findAll('button.versioned-conflict-pick')[0]!.trigger('click')
+    await flushPromises()
+    // v2 裁决在途：两列表全部按钮禁用
+    for (const b of w.findAll('button.conflict-pick')) expect(b.attributes('disabled')).toBeDefined()
+    for (const b of w.findAll('button.versioned-conflict-pick')) expect(b.attributes('disabled')).toBeDefined()
+    release()
+    await flushPromises()
+    for (const b of w.findAll('button.conflict-pick')) expect(b.attributes('disabled')).toBeUndefined()
   })
 
   it('SyncPage 健康条：合计计数 = legacy + v2 open（反应式，不双计）', async () => {

@@ -52,6 +52,8 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
   const totalCount = computed(() => count.value + versionedCount.value)
   /** 宿主注入的 v2 冲突解决器（null=宿主未装配 v2/已注销） */
   let versionedResolver: VersionedConflictResolver | null = null
+  /** v2 账本写盘串行链（并发 add/prune/resolve 的写盘按调用顺序执行，每次读最新 ref） */
+  let versionedSaveChain: Promise<void> = Promise.resolve()
 
   /** 冲突记录通道的 Seal 装配（load/save 共用）：未启用加密 null 回落原文/明文；锁定抛
    *  'vault locked'（load 侧由 core 捕获回落空列表，save 侧整体失败交调用方按下轮重做处理） */
@@ -75,7 +77,16 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
     } catch {
       conflicts.value = []
     }
-    // core loadVersionedConflictEntries 自身保证不抛（adapter 故障/解密失败/损坏均回落 []）
+    await reloadVersioned()
+  }
+
+  /** 仅重载 v2 冲突镜像（多上下文同步通知：versionedMergeConflicts 键或 vault 变更时调用）；
+   *  锁定态清空不持明文；core load 自身保证不抛（adapter 故障/解密失败/损坏均回落 []） */
+  async function reloadVersioned(): Promise<void> {
+    if (deps.isLocked()) {
+      versionedConflicts.value = []
+      return
+    }
     versionedConflicts.value = await loadVersionedConflictEntries(adapter, sealFor())
   }
 
@@ -128,9 +139,30 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
     await saveVersioned()
   }
 
-  /** v2 冲突镜像落盘（seal 语义同 legacy conflictStore） */
-  async function saveVersioned(): Promise<void> {
-    await saveVersionedConflictEntries(adapter, versionedConflicts.value, sealFor())
+  /** v2 冲突镜像回收（Important 1）：仅保留当前活跃 v2 primary 源（activeSourceId=null 清空全部）；
+   *  源移除/禁用/改 replica/改 keep/切换 primary/长期回退 legacy 后清掉旧源幽灵条目，避免计数残留。
+   *  无变化时跳过落盘；落盘失败回滚内存（与盘一致，下轮重试）。 */
+  async function pruneVersioned(activeSourceId: string | null): Promise<void> {
+    const prev = versionedConflicts.value
+    const kept = activeSourceId === null ? [] : prev.filter((e) => e.sourceId === activeSourceId)
+    if (kept.length === prev.length) return
+    versionedConflicts.value = kept
+    try {
+      await saveVersioned()
+    } catch (err) {
+      if (!deps.isLocked()) versionedConflicts.value = prev
+      throw err
+    }
+  }
+
+  /** v2 冲突镜像落盘（seal 语义同 legacy conflictStore）：串行链保证并发 add/prune/resolve 的
+   *  多次写盘按调用顺序执行且每次写最新 ref 快照（避免乱序完成把旧列表写回盘上） */
+  function saveVersioned(): Promise<void> {
+    const task = versionedSaveChain.then(async () => {
+      await saveVersionedConflictEntries(adapter, versionedConflicts.value, sealFor())
+    })
+    versionedSaveChain = task.catch(() => {})
+    return task
   }
 
   /** 注册 v2 冲突解决器（宿主 runner 工厂装配时调用；传 null 注销） */
@@ -138,18 +170,50 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
     versionedResolver = fn
   }
 
-  /** 裁决 v2 字段级冲突：查镜像条目（不存在/已裁决 → 抛「版本化冲突不存在」），交宿主解决器
-   *  在租约内持久化 state+vault；成功后移除镜像条目、落盘并即时对账计数。
-   *  解决器抛错时镜像保持不变（调用方可重试）。 */
-  async function resolveVersioned(conflictId: string, pick: 0 | 1): Promise<void> {
-    const entry = versionedConflicts.value.find((e) => e.record.id === conflictId)
+  /** 移除镜像条目并落盘+对账（sourceId+id 精确定位，Minor 1）；落盘失败仅告警（幽灵清理最佳努力） */
+  async function dropVersionedEntry(sourceId: string, conflictId: string): Promise<void> {
+    versionedConflicts.value = versionedConflicts.value.filter(
+      (e) => !(e.sourceId === sourceId && e.record.id === conflictId),
+    )
+    try {
+      await saveVersioned()
+    } catch (err) {
+      console.warn('[conflictLedger] 版本化冲突账本落盘失败', err)
+    }
+    deps.onConflictCountChanged?.(totalCount.value)
+  }
+
+  /** 裁决 v2 字段级冲突：按 (sourceId?, conflictId) 定位镜像条目（不存在/已裁决 → 抛
+   *  「版本化冲突不存在」），交宿主解决器在租约内持久化 state+vault；成功后移除镜像条目、落盘并
+   *  即时对账计数。失败语义：
+   *  - 解决器报「版本化冲突不存在」（源已移除/切换/已裁决的幽灵条目）→ 丢弃镜像条目并仍上抛；
+   *  - 解决器其它错误 → 镜像保持不变可重试；
+   *  - 落盘失败 → 回滚内存镜像到旧值（与盘一致）并上抛；真实 state 已解决时下次同步镜像或
+   *    再次裁决（幽灵清理）自愈。 */
+  async function resolveVersioned(conflictId: string, pick: 0 | 1, sourceId?: string): Promise<void> {
+    const entry = versionedConflicts.value.find(
+      (e) => e.record.id === conflictId && (sourceId === undefined || e.sourceId === sourceId),
+    )
     if (!entry || entry.record.resolved) throw new Error('版本化冲突不存在')
     if (versionedResolver === null) throw new Error('版本化冲突解决器未注册')
-    await versionedResolver(conflictId, pick, entry.sourceId)
-    versionedConflicts.value = versionedConflicts.value.filter(
+    try {
+      await versionedResolver(conflictId, pick, entry.sourceId)
+    } catch (err) {
+      if (err instanceof Error && err.message === '版本化冲突不存在') {
+        await dropVersionedEntry(entry.sourceId, conflictId)
+      }
+      throw err
+    }
+    const prev = versionedConflicts.value
+    versionedConflicts.value = prev.filter(
       (e) => !(e.sourceId === entry.sourceId && e.record.id === conflictId),
     )
-    await saveVersioned()
+    try {
+      await saveVersioned()
+    } catch (err) {
+      if (!deps.isLocked()) versionedConflicts.value = prev
+      throw err
+    }
     deps.onConflictCountChanged?.(totalCount.value)
   }
 
@@ -161,7 +225,8 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
 
   return {
     conflicts, count, versionedConflicts, versionedCount, totalCount,
-    reload, add, save, resolve, addVersioned, saveVersioned, resolveVersioned, setVersionedResolver, clear,
+    reload, reloadVersioned, add, save, resolve, addVersioned, pruneVersioned, saveVersioned, resolveVersioned,
+    setVersionedResolver, clear,
   }
 }
 

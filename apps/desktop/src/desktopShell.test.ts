@@ -86,6 +86,19 @@ describe('init：启动序列与关键初始化', () => {
     expect(deps.icons.value).not.toBeNull() // 图标仓就绪（shell 内创建）
   })
 
+  it('store 就绪点调用 onStoreReady（Critical 1：desktop 云冲突解决器懒绑定入口，调用时 store 已赋值）', async () => {
+    tauriMock.onReturn('take_stashed_dek', null)
+    const ctx = makeDeps()
+    const readyStores: Array<unknown> = []
+    const shell = createDesktopShell({ ...ctx.deps, onStoreReady: (s) => { readyStores.push(s) } })
+    const init = shell.init()
+    await flushPromises()
+    await init
+    expect(readyStores).toHaveLength(1)
+    expect(readyStores[0]).toBe(ctx.store.value)
+    expect(ctx.store.value).not.toBeNull()
+  })
+
   it('store 生产路径接线：windowId 主窗 onLocked → clear_stashed_dek；onCommitted → auto.notifyChanged', async () => {
     const { store, auto } = await initShell()
     const s = store.value!

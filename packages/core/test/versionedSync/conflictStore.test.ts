@@ -17,7 +17,7 @@ import { resolveConflict } from '../../src/sync/versioned/conflictResolution'
 import { mergeState } from '../../src/sync/versioned/mergeState'
 import { makeConflictIdSync, normalizeSnapshot, snapshotFromVault } from '../../src/sync/versioned/stamps'
 import type { ConflictRecord } from '../../src/sync/versioned/types'
-import { clone, conflict, entry, st, vault } from './helpers/task3Fixtures'
+import { clone, entry, st, vault } from './helpers/task3Fixtures'
 
 const record = (id: string, over: Partial<ConflictRecord> = {}): ConflictRecord => ({
   id,
@@ -215,8 +215,8 @@ describe('versioned conflictStore：去重 / 上限 / 确定性', () => {
     expect(ids).not.toContain('r004')
     expect(ids).toContain('r005')
     expect(ids).toContain('r104')
-    // 未裁决排在前（sourceId/id 排序后 'open' 位于 'r...' 之后，按 id 排序整体确定性）
-    expect(ids).toEqual([...ids].sort())
+    // 确定性排序：未裁决不丢弃（'open' 按 id 排序位于 'r005' 之前），已裁决保留 r005..r104
+    expect(ids).toEqual(['open', ...Array.from({ length: VERSIONED_CONFLICTS_RESOLVED_MAX }, (_, i) => `r${String(i + 5).padStart(3, '0')}`)])
   })
 
   it('resolvedStamp 缺失（null）按零戳参与排序；同戳按 entry 排序；未超限不裁剪', () => {
@@ -284,7 +284,7 @@ describe('裁决后并发远端更新生成新冲突 id（核心回归）', () =
     const second = m2.createdConflicts[0]!
     expect(second.id).not.toBe(first.id)
     expect(second.id).toBe(makeConflictIdSync('entry', 'e1', 'label', [st(3, 'dev-a'), st(3, 'dev-b')]))
-    expect(second.sides.map((s) => s.value).sort()).toEqual(['from-a', 'from-b-again'])
+    expect(second.sides.map((s) => s.value)).toEqual(['from-a', 'from-b-again'])
     // 旧冲突保持已裁决记录（新冲突独立记录）
     expect(m2.snapshot.conflicts.find((c) => c.id === first.id)?.resolved).toBe(true)
   })

@@ -412,7 +412,7 @@ describe('createDesktopCloudSync：版本化同步装配（Task 14）', () => {
     expect(() => deps().onVersionedConflicts!([{ id: 'c1' } as never])).not.toThrow()
   })
 
-  it('版本化冲突账本/计数接线（Task 15）：versionedConflictCount 独立透传；镜像桥 addVersionedConflictsOp；注册解决器', async () => {
+  it('版本化冲突账本/计数接线（Task 15）：versionedConflictCount 独立透传；镜像桥 prune+add；注册解决器', async () => {
     const adapter = memoryAdapter()
     const store = fakeStore({ conflictCount: ref(1), versionedConflictCount: ref(2) })
     createDesktopCloudSync({ getStore: () => store, getAdapter: () => adapter, tr: echoTr })
@@ -422,10 +422,38 @@ describe('createDesktopCloudSync：版本化同步装配（Task 14）', () => {
     expect(store.setVersionedConflictResolver).toHaveBeenCalledWith(expect.any(Function))
     const recs = [{ id: 'c1' }] as never
     expect(() => deps().onVersionedConflicts!(recs, 'w1')).not.toThrow()
+    expect(store.pruneVersionedConflictsOp).toHaveBeenCalledWith('w1') // 回收其它源幽灵条目
     expect(store.addVersionedConflictsOp).toHaveBeenCalledWith('w1', recs)
     // 未就绪（store=null）兜底 0
     createDesktopCloudSync({ getStore: () => null, getAdapter: () => adapter, tr: echoTr })
     expect(deps().versionedConflictCount!()).toBe(0)
     expect(deps().conflictCount!()).toBe(0)
+  })
+
+  it('Critical 1 懒绑定：desktop setup 期 getStore()=null，store 就绪后 run 入口补注册解决器（幂等，store 重建重绑）', async () => {
+    const holder: { value: ReturnType<typeof fakeStore> | null } = { value: null }
+    const cloudSync = createDesktopCloudSync({ getStore: () => holder.value, getAdapter: () => memoryAdapter(), tr: echoTr })
+    // 构造期 store 为 null：不抛、不注册
+    expect(() => cloudSync.ensureVersionedConflictResolver()).not.toThrow()
+    // store 就绪（onMounted 赋值）后：就绪点显式调用注册
+    const store = fakeStore()
+    holder.value = store
+    cloudSync.ensureVersionedConflictResolver()
+    expect(store.setVersionedConflictResolver).toHaveBeenCalledTimes(1)
+    // run 入口懒绑定幂等（同 store 不重复注册）
+    await cloudSync.run()
+    expect(store.setVersionedConflictResolver).toHaveBeenCalledTimes(1)
+    // store 实例重建（更换引用）→ 入口重新绑定
+    const store2 = fakeStore()
+    holder.value = store2
+    await cloudSync.run()
+    expect(store2.setVersionedConflictResolver).toHaveBeenCalledTimes(1)
+    // 直接以「先 null 后非空」走 run 入口也能绑定（不依赖就绪点调用）
+    const holder2: { value: ReturnType<typeof fakeStore> | null } = { value: null }
+    const cloudSync2 = createDesktopCloudSync({ getStore: () => holder2.value, getAdapter: () => memoryAdapter(), tr: echoTr })
+    const store3 = fakeStore()
+    holder2.value = store3
+    await cloudSync2.run()
+    expect(store3.setVersionedConflictResolver).toHaveBeenCalledWith(expect.any(Function))
   })
 })

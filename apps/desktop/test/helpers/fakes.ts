@@ -30,6 +30,7 @@ export function fakeStore(overrides: Record<string, unknown> = {}): any {
     versionedConflicts: ref([]),
     versionedConflictCount: computed(() => 0),
     addVersionedConflictsOp: vi.fn(async () => {}),
+    pruneVersionedConflictsOp: vi.fn(async () => {}),
     resolveVersionedConflictOp: vi.fn(async () => {}),
     setVersionedConflictResolver: vi.fn(),
     initStore: vi.fn(async () => {}),

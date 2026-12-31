@@ -99,9 +99,9 @@ const conflictCount = computed(() =>
 /** 当前 vault 条目/标签：用于 VersionedConflictList 按 targetId 解析 issuer/label/标签名 */
 const vaultEntries = computed<OtpEntry[]>(() => props.store?.vault?.entries ?? [])
 const vaultTags = computed<Tag[]>(() => props.store?.vault?.tags ?? [])
-/** 裁决写回在途（期间全列表按钮禁用防重入；单条 op 含 commit 推进与落盘） */
+/** 裁决写回在途（Important 3：legacy 与 v2 两列表共用同一 in-flight 标志——期间全部按钮禁用防
+ *  并发裁决互相覆盖；单条 op 含 commit 推进与落盘） */
 const resolvingConflict = ref(false)
-const resolvingVersionedConflict = ref(false)
 async function onResolveConflict(entryId: string, pick: 'ours' | 'theirs'): Promise<void> {
   const s = props.store
   if (!s || resolvingConflict.value) return
@@ -116,18 +116,18 @@ async function onResolveConflict(entryId: string, pick: 'ours' | 'theirs'): Prom
     resolvingConflict.value = false
   }
 }
-async function onResolveVersionedConflict(conflictId: string, pick: 0 | 1): Promise<void> {
+async function onResolveVersionedConflict(conflictId: string, pick: 0 | 1, sourceId: string): Promise<void> {
   const s = props.store
-  if (!s || resolvingVersionedConflict.value) return
-  resolvingVersionedConflict.value = true
+  if (!s || resolvingConflict.value) return
+  resolvingConflict.value = true
   try {
-    await s.resolveVersionedConflictOp(conflictId, pick)
+    await s.resolveVersionedConflictOp(conflictId, pick, sourceId)
     msg.value = t('cloudCard.conflictResolvedMsg')
     msgKind.value = 'ok'
   } catch (e) {
     fail(e)
   } finally {
-    resolvingVersionedConflict.value = false
+    resolvingConflict.value = false
   }
 }
 
@@ -886,14 +886,15 @@ const hasDuplicateNames = computed(() => {
     <div v-if="conflictCount > 0" class="conflict-block" role="alert">
       <p class="block-title">{{ t('cloudCard.conflictTitle') }}</p>
       <p class="conflict-banner">{{ t('cloudCard.conflictBanner', { count: conflictCount }) }}</p>
-      <MergeConflictList :conflicts="mergeConflicts" :disabled="resolvingConflict" @resolve="onResolveConflict" />
+      <!-- 仅渲染非空列表（Minor 3：v2-only 时不再输出空 legacy ul）；两列表共用 in-flight 禁用 -->
+      <MergeConflictList v-if="mergeConflicts.length > 0" :conflicts="mergeConflicts" :disabled="resolvingConflict" @resolve="onResolveConflict" />
       <template v-if="versionedConflicts.length > 0">
         <p class="conflict-subtitle">{{ t('cloudCard.versionedConflictTitle') }}</p>
         <VersionedConflictList
           :conflicts="versionedConflicts"
           :entries="vaultEntries"
           :tags="vaultTags"
-          :disabled="resolvingVersionedConflict"
+          :disabled="resolvingConflict"
           @resolve="onResolveVersionedConflict"
         />
       </template>
@@ -1084,6 +1085,7 @@ h2 { font-size: var(--md-sys-typescale-title-medium); margin: 0; }
   background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
 .block-title { margin: 0; font-size: var(--md-sys-typescale-title-small); font-weight: 500; }
 .conflict-banner { margin: 0; font-size: var(--md-sys-typescale-body-medium); }
+.conflict-subtitle { margin: 4px 0 0; font-size: var(--md-sys-typescale-title-small); font-weight: 500; }
 .copies-block { display: flex; flex-direction: column; gap: 4px; }
 .copy-row { display: flex; align-items: center; gap: 8px; font-size: var(--md-sys-typescale-body-small); }
 .copy-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .8; }

@@ -2,8 +2,8 @@ import {
   createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
   isVersionedPrimaryCandidate, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState,
   resolveConflict, saveSyncState, saveVersionedSyncState, withSyncLease,
-  type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease, type SyncStore,
-  type Vault,
+  type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease, type SyncMetaState,
+  type SyncStore, type Vault,
 } from '@totp/core'
 // ui 基建(runner 编排/OAuth backend/确认与进度桥)经包名自引用导入(Node/TS 支持包名自引用):
 // 两端宿主测试对 '@totp/ui' 的 vi.mock 是唯一拦截点(cloudPlatforms.test/cloudRunnerFactory.test
@@ -90,11 +90,17 @@ export interface CloudRunnerOverrides {
  * ui createCloudSyncRunner 同一编排,D6 共享实现)。锁定态零网络:runner 内部 isLocked/无 secret
  * 直接 return,调用侧调度器 gate 双保险。
  */
+export interface StoreCloudSyncRunner extends CloudSyncRunner {
+  /** v2 冲突解决器懒绑定（Critical 1）：desktop store 在 onMounted 才就绪（setup 期 getStore()=null），
+   *  宿主在 store 就绪点调用；run/runVersionedManual/onVersionedConflicts 入口也会自动确保注册。 */
+  ensureVersionedConflictResolver(): void
+}
+
 export function createCloudSyncRunnerForStore(
   store: HostRef<VueStore>,
   adapter: HostRef<StorageAdapter>,
   overrides: CloudRunnerOverrides,
-): CloudSyncRunner {
+): StoreCloudSyncRunner {
   const o = overrides
   const storeOf = toGetter(store)
   const adapterOf = toGetter(adapter)
@@ -147,16 +153,78 @@ export function createCloudSyncRunnerForStore(
     return createSyncStore(cred)
   }
   const makeSyncStore = o.makeSyncStore ?? defaultMakeSyncStore
+  /** 已绑定解决器的 store 实例（Critical 1：desktop setup 期 store=null，onMounted 后才就绪）——
+   *  ensureVersionedConflictResolver 在入口/就绪点惰性注册；同 store 幂等，store 重建后重新绑定 */
+  let resolverBoundStore: VueStore | null = null
+  function ensureVersionedConflictResolver(): void {
+    const s = storeOf()
+    if (s === null || s === resolverBoundStore) return
+    if (typeof s.setVersionedConflictResolver !== 'function') return
+    s.setVersionedConflictResolver((conflictId, pick, sourceId) =>
+      resolveVersionedConflict(conflictId, pick, sourceId))
+    resolverBoundStore = s
+  }
+  /** 当前活跃 v2 primary 源 id（源启用 + primary + v2 候选 + 有凭据 + 租约工厂可用且声明可用）；
+   *  无则 null → 账本回收全部旧源条目（源移除/禁用/改 replica/改 keep/切换/长期 legacy 后不残留） */
+  async function activeVersionedPrimaryId(): Promise<string | null> {
+    if (o.makeSyncLease === undefined) return null
+    const s = requireStore()
+    try {
+      const all = await loadSources(requireAdapter())
+      const primary = all.find(
+        (x) => x.enabled && x.role === 'primary' && isVersionedPrimaryCandidate(x, x.kind) &&
+          s.credsCache.value[x.id] !== undefined,
+      )
+      if (primary === undefined) return null
+      let lease: SyncLease | null
+      try {
+        lease = o.makeSyncLease(primary.id)
+      } catch {
+        lease = null
+      }
+      if (lease === null) return null
+      if (typeof lease.isAvailable === 'function') {
+        try {
+          if (!(await lease.isAvailable())) return null
+        } catch {
+          return null
+        }
+      }
+      return primary.id
+    } catch {
+      return null
+    }
+  }
+  /** 按当前活跃 v2 primary 回收账本中其它源（或全部）的幽灵条目；无 prune op 的旧 store 替身跳过 */
+  async function pruneStaleVersionedConflicts(): Promise<void> {
+    const s = storeOf()
+    if (s === null || s.locked.value || typeof s.pruneVersionedConflictsOp !== 'function') return
+    const active = await activeVersionedPrimaryId()
+    try {
+      await s.pruneVersionedConflictsOp(active)
+    } catch (err) {
+      console.warn('[cloudAutoSync] 版本化冲突账本回收失败', err)
+    }
+  }
+  /** 解决器操作串行链（同 host 内并发裁决按序执行，state 读改写不互相覆盖；跨上下文由租约互斥） */
+  let resolveChain: Promise<void> = Promise.resolve()
+  function resolveVersionedConflict(conflictId: string, pick: 0 | 1, sourceId: string): Promise<void> {
+    const task = resolveChain.then(() => doResolveVersionedConflict(conflictId, pick, sourceId))
+    resolveChain = task.catch(() => {})
+    return task
+  }
   /** v2 字段级冲突解决（Task 15）：在 primary 源租约内加载 v2 状态 + 当前 vault，core resolveConflict
-   *  计算新 vault/meta；vault 经 store.replaceAllOp 走主提交队列持久化（推进 rev/加密/水位），
-   *  state.workingMeta 经 core saveVersionedSyncState 密封落盘（保留 localHead/headDoc/pendingPublish）。
+   *  计算新 vault/meta；vault 在 store 提交队列内基于「实时 vault」计算并持久化（Important 3：与
+   *  legacy commit 队列串行，避免旧快照覆盖并发改动），state.workingMeta 经 core
+   *  saveVersionedSyncState 密封落盘（保留 localHead/headDoc/pendingPublish）。
+   *  两段持久化失败回滚：state 写失败 → vault 回滚到裁决前快照并上抛（账本条目保留可重试）。
    *  新戳取 headDoc.logicalTime+1 与本机 deviceId；不在此触发同步——本地 dirty 由下一轮同步提交为
    *  含 resolved 记录的新修订（含「仅确认胜者值不变」的解决：vault/meta 仍相对 head 变化 → 脏）。
    *  源不再 active（缺失/禁用/非 primary/非 v2 候选/无凭据/无租约）或冲突已不在 open 集合 →
-   *  抛「版本化冲突不存在」；租约被占用 → 抛可重试错误。 */
-  async function resolveVersionedConflict(conflictId: string, pick: 0 | 1, sourceId: string): Promise<void> {
+   *  抛「版本化冲突不存在」；锁定抛「库已锁定」；租约被占用 → 抛可重试错误。 */
+  async function doResolveVersionedConflict(conflictId: string, pick: 0 | 1, sourceId: string): Promise<void> {
     const s = requireStore()
-    if (s.locked.value) throw new Error('vault locked')
+    if (s.locked.value) throw new Error('库已锁定')
     if (o.makeSyncLease === undefined) throw new Error('版本化冲突不存在')
     const adapter = requireAdapter()
     const all = await loadSources(adapter)
@@ -179,12 +247,31 @@ export function createCloudSyncRunnerForStore(
       const state = await loadVersionedSyncState(adapter, sourceId, createRevSeal(s))
       const conflict = state.workingMeta.conflicts.find((c) => c.id === conflictId)
       if (conflict === undefined || conflict.resolved) throw new Error('版本化冲突不存在')
-      const vault = JSON.parse(JSON.stringify(s.vault)) as Vault
       const deviceId = await loadDeviceId(adapter)
       const stamp = { logicalTime: (state.headDoc?.logicalTime ?? 0) + 1, deviceId }
-      const resolved = resolveConflict(vault, state.workingMeta, conflictId, pick, stamp, Date.now())
-      await s.replaceAllOp(resolved.vault)
-      await saveVersionedSyncState(adapter, sourceId, { ...state, workingMeta: resolved.meta }, createRevSeal(s))
+      const now = Date.now()
+      const box: { meta: SyncMetaState | null; prevVault: Vault | null } = { meta: null, prevVault: null }
+      // 在 store 提交队列内基于实时 vault 计算 resolveConflict（队列串行于 legacy/v2 其它 commit，
+      // 并发裁决不会用旧快照覆盖对方改动）
+      await s.commit((liveVault) => {
+        box.prevVault = JSON.parse(JSON.stringify(liveVault)) as Vault
+        const resolved = resolveConflict(liveVault, state.workingMeta, conflictId, pick, stamp, now)
+        box.meta = resolved.meta
+        return resolved.vault
+      })
+      if (box.meta === null) throw new Error('版本化冲突不存在')
+      try {
+        await saveVersionedSyncState(adapter, sourceId, { ...state, workingMeta: box.meta }, createRevSeal(s))
+      } catch (err) {
+        // 第二段（state）落盘失败：回滚 vault 至裁决前快照（内存+盘恢复旧态），账本条目保留可重试；
+        // 回滚失败（如锁定）仅告警，保持原错误上抛（解锁后 reload 自愈）
+        try {
+          if (box.prevVault !== null) await s.commit(() => box.prevVault!)
+        } catch (rollbackErr) {
+          console.warn('[cloudAutoSync] 版本化冲突裁决回滚 vault 失败', rollbackErr)
+        }
+        throw err
+      }
     })
     if (!leased.acquired) throw new Error('另一上下文正在同步，请稍后重试')
   }
@@ -244,11 +331,16 @@ export function createCloudSyncRunnerForStore(
     loadVersionedState: (id) => loadVersionedSyncState(requireAdapter(), id, createRevSeal(requireStore())),
     saveVersionedState: (id, state) => saveVersionedSyncState(requireAdapter(), id, state, createRevSeal(requireStore())),
     ...(o.makeSyncLease ? { makeSyncLease: (id: string) => o.makeSyncLease!(id) } : {}),
-    // 版本化冲突账本镜像（Task 15）：按 primary 源整体替换 open 记录（空数组=该源已无未裁决冲突）；
-    // fire-and-forget，入库失败不影响同步结果（下轮重报）；另透传可选宿主观测回调
+    // 版本化冲突账本镜像（Task 15）：按 primary 源整体替换 open 记录（空数组=该源已无未裁决冲突），
+    // 并回收其它源幽灵条目（Important 1）；fire-and-forget，入库失败不影响同步结果（下轮重报）。
+    // 入口同时懒确保解决器已注册（Critical 1）；另透传可选宿主观测回调
     onVersionedConflicts: (records, sourceId) => {
+      ensureVersionedConflictResolver()
       const s = storeOf()
       if (sourceId !== undefined && s !== null && typeof s.addVersionedConflictsOp === 'function') {
+        if (typeof s.pruneVersionedConflictsOp === 'function') {
+          void s.pruneVersionedConflictsOp(sourceId).catch((err) => console.warn('[cloudAutoSync] 版本化冲突账本回收失败', err))
+        }
         void s.addVersionedConflictsOp(sourceId, records).catch((err) => console.warn('[cloudAutoSync] 版本化冲突记录入库失败', err))
       }
       o.onVersionedConflicts?.(records, sourceId)
@@ -278,21 +370,27 @@ export function createCloudSyncRunnerForStore(
       : {}),
   })
 
-  // 冲突账本解决器注册（Task 15）：CloudCard VersionedConflictList 裁决经 store.resolveVersionedConflictOp
-  // 调此处注入的真实解决器（宿主 store 单例；重复装配覆盖为最新闭包）
-  {
-    const s0 = storeOf()
-    if (s0 !== null && typeof s0.setVersionedConflictResolver === 'function') {
-      s0.setVersionedConflictResolver((conflictId, pick, sourceId) =>
-        resolveVersionedConflict(conflictId, pick, sourceId))
-    }
-  }
+  // 冲突账本解决器注册（Task 15 / Critical 1）：store 可能在 setup 期仍为 null（desktop onMounted
+  // 才赋值）——先尝试一次，之后由 run/runVersionedManual/onVersionedConflicts 入口与宿主
+  // store 就绪点（ensureVersionedConflictResolver）懒补齐
+  ensureVersionedConflictResolver()
 
   /** 兼容 mock runner（既有测试只实现 run）：缺失的新版方法按「不 eligible/未处理」安全降级 */
-  const runVersionedManual = async (pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) =>
-    typeof runner.runVersionedManual === 'function' ? runner.runVersionedManual(pairs) : null
-  const isVersionedPrimarySource = async (sourceId: string) =>
-    typeof runner.isVersionedPrimarySource === 'function' ? runner.isVersionedPrimarySource(sourceId) : false
+  const runVersionedManual = async (pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) => {
+    ensureVersionedConflictResolver()
+    await pruneStaleVersionedConflicts()
+    return typeof runner.runVersionedManual === 'function' ? runner.runVersionedManual(pairs) : null
+  }
+  const isVersionedPrimarySource = async (sourceId: string) => {
+    ensureVersionedConflictResolver()
+    return typeof runner.isVersionedPrimarySource === 'function' ? runner.isVersionedPrimarySource(sourceId) : false
+  }
+  /** run 入口：懒绑定解决器 + 清理旧源幽灵冲突镜像（在 runner 轮末 onConflicts 读取账本计数前） */
+  async function runWithPrune(mode?: 'auto' | 'manual' | 'pull'): Promise<void> {
+    ensureVersionedConflictResolver()
+    await pruneStaleVersionedConflicts()
+    await runner.run(mode)
+  }
 
   const throwAuthFailure = (): void => {
     if (authError === null) return
@@ -304,9 +402,10 @@ export function createCloudSyncRunnerForStore(
 
   if (!o.authFailureThrows) {
     return {
-      run: (mode?: 'auto' | 'manual' | 'pull') => runner.run(mode),
+      run: (mode?: 'auto' | 'manual' | 'pull') => runWithPrune(mode),
       runVersionedManual,
       isVersionedPrimarySource,
+      ensureVersionedConflictResolver,
     }
   }
 
@@ -314,7 +413,7 @@ export function createCloudSyncRunnerForStore(
     async run(mode?: 'auto' | 'manual' | 'pull'): Promise<void> {
       authError = null
       authStatus = undefined
-      await runner.run(mode)
+      await runWithPrune(mode)
       throwAuthFailure()
     },
     async runVersionedManual(pairs?: Parameters<CloudSyncRunner['runVersionedManual']>[0]) {
@@ -325,5 +424,6 @@ export function createCloudSyncRunnerForStore(
       return result
     },
     isVersionedPrimarySource,
+    ensureVersionedConflictResolver,
   }
 }

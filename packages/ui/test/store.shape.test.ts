@@ -14,7 +14,7 @@ const EXPECTED_KEYS = [
   'versionedConflicts', 'versionedConflictCount',
   'sealWithDek', 'unsealWithDek',
   'addMergeConflictsOp', 'saveMergeConflictsOp', 'resolveMergeConflictOp',
-  'addVersionedConflictsOp', 'resolveVersionedConflictOp', 'setVersionedConflictResolver',
+  'addVersionedConflictsOp', 'pruneVersionedConflictsOp', 'resolveVersionedConflictOp', 'setVersionedConflictResolver',
   'reloadBagFromDisk', 'setBackupSecret', 'forgetBackupSecret',
   'saveSourceCredOp', 'removeSourceCredOp', 'migrateLegacySecrets',
   'getCurrentDek',

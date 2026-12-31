@@ -8,7 +8,7 @@
  * - area !== 'local'（如 session 区 DEK 写入）→ 整体忽略
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { sealSecretBag, SECRET_BAG_KEY, type CloudCred, type ConflictRecord, type EntryConflict, type OtpEntry } from '@totp/core'
+import { sealSecretBag, SECRET_BAG_KEY, VERSIONED_CONFLICTS_KEY, type CloudCred, type ConflictRecord, type EntryConflict, type OtpEntry } from '@totp/core'
 import { createExtensionStore } from '../src/store'
 import { installChromeShim } from './helpers/chromeShim'
 
@@ -96,6 +96,31 @@ describe('extension store registerSync 映射（审查 I7）', () => {
     await settle()
     expect(s.locked.value).toBe(true)
     expect(s.credsCache.value).toEqual({})
+  })
+
+  it('versionedMergeConflicts / vault 键变更 → 重载 v2 冲突镜像（多上下文刷新，Minor 5）', async () => {
+    const c = installChrome()
+    const s = createExtensionStore('test', { selfWriteSuppressMs: 0 })
+    await s.initStore() // 明文库：账本 sealWithDek→null 回落明文
+    s.registerStorageSync()
+    expect(s.versionedConflictCount.value).toBe(0)
+    const rec: ConflictRecord = {
+      id: 'vc-remote', kind: 'entry', targetId: 'e1', field: 'label', base: 'base',
+      sides: [
+        { value: 'a', stamp: { logicalTime: 1, deviceId: 'dev-a' } },
+        { value: 'b', stamp: { logicalTime: 2, deviceId: 'dev-b' } },
+      ],
+      winner: 1, resolved: false, resolvedStamp: null,
+    }
+    // 另一上下文写入账本 → 本上下文重载并刷新计数/列表
+    c.local.data[VERSIONED_CONFLICTS_KEY] = JSON.stringify([{ sourceId: 's1', record: rec }])
+    c.emit({ [VERSIONED_CONFLICTS_KEY]: { newValue: '...' } })
+    await vi.waitFor(() => expect(s.versionedConflictCount.value).toBe(1))
+    expect(s.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    // 仅 vault 键变更（解决器先写 vault 再落账本）同样触发重载
+    c.local.data[VERSIONED_CONFLICTS_KEY] = JSON.stringify([])
+    c.emit({ vault: { newValue: '...' } })
+    await vi.waitFor(() => expect(s.versionedConflictCount.value).toBe(0))
   })
 })
 

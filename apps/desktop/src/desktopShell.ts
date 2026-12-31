@@ -284,6 +284,9 @@ export interface DesktopShellDeps {
   approvalQueue: McpApprovalQueue
   /** MCP 桥依赖（createDesktopMcpDeps 装配） */
   mcpDeps: McpBridgeDeps
+  /** store 就绪点回调（Critical 1：desktop setup 期 getStore()=null，init 赋值后调用——云 runner 经此
+   *  懒绑定 v2 冲突解决器；可选，不传零行为） */
+  onStoreReady?(s: VueStore): void
 }
 
 export interface DesktopShellController {
@@ -396,6 +399,8 @@ export function createDesktopShell(deps: DesktopShellDeps): DesktopShellControll
         }
       }
       deps.store.value = s
+      // store 就绪点（Critical 1）：desktop 云 runner 构造期 store=null，此处懒绑定 v2 冲突解决器
+      deps.onStoreReady?.(s)
       // D1 i18n 挂载：设置已从盘载入（含 locale），装入 i18n 供组件树 useI18n/$t
       deps.mountI18n(s)
       // 旧数据迁移（plan16 T14）：initStore 已完成解锁态判定，解锁态在此直接跑（幂等）；
