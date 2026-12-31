@@ -102,21 +102,41 @@ export interface S3BackendOptions {
   now?: () => Date
 }
 
+/** S3 请求构造/签名器：共享给 CloudBackend（单对象/备份列表）与 SyncStore 适配器。 */
+export interface S3Signer {
+  /** 归一化对象 key 前缀（无首尾斜杠；无前缀为空串）。 */
+  readonly prefix: string
+  /** path → 含 cred.prefix 的物理对象 key（去掉 path 前导斜杠）。 */
+  keyOf(path: string): string
+  /** path → 物理对象 URL（virtual-host 或 path-style，路径按 S3 规则 AWS uri-encode）。 */
+  urlOf(path: string): string
+  /** bucket 根 URL + canonical query string（ListObjectsV2 等 bucket 级请求）。 */
+  bucketUrl(query: Record<string, string>): string
+  signedHeadersOf(
+    method: string,
+    url: string,
+    body: Uint8Array | undefined,
+    query?: Record<string, string>,
+  ): Promise<Record<string, string>>
+}
+
 /**
- * S3 后端（SigV4 头签名，signed payload）。
+ * S3 URL 与 SigV4 头签名器（signed payload）。
  * 默认 AWS virtual-host style：https://{bucket}.s3.{region}.amazonaws.com/{key}；
  * 自定义 endpoint（MinIO 等）或 cred.forcePathStyle 强制 path-style：{endpoint|host}/{bucket}/{key}。
  */
-export function createS3Backend(cred: S3Cred, opts: S3BackendOptions = {}): CloudBackend {
+export function createS3Signer(cred: S3Cred, opts: S3BackendOptions = {}): S3Signer {
   const pathStyle = !!cred.endpoint || !!cred.forcePathStyle
   const endpoint = (cred.endpoint ?? `https://${cred.bucket}.s3.${cred.region}.amazonaws.com`).replace(/\/+$/, '')
-  const prefix = cred.prefix?.replace(/^\/+|\/+$/g, '')
+  const prefix = cred.prefix?.replace(/^\/+|\/+$/g, '') ?? ''
+  // virtual-host style：https://{bucket}.s3.{region}.amazonaws.com/{key}；path-style：{endpoint}/{bucket}/{key}
+  const base = `${endpoint}${pathStyle ? `/${cred.bucket}` : ''}`
   const keyOf = (path: string) => {
     const rel = path.replace(/^\/+/, '')
     return prefix ? `${prefix}/${rel}` : rel
   }
-  // virtual-host style：https://{bucket}.s3.{region}.amazonaws.com/{key}；path-style：{endpoint}/{bucket}/{key}
-  const urlOf = (path: string) => `${endpoint}${pathStyle ? `/${cred.bucket}` : ''}/${awsUriEncode(keyOf(path), false)}`
+  const urlOf = (path: string) => `${base}/${awsUriEncode(keyOf(path), false)}`
+  const bucketUrl = (query: Record<string, string>) => `${base}/?${buildCanonicalQueryString(query)}`
 
   const signedHeadersOf = async (method: string, url: string, body: Uint8Array | undefined, query?: Record<string, string>) => {
     const amzDate = toAmzDate((opts.now ?? (() => new Date()))())
@@ -149,6 +169,18 @@ export function createS3Backend(cred: S3Cred, opts: S3BackendOptions = {}): Clou
     if (cred.sessionToken) out['x-amz-security-token'] = cred.sessionToken
     return out
   }
+
+  return { prefix, keyOf, urlOf, bucketUrl, signedHeadersOf }
+}
+
+/**
+ * S3 后端（SigV4 头签名，signed payload）。
+ * 默认 AWS virtual-host style：https://{bucket}.s3.{region}.amazonaws.com/{key}；
+ * 自定义 endpoint（MinIO 等）或 cred.forcePathStyle 强制 path-style：{endpoint|host}/{bucket}/{key}。
+ */
+export function createS3Backend(cred: S3Cred, opts: S3BackendOptions = {}): CloudBackend {
+  const s3 = createS3Signer(cred, opts)
+  const { urlOf, signedHeadersOf, prefix } = s3
 
   return {
     id: 's3',
@@ -192,7 +224,7 @@ export function createS3Backend(cred: S3Cred, opts: S3BackendOptions = {}): Clou
       for (let page = 0; page < 10; page++) {
         const query: Record<string, string> = { 'list-type': '2', prefix: listPrefix }
         if (token !== null) query['continuation-token'] = token
-        const url = `${endpoint}${pathStyle ? `/${cred.bucket}` : ''}/?${buildCanonicalQueryString(query)}`
+        const url = s3.bucketUrl(query)
         const res = await cloudFetch(LABEL, url, { method: 'GET', headers: await signedHeadersOf('GET', url, undefined, query) }, proxyOf(cred))
         await ensureHttpOk(LABEL, res, 'GET')
         const xml = await res.text()

@@ -6,6 +6,7 @@ import { cloudFetch, ensureHttpOk, proxyOf } from '../backend'
 import { encodeBasicAuth } from '../basicAuth'
 import type { SyncStore } from '../../sync/versioned/types'
 import { resolveSyncRoot } from '../syncStore'
+import { decodeXmlText } from './xml'
 
 const LABEL = 'WebDAV'
 const KEY_ERROR = '无效的同步 key'
@@ -36,32 +37,6 @@ function safeDecode(segment: string): string {
   } catch {
     return segment
   }
-}
-
-const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
-
-function decodeXmlEntities(text: string): string {
-  return text.replace(/&(#(?:[xX][0-9a-fA-F]+|\d+)|amp|lt|gt|quot|apos);/g, (_m, ref: string) => {
-    if (ref[0] === '#') {
-      const isHex = ref.charAt(1).toLowerCase() === 'x'
-      const code = Number.parseInt(ref.slice(isHex ? 2 : 1), isHex ? 16 : 10)
-      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _m
-    }
-    return XML_ENTITIES[ref]!
-  })
-}
-
-/** 解码 href 文本：CDATA 段原样保留，其余部分解码 XML 实体（命名与数字字符引用）。 */
-function decodeXmlText(raw: string): string {
-  let out = ''
-  let last = 0
-  const cdataRe = /<!\[CDATA\[([\s\S]*?)\]\]>/g
-  for (const match of raw.matchAll(cdataRe)) {
-    const index = match.index!
-    out += decodeXmlEntities(raw.slice(last, index)) + match[1]!
-    last = index + match[0].length
-  }
-  return out + decodeXmlEntities(raw.slice(last))
 }
 
 interface DavEntry {

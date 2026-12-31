@@ -109,6 +109,8 @@ exports[`@totp/core 桶导出面（防漏导出/改名破坏消费方） > 导�
   "createMemoryStorage",
   "createOneDriveBackend",
   "createS3Backend",
+  "createS3Signer",
+  "createS3SyncStore",
   "createSyncEnvelope",
   "createSyncStore",
   "createVault",

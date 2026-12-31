@@ -1,16 +1,17 @@
 // packages/core/src/cloud/syncStore.ts
 // 带版本同步的 SyncStore 工厂与 provider 白名单。
-// 白名单仅在对应适配器通过 storeContract 契约测试后放行（当前仅 WebDAV）。
+// 白名单仅在对应适配器通过 storeContract 契约测试后放行（当前 WebDAV/S3）。
 import type { CloudCred } from './backend'
 import type { SyncStore } from '../sync/versioned/types'
 import { resolveObjectPath } from './targetPath'
 import { createWebdavSyncStore } from './syncStores/webdavSyncStore'
+import { createS3SyncStore } from './syncStores/s3SyncStore'
 
-export { createWebdavSyncStore }
+export { createS3SyncStore, createWebdavSyncStore }
 
 export type SyncStoreProvider = 'webdav' | 's3' | 'gdrive' | 'onedrive' | 'gist'
 
-const VERSIONED_SYNC_PROVIDERS: readonly SyncStoreProvider[] = ['webdav']
+const VERSIONED_SYNC_PROVIDERS: readonly SyncStoreProvider[] = ['webdav', 's3']
 
 export function isVersionedSyncProvider(id: SyncStoreProvider): boolean {
   return VERSIONED_SYNC_PROVIDERS.includes(id)
@@ -26,6 +27,7 @@ export function createSyncStore(cred: CloudCred): SyncStore {
     case 'webdav':
       return createWebdavSyncStore(cred)
     case 's3':
+      return createS3SyncStore(cred)
     case 'gdrive':
     case 'onedrive':
     case 'gist':
