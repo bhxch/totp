@@ -16,8 +16,8 @@ export type SyncStoreProvider = 'webdav' | 's3' | 'gdrive' | 'onedrive' | 'gist'
 
 const VERSIONED_SYNC_PROVIDERS: readonly SyncStoreProvider[] = ['webdav', 's3', 'gdrive', 'onedrive', 'gist']
 
-export function isVersionedSyncProvider(id: SyncStoreProvider): boolean {
-  return VERSIONED_SYNC_PROVIDERS.includes(id)
+export function isVersionedSyncProvider(id: string): id is SyncStoreProvider {
+  return (VERSIONED_SYNC_PROVIDERS as readonly string[]).includes(id)
 }
 
 /** 带版本同步根路径：在既有单对象路径后追加 .sync，与旧单对象文件并存互不覆盖。 */

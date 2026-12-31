@@ -169,8 +169,80 @@ export async function syncMultipleTargets(opts: {
     }
   }
 
-  // ---- replica 收敛复制：逐个以 final 为本地内容，跳过/推平/并入 ----
-  for (const t of replicas) {
+  // ---- replica 收敛复制：逐个以 final 为本地内容，跳过/推平/并入（逻辑抽至 syncReplicaTargets） ----
+  const replicaResult = await syncReplicaTargets({
+    replicas,
+    vaultJson: final,
+    password,
+    profile,
+    deviceId,
+    mode,
+    onConflictBackup,
+  })
+  results.push(...replicaResult.results)
+  conflicts.push(...replicaResult.conflicts)
+  final = replicaResult.finalVaultJson
+  Object.assign(states, replicaResult.states)
+
+  // states 恒含所有参与目标：primary 键补齐（preview/失败/in-sync=原样）；
+  // preview 模式全键原样，宿主不得持久化
+  states[primary.key] = states[primary.key] ?? primary.state
+
+  return { results, finalVaultJson: final, adopted: final !== vaultJson, conflicts, states }
+}
+
+/**
+ * replica 收敛复制（由 syncMultipleTargets 抽出，行为不变；v2 primary 编排复用同一收敛流程）：
+ * 逐个以 vaultJson 为「本地内容」跑 syncWithCloudRev（state=replica 自身 state）：
+ * - 云端与 final 一致且 rev 未动 → in-sync 零写；
+ * - 云端未动、final 较新 → uploaded 推平（v3 头 rev=remoteRev+1 / baseRev=remoteRev / baseContentHash
+ *   为远端旧内容 hash，由 syncOrchestrator uploaded 分支生成；云端无对象时 rev 从 replica 已知时钟续起）；
+ * - 云端较新且 final 未动（相对 replica 基线）→ downloaded：误配置/漂移保护——远端内容先按
+ *   `mergeVaults(null, ours=final, theirs=replica内容)` 两方并入 final（base 未知，防丢），随后以
+ *   「远端现值」刷新 replica 基线再调一次 syncWithCloudRev 完成推平；
+ * - 双方都动 → merged：syncWithCloudRev 已合并并上传，final 采纳合并结果。
+ * 推平失败记 convergeError 不覆盖原 outcome；单 replica 失败不阻断其余。
+ * 仅处理 `source.enabled && source.role === 'replica'` 的目标；states 仅含参与 replica 键，
+ * preview 模式全键为入参原样（宿主不得持久化）。`adopted = finalVaultJson !== vaultJson`。
+ */
+export async function syncReplicaTargets(opts: {
+  replicas: MultiTargetInput[]
+  vaultJson: string
+  password: string
+  profile?: KdfProfile
+  deviceId: string
+  mode?: 'apply' | 'preview'
+  onConflictBackup?: (key: string, bytes: Uint8Array) => ConflictBackupResult
+}): Promise<{
+  results: TargetResult[]
+  finalVaultJson: string
+  adopted: boolean
+  conflicts: EntryConflict[]
+  states: Record<string, SourceSyncState>
+}> {
+  const { replicas, vaultJson, password, profile, deviceId, onConflictBackup } = opts
+  const mode = opts.mode ?? 'apply'
+  const activeReplicas = replicas.filter((t) => t.source.enabled && t.source.role === 'replica')
+  const results: TargetResult[] = []
+  const states: Record<string, SourceSyncState> = {}
+  const conflicts: EntryConflict[] = []
+  let final = vaultJson
+
+  const runSync = (t: MultiTargetInput, vault: string, state: SourceSyncState) =>
+    syncWithCloudRev({
+      backend: t.backend,
+      path: t.path,
+      readPath: t.readPath,
+      vaultJson: vault,
+      password,
+      profile,
+      state,
+      deviceId,
+      mode,
+      onConflictBackup: (bytes) => onConflictBackup?.(t.key, bytes),
+    })
+
+  for (const t of activeReplicas) {
     const result: TargetResult = { key: t.key, outcome: null }
     try {
       let r = await runSync(t, final, t.state)
@@ -216,10 +288,6 @@ export async function syncMultipleTargets(opts: {
     }
     results.push(result)
   }
-
-  // states 恒含所有参与目标：primary 键补齐（preview/失败/in-sync=原样）；
-  // preview 模式全键原样，宿主不得持久化
-  states[primary.key] = states[primary.key] ?? primary.state
 
   return { results, finalVaultJson: final, adopted: final !== vaultJson, conflicts, states }
 }
