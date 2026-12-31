@@ -27,15 +27,15 @@ function isNonEmptyString(x: unknown): x is string {
   return typeof x === 'string' && x.length > 0
 }
 
-/** 作为云端 key 片段/修订标识的安全字符串：非空且不含路径分隔符与 `..` */
+/** 作为云端 key 片段/修订标识的安全字符串：非空、限长且不含路径分隔符、`..`、`%` 与控制字符 */
 function isSafeId(x: unknown): x is string {
-  return (
-    typeof x === 'string' &&
-    x.length > 0 &&
-    !x.includes('/') &&
-    !x.includes('\\') &&
-    !x.includes('..')
-  )
+  if (typeof x !== 'string' || x.length === 0 || x.length > 256) return false
+  if (x.includes('/') || x.includes('\\') || x.includes('..') || x.includes('%')) return false
+  for (let i = 0; i < x.length; i++) {
+    const code = x.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  return true
 }
 
 function isPositiveInt(x: unknown): x is number {
@@ -259,8 +259,9 @@ export function serializeRef(head: string, updatedAt: number): Uint8Array {
   return UTF8_ENCODER.encode(JSON.stringify({ format: 1, head, updatedAt }))
 }
 
-/** 解析 `refs/<deviceId>.json`；任何畸形输入返回 null，绝不抛错，忽略额外字段 */
+/** 解析 `refs/<deviceId>.json`；任何畸形输入返回 null，绝不抛错，忽略额外字段（限长拒绝超大对象） */
 export function parseRef(bytes: Uint8Array): RefDoc | null {
+  if (!(bytes instanceof Uint8Array) || bytes.length > 4096) return null
   try {
     const parsed: unknown = JSON.parse(UTF8_DECODER.decode(bytes))
     if (!isRecord(parsed)) return null

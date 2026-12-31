@@ -1,0 +1,573 @@
+// packages/core/test/versionedSync/migration.test.ts
+// Task 8：旧格式导入与共存 M-01..M-07（引擎级；旧对象为复用 backup/envelope 的真实密文对象，真实 HTTP）。
+import { afterEach, describe, expect, it } from 'vitest'
+import type { OtpEntry, Tag, Vault } from '../../src/model'
+import type { RevisionDoc } from '../../src/sync/versioned/types'
+import type { VersionedLegacyReader } from '../../src/sync/versioned/engine'
+import type { SyncLease, SyncLeaseHandle } from '../../src/sync/versioned/types'
+import { openBackupEnvelope, createBackupEnvelope } from '../../src/backup/envelope'
+import { canonicalJson, sha256HexSync } from '../../src/cloud/canonical'
+import { encodeBasicAuth } from '../../src/cloud/basicAuth'
+import { stripVaultRev } from '../../src/sync/versioned/stamps'
+import { parseRef } from '../../src/sync/versioned/revisionDoc'
+import { createSyncEnv, edit, sync, converged, drain, type SyncEnv, type SyncPeer, type SyncCallOverrides } from './helpers/syncFixture'
+import { expectNoViolations, expectZeroWrite } from './helpers/webdavAssertions'
+
+const envs: SyncEnv[] = []
+
+afterEach(async () => {
+  for (const env of envs.splice(0)) await env.close()
+})
+
+async function makeEnv(opts?: Parameters<typeof createSyncEnv>[0]): Promise<SyncEnv> {
+  const env = await createSyncEnv(opts)
+  envs.push(env)
+  return env
+}
+
+function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
+  return {
+    uuid,
+    type: 'totp',
+    issuer: 'Issuer',
+    label: uuid,
+    secret: 'JBSWY3DPEHPK3PXP',
+    algorithm: 'SHA1',
+    digits: 6,
+    period: 30,
+    tagIds: [],
+    order: 0,
+    createdAt: 100,
+    updatedAt: 100,
+    ...overrides,
+  }
+}
+
+function mkTag(id: string, name: string): Tag {
+  return { id, name }
+}
+
+function mkVault(entries: OtpEntry[] = [], tags: Tag[] = []): Vault {
+  return { version: 2, entries, tags, updatedAt: 1000 }
+}
+
+function findEntry(vault: Vault, uuid: string): OtpEntry {
+  const found = vault.entries.find((e) => e.uuid === uuid)
+  if (!found) throw new Error(`缺少条目 ${uuid}`)
+  return found
+}
+
+function notBusy<T extends { action: string }>(r: T): Exclude<T, { action: 'busy' }> {
+  if (r.action === 'busy') throw new Error('unexpected busy')
+  return r as Exclude<T, { action: 'busy' }>
+}
+
+function canonicalVaultHash(vaultJson: string): string {
+  try {
+    const parsed = JSON.parse(vaultJson) as Vault
+    return sha256HexSync(canonicalJson(stripVaultRev(parsed)))
+  } catch {
+    return sha256HexSync(vaultJson)
+  }
+}
+
+interface LegacyHost {
+  path: string
+  reader: VersionedLegacyReader
+  loadCalls: number
+  events: string[]
+  password: string
+  setPassword(password: string): void
+  hash: string | null
+  setVault(vault: Vault, opts?: { password?: string; v3?: boolean }): Promise<string>
+  setRaw(bytes: Uint8Array | null): void
+  bytes(): Uint8Array | null
+}
+
+function createLegacyHost(env: SyncEnv, peer: SyncPeer, events: string[] = []): LegacyHost {
+  const path = 'legacy-old-object.bin'
+  const host: LegacyHost = {
+    path,
+    loadCalls: 0,
+    events,
+    password: peer.password,
+    hash: null,
+    setPassword(password) { host.password = password },
+    async setVault(vault, opts = {}) {
+      const password = opts.password ?? host.password
+      const base = await createBackupEnvelope(JSON.stringify(vault), password, env.profile)
+      const envelope = opts.v3
+        ? { ...base, v: 3, sync: { rev: 1, deviceId: 'old-client', baseRev: 0, baseContentHash: '0' } }
+        : base
+      const bytes = new TextEncoder().encode(JSON.stringify(envelope))
+      env.server.seedObject(path, bytes)
+      host.hash = canonicalVaultHash(JSON.stringify(vault))
+      return host.hash
+    },
+    setRaw(bytes) {
+      if (bytes === null) env.server.deleteObject(path)
+      else env.server.seedObject(path, bytes)
+    },
+    bytes() {
+      return env.server.readObject(path)
+    },
+    reader: {
+      async load() {
+        host.loadCalls++
+        host.events.push('legacy.load')
+        const res = await fetch(`${env.server.url()}/${path}`, {
+          headers: { Authorization: encodeBasicAuth(peer.cred.username, peer.cred.password) },
+        })
+        if (res.status === 404 || res.status === 409) {
+          await res.arrayBuffer()
+          return null
+        }
+        if (!res.ok) throw new Error(`读取旧格式对象失败（HTTP ${res.status}）`)
+        const text = await res.text()
+        let envelope: unknown
+        try {
+          envelope = JSON.parse(text)
+        } catch {
+          throw new Error('旧格式对象无效：信封 JSON 无法解析')
+        }
+        const vaultJson = await openBackupEnvelope(envelope, host.password)
+        return { vaultJson, hash: canonicalVaultHash(vaultJson) }
+      },
+    },
+  }
+  return host
+}
+
+function legacySync(peer: SyncPeer, host: LegacyHost, overrides: SyncCallOverrides = {}) {
+  return peer.sync({ legacy: host.reader, ...overrides })
+}
+
+async function listNamespacedKeys(env: SyncEnv): Promise<string[]> {
+  return env.server.listKeys(`${env.root}/`, { includeHidden: true })
+}
+
+describe('M-01 首次迁移：旧对象解出并作为无父首修订发布，旧对象不动', () => {
+  it('v3 旧对象被采纳为 parents=[] 首修订；旧对象字节不变、零删除；下轮零写；旧格式 stamps 为 legacy-import', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const legacyVault = mkVault([mkEntry('x1', { note: 'from-legacy' })], [mkTag('t1', 'Work')])
+    await host.setVault(legacyVault, { v3: true })
+    const oldBytes = host.bytes()!
+    const mark = env.server.mark()
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('uploaded')
+    const rootId = res.state.localHead!
+    expect(rootId).toBe(res.newRevisionId)
+    expect(res.state.pendingPublish).toBe(false)
+    expect(res.state.legacyImportedHash).toBe(host.hash)
+    expect(res.state.headDoc!.parents).toEqual([])
+    expect(res.state.headDoc!.deviceId).toBe(a.deviceId)
+    expect(res.state.headDoc!.generation).toBe(1)
+    expect(res.state.headDoc!.logicalTime).toBe(1)
+    expect(JSON.parse(JSON.stringify(await a.readVault()))).toEqual(legacyVault)
+    // 旧对象字节不变、未被删除/改写；新命名空间只有 refs/revisions 布局
+    expect(host.bytes()).toEqual(oldBytes)
+    expect(env.server.since(mark).some((e) => e.method === 'DELETE' && e.path === host.path)).toBe(false)
+    expect(env.server.since(mark).some((e) => e.method === 'PUT' && e.path === host.path)).toBe(false)
+    for (const key of await listNamespacedKeys(env)) {
+      expect(key.startsWith(`${env.root}/refs/`) || key.startsWith(`${env.root}/revisions/`), key).toBe(true)
+    }
+    // 首修订内容与 legacy-import 合成戳
+    const graph = await env.loadGraph()
+    const root: RevisionDoc = graph.nodes.get(rootId)!
+    expect(root.parents).toEqual([])
+    expect(root.vault.entries.map((e) => e.uuid)).toEqual(['x1'])
+    expect(root.stamps.entries['x1']!.present).toEqual({ logicalTime: 1, deviceId: 'legacy-import' })
+    expect(root.stamps.tags['t1']!.name).toEqual({ logicalTime: 1, deviceId: 'legacy-import' })
+    // 下轮零写；旧对象哈希不变
+    const mark2 = env.server.mark()
+    const again = notBusy(await legacySync(a, host))
+    expect(again.action).toBe('in-sync')
+    expectZeroWrite(env.server, mark2)
+    expect(again.state.legacyImportedHash).toBe(host.hash)
+    expectNoViolations(env.server)
+  })
+})
+
+describe('M-02 首次迁移 + 本地已有未同步改动：本地与旧对象两方合并为首个根修订', () => {
+  it('本地 vault 非空且旧对象存在：两个独立根 mergeState(null) 为首根，双方内容不丢、冲突保留', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const legacyVault = mkVault([
+      mkEntry('x1', { note: 'legacy-note', order: 1 }),
+      mkEntry('legacyOnly', { order: 2 }),
+    ])
+    await host.setVault(legacyVault)
+    const localVault = mkVault([
+      mkEntry('x1', { note: 'local-note', order: 1 }),
+      mkEntry('localOnly', { order: 3 }),
+    ])
+    await a.writeVault(localVault)
+    const oldBytes = host.bytes()!
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('uploaded')
+    expect(res.state.headDoc!.parents).toEqual([])
+    expect(res.state.headDoc!.generation).toBe(1)
+    expect(res.state.headDoc!.logicalTime).toBe(1)
+    const vault = await a.readVault()
+    expect(vault.entries.map((e) => e.uuid).sort()).toEqual(['legacyOnly', 'localOnly', 'x1'])
+    // 同字段不同值 → 冲突记录保留双方；胜者与最终值一致
+    const conflicts = res.state.workingMeta.conflicts
+    const xConflict = conflicts.find((c) => c.targetId === 'x1' && c.field === 'note')
+    expect(xConflict).toBeDefined()
+    expect(JSON.stringify(xConflict)).toContain('local-note')
+    expect(JSON.stringify(xConflict)).toContain('legacy-note')
+    expect(findEntry(vault, 'x1').note).toBe(xConflict!.sides[xConflict!.winner]!.value)
+    expect(res.state.legacyImportedHash).toBe(host.hash)
+    expect(host.bytes()).toEqual(oldBytes)
+    const mark = env.server.mark()
+    expect(notBusy(await legacySync(a, host)).action).toBe('in-sync')
+    expectZeroWrite(env.server, mark)
+  })
+})
+
+describe('M-03 旧客户端继续写旧对象：hash 变化时作为无父来源合并，不改旧对象', () => {
+  it('迁移后旧对象新增条目/删除项：新 hash 触发合成根合并（缺失不推断删除），更新 legacyImportedHash 且不重复导入', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const v1 = mkVault([mkEntry('x1', { note: 'v1' })])
+    const h1 = await host.setVault(v1)
+    const first = notBusy(await legacySync(a, host))
+    expect(first.action).toBe('uploaded')
+    const rootId = first.state.localHead!
+    expect(first.state.legacyImportedHash).toBe(h1)
+    // 旧客户端写入 v2：新增 oldNew，删除 x1（无墓碑；降级合并不得据此删除 x1）
+    const v2 = mkVault([mkEntry('oldNew', { note: 'from-old', order: 5 })])
+    const h2 = await host.setVault(v2)
+    expect(h2).not.toBe(h1)
+    const oldBytesV2 = host.bytes()!
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('merged')
+    expect(res.state.localHead).not.toBe(rootId)
+    expect(res.state.legacyImportedHash).toBe(h2)
+    const vault = await a.readVault()
+    expect(findEntry(vault, 'x1').note).toBe('v1')
+    expect(findEntry(vault, 'oldNew').note).toBe('from-old')
+    expect(res.state.headDoc!.parents).toContain(rootId)
+    // 合成旧来源不写入云端 revisions（只落地合并修订）
+    expect(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)).not.toBeNull()
+    expect(host.bytes()).toEqual(oldBytesV2)
+    // 同 hash 再同步：不重复导入、零写
+    const mark = env.server.mark()
+    const again = notBusy(await legacySync(a, host))
+    expect(again.action).toBe('in-sync')
+    expectZeroWrite(env.server, mark)
+    expect(again.state.legacyImportedHash).toBe(h2)
+    expectNoViolations(env.server)
+  })
+  it('合成旧来源与合并修订 id 碰撞时避让：newId 持续碰撞仍生成唯一合法 id', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    await host.setVault(mkVault([mkEntry('x1', { note: 'v1' })]))
+    const first = notBusy(await legacySync(a, host))
+    const rootId = first.state.localHead!
+    await host.setVault(mkVault([mkEntry('x1', { note: 'v1' }), mkEntry('oldNew', { order: 2 })]))
+    const res = notBusy(await legacySync(a, host, { newId: () => rootId }))
+    expect(res.action).toBe('merged')
+    expect(res.newRevisionId).toBeDefined()
+    expect(res.newRevisionId).not.toBe(rootId)
+    expect(res.state.headDoc!.parents).toEqual([rootId])
+    expect(findEntry(await a.readVault(), 'oldNew').uuid).toBe('oldNew')
+    const graph = await env.loadGraph()
+    expect(graph.nodes.has(res.newRevisionId!)).toBe(true)
+    expect(graph.refs.get(a.deviceId)!.head).toBe(res.newRevisionId)
+  })
+})
+
+describe('M-04 旧对象不再变化：仅每轮一次旧对象读取，不重复导入', () => {
+  it('连续多轮同步旧 hash 不变：load 每轮调用一次、修订数不增、零写；其他端更新正常纳入', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const vault = mkVault([mkEntry('x1', { note: 'legacy' })])
+    const hash = await host.setVault(vault)
+    const first = notBusy(await legacySync(a, host))
+    const rootId = first.state.localHead!
+    const loadsAfterFirst = host.loadCalls
+    expect(loadsAfterFirst).toBe(1)
+    const nodesBefore = (await env.loadGraph()).nodes.size
+    for (let i = 0; i < 3; i++) {
+      const mark = env.server.mark()
+      const r = notBusy(await legacySync(a, host))
+      expect(r.action).toBe('in-sync')
+      expectZeroWrite(env.server, mark)
+      expect(r.state.legacyImportedHash).toBe(hash)
+      expect(host.loadCalls).toBe(loadsAfterFirst + i + 1)
+      expect((await env.loadGraph()).nodes.size).toBe(nodesBefore)
+    }
+    // 其他端正常更新：legacy hash 稳定、旧内容不重复
+    const b = env.addPeer('b')
+    expect(notBusy(await sync(b)).action).toBe('downloaded')
+    await edit(b, (v) => { v.entries.push(mkEntry('b1', { order: 1 })); v.updatedAt = 2001 })
+    await sync(b)
+    const ra = notBusy(await legacySync(a, host))
+    expect(ra.action).toBe('downloaded')
+    expect(ra.state.legacyImportedHash).toBe(hash)
+    expect(ra.state.localHead).not.toBe(rootId)
+    expect(findEntry(await a.readVault(), 'x1').note).toBe('legacy')
+    expect(findEntry(await a.readVault(), 'b1').order).toBe(1)
+    await drain([a, b])
+    expect(await converged([a, b])).toBe(true)
+  })
+})
+
+describe('M-05 顺序：租约获取 → 旧对象读取 → refs/revisions', () => {
+  it('legacy.load 在租约内、任何 refs/revisions 请求之前调用，旧对象只读', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const events: string[] = []
+    const host = createLegacyHost(env, a, events)
+    await host.setVault(mkVault([mkEntry('legacy1')]))
+    const lease: SyncLease = {
+      async acquire(key): Promise<SyncLeaseHandle | null> {
+        events.push('lease.acquire')
+        const handle = await a.lease.acquire(key)
+        if (handle === null) return null
+        return {
+          release: async () => {
+            events.push('lease.release')
+            await handle.release()
+          },
+        }
+      },
+    }
+    const mark = env.server.mark()
+    const res = notBusy(await legacySync(a, host, { lease }))
+    expect(res.action).toBe('uploaded')
+    expect(events.slice(0, 2)).toEqual(['lease.acquire', 'legacy.load'])
+    expect(events.at(-1)).toBe('lease.release')
+    const log = env.server.since(mark)
+    const legacyGetIdx = log.findIndex((e) => e.method === 'GET' && e.path === host.path)
+    const firstSyncRootIdx = log.findIndex((e) => e.path.startsWith(`${env.root}/`))
+    expect(legacyGetIdx).toBeGreaterThanOrEqual(0)
+    expect(firstSyncRootIdx).toBeGreaterThan(legacyGetIdx)
+    expect(log.some((e) => (e.method === 'PUT' || e.method === 'DELETE') && e.path === host.path)).toBe(false)
+  })
+})
+
+describe('M-06 旧对象损坏/口令不匹配：本轮失败、零云端写、旧对象保留，修复后可继续', () => {
+  it('口令错误与损坏信封均在云端写前失败；本地不变、旧对象字节不变；修复后成功迁移', async () => {
+    // (a) 旧对象口令与当前同步口令不匹配
+    {
+      const env = await makeEnv({ password: '旧口令' })
+      const a = env.addPeer('a', { password: '新口令' })
+      const host = createLegacyHost(env, a)
+      await host.setVault(mkVault([mkEntry('x1')]), { password: '旧口令' })
+      const oldBytes = host.bytes()!
+      const stateBefore = await a.readState()
+      const vaultBefore = await a.readVaultJson()
+      const mark = env.server.mark()
+      await expect(legacySync(a, host)).rejects.toThrow()
+      expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+      expect(await a.readState()).toEqual(stateBefore)
+      expect(await a.readVaultJson()).toBe(vaultBefore)
+      expect(host.bytes()).toEqual(oldBytes)
+      // 修复：旧对象以新口令重新封装（旧客户端/迁移修复），同步成功
+      await host.setVault(mkVault([mkEntry('x1')]), { password: '新口令' })
+      const fixed = notBusy(await legacySync(a, host))
+      expect(fixed.action).toBe('uploaded')
+      expect(findEntry(await a.readVault(), 'x1').uuid).toBe('x1')
+    }
+    // (b) 旧对象字节损坏（非信封 JSON）
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const host = createLegacyHost(env, a)
+      host.setRaw(new TextEncoder().encode('{bad legacy'))
+      const oldBytes = host.bytes()!
+      const stateBefore = await a.readState()
+      const vaultBefore = await a.readVaultJson()
+      const mark = env.server.mark()
+      await expect(legacySync(a, host)).rejects.toThrow()
+      expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+      expect(await a.readState()).toEqual(stateBefore)
+      expect(await a.readVaultJson()).toBe(vaultBefore)
+      expect(host.bytes()).toEqual(oldBytes)
+      await host.setVault(mkVault([mkEntry('y1')]))
+      const ok = notBusy(await legacySync(a, host))
+      expect(ok.action).toBe('uploaded')
+      expect(findEntry(await a.readVault(), 'y1').uuid).toBe('y1')
+    }
+  })
+  it('旧对象信封可解密但 vault JSON 非法/结构非法：写前失败、本地不变，修复后继续', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const utf8 = new TextEncoder()
+    for (const [label, plain, expected] of [
+      ['invalid-json', '{bad vault', 'vault JSON 无法解析'],
+      ['invalid-shape', JSON.stringify({ version: 2, entries: 'nope' }), 'vault 结构校验失败'],
+    ] as const) {
+      const envelope = await createBackupEnvelope(plain, host.password, env.profile)
+      host.setRaw(utf8.encode(JSON.stringify(envelope)))
+      const stateBefore = await a.readState()
+      const vaultBefore = await a.readVaultJson()
+      const mark = env.server.mark()
+      await expect(legacySync(a, host), label).rejects.toThrow(expected)
+      expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+      expect(await a.readState()).toEqual(stateBefore)
+      expect(await a.readVaultJson()).toBe(vaultBefore)
+    }
+    await host.setVault(mkVault([mkEntry('ok1')]))
+    expect(notBusy(await legacySync(a, host)).action).toBe('uploaded')
+  })
+})
+
+describe('M-07 等价旧对象与无旧对象场景：不自造无意义修订/空修订', () => {
+  it('旧对象与 v2 当前头规范等价：只记录 legacyImportedHash、不新增修订、零写', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const vault = mkVault([mkEntry('x1', { note: 'same' })], [mkTag('t1', 'T')])
+    await a.writeVault(vault)
+    const first = notBusy(await sync(a))
+    expect(first.action).toBe('uploaded')
+    const headId = first.state.localHead!
+    const headRefBytes = env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!
+    const hash = await host.setVault(vault)
+    const oldBytes = host.bytes()!
+    const mark = env.server.mark()
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('in-sync')
+    expect(res.state.localHead).toBe(headId)
+    expect(res.state.legacyImportedHash).toBe(hash)
+    expectZeroWrite(env.server, mark)
+    expect(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)).toEqual(headRefBytes)
+    expect(host.bytes()).toEqual(oldBytes)
+    expect((await env.loadGraph()).nodes.size).toBe(1)
+    expect(parseRef(headRefBytes)!.head).toBe(headId)
+    const mark2 = env.server.mark()
+    const again = notBusy(await legacySync(a, host))
+    expect(again.action).toBe('in-sync')
+    expect(again.state.legacyImportedHash).toBe(hash)
+    expectZeroWrite(env.server, mark2)
+  })
+
+  it('旧对象不存在：本地非空以首修订发布；本地空库 in-sync 零写且无空修订', async () => {
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const host = createLegacyHost(env, a)
+      await a.writeVault(mkVault([mkEntry('n1')]))
+      const res = notBusy(await legacySync(a, host))
+      expect(res.action).toBe('uploaded')
+      expect(res.state.headDoc!.parents).toEqual([])
+      expect(res.state.legacyImportedHash).toBeNull()
+      expect(host.loadCalls).toBe(1)
+    }
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const host = createLegacyHost(env, a)
+      const mark = env.server.mark()
+      const res = notBusy(await legacySync(a, host))
+      expect(res.action).toBe('in-sync')
+      expect(res.state.localHead).toBeNull()
+      expect(res.state.headDoc).toBeNull()
+      expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+      expect((await env.loadGraph()).nodes.size).toBe(0)
+      expect(host.loadCalls).toBe(1)
+    }
+  })
+})
+
+describe('pull 模式下的旧格式导入：零云写、pending 发布', () => {
+  it('pull 空本地采纳旧对象：pending 根修订 + 应用旧 vault、零 put/delete；apply 补发布', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const legacyVault = mkVault([mkEntry('x1', { note: 'legacy-pull' })], [mkTag('t1', 'T')])
+    const hash = await host.setVault(legacyVault)
+    const oldBytes = host.bytes()!
+    const mark = env.server.mark()
+    const pulled = notBusy(await legacySync(a, host, { mode: 'pull' }))
+    expect(pulled.action).toBe('uploaded')
+    expect(pulled.state.pendingPublish).toBe(true)
+    expect(pulled.applied).toBe(true)
+    expect(pulled.state.legacyImportedHash).toBe(hash)
+    expect(pulled.state.headDoc!.parents).toEqual([])
+    expect(pulled.state.headDoc!.stamps.entries['x1']!.present).toEqual({ logicalTime: 1, deviceId: 'legacy-import' })
+    expect(JSON.parse(JSON.stringify(await a.readVault()))).toEqual(legacyVault)
+    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+    expect(env.server.readObject(`${env.root}/revisions/${pulled.state.localHead}.rev`)).toBeNull()
+    expect(host.bytes()).toEqual(oldBytes)
+    const applied = notBusy(await legacySync(a, host))
+    expect(applied.action).toBe('uploaded')
+    expect(applied.state.pendingPublish).toBe(false)
+    expect(applied.state.legacyImportedHash).toBe(hash)
+    expect(env.server.readObject(`${env.root}/revisions/${applied.state.localHead}.rev`)).not.toBeNull()
+    expect(host.bytes()).toEqual(oldBytes)
+    const mark2 = env.server.mark()
+    expect(notBusy(await legacySync(a, host)).action).toBe('in-sync')
+    expectZeroWrite(env.server, mark2)
+  })
+
+  it('pull 本地非空 + 旧对象：两方合并为 pending 根修订并应用合并后 vault、零云写', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    await host.setVault(mkVault([mkEntry('legacyOnly', { order: 1 })]))
+    await a.writeVault(mkVault([mkEntry('localOnly', { order: 2 })]))
+    const stateBefore = await a.readState()
+    const vaultBefore = await a.readVaultJson()
+    // 应用失败：状态不前移、零云写
+    const mark = env.server.mark()
+    await expect(
+      legacySync(a, host, { mode: 'pull', applyVaultJson: async () => { throw new Error('pull apply boom') } }),
+    ).rejects.toThrow('pull apply boom')
+    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+    expect(await a.readState()).toEqual(stateBefore)
+    expect(await a.readVaultJson()).toBe(vaultBefore)
+    const pulled = notBusy(await legacySync(a, host, { mode: 'pull' }))
+    expect(pulled.action).toBe('uploaded')
+    expect(pulled.applied).toBe(true)
+    expect(pulled.state.pendingPublish).toBe(true)
+    expect(pulled.state.headDoc!.parents).toEqual([])
+    const vault = await a.readVault()
+    expect(vault.entries.map((e) => e.uuid).sort()).toEqual(['legacyOnly', 'localOnly'])
+    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+    expect(stateBefore.localHead).toBeNull()
+    expect(vaultBefore).not.toBe(JSON.stringify(vault))
+    const applied = notBusy(await legacySync(a, host))
+    expect(applied.state.pendingPublish).toBe(false)
+    expect(findEntry(await a.readVault(), 'legacyOnly').uuid).toBe('legacyOnly')
+  })
+
+  it('pull 已有头 + 旧对象变化：合成旧来源并入 pending 合并修订、零云写、更新 hash；apply 发布', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    const v1 = mkVault([mkEntry('x1', { note: 'v1' })])
+    await host.setVault(v1)
+    const first = notBusy(await legacySync(a, host))
+    const head1 = first.state.localHead!
+    const v2 = mkVault([mkEntry('x1', { note: 'v1' }), mkEntry('oldNew', { order: 3 })])
+    const hash2 = await host.setVault(v2)
+    const oldBytes = host.bytes()!
+    const mark = env.server.mark()
+    const pulled = notBusy(await legacySync(a, host, { mode: 'pull' }))
+    expect(pulled.action).toBe('merged')
+    expect(pulled.applied).toBe(true)
+    expect(pulled.state.pendingPublish).toBe(true)
+    expect(pulled.state.legacyImportedHash).toBe(hash2)
+    expect(pulled.state.localHead).not.toBe(head1)
+    expect(pulled.state.headDoc!.parents).toEqual([head1])
+    expect(findEntry(await a.readVault(), 'oldNew').order).toBe(3)
+    expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
+    expect(env.server.readObject(`${env.root}/revisions/${pulled.state.localHead}.rev`)).toBeNull()
+    expect(host.bytes()).toEqual(oldBytes)
+    const applied = notBusy(await legacySync(a, host))
+    expect(applied.state.pendingPublish).toBe(false)
+    expect(applied.state.legacyImportedHash).toBe(hash2)
+    expect(findEntry(await a.readVault(), 'oldNew').order).toBe(3)
+  })
+})

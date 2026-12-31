@@ -591,13 +591,12 @@ describe('租约 busy 与错误零破坏', () => {
     expect(findEntry(va, 'y1').order).toBe(1)
   })
 
-  it('mode:pull / legacy 未实现时显式抛错，不静默走 apply 且零云请求', async () => {
+  it('未知 mode 显式抛错，不静默走 apply 且零云请求', async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     await a.writeVault(mkVault([mkEntry('x1')]))
     const mark = env.server.mark()
-    await expect(a.sync({ mode: 'pull' })).rejects.toThrow('pull 模式尚未实现')
-    await expect(a.sync({ legacy: { load: async () => null } })).rejects.toThrow('旧格式导入尚未实现')
+    await expect(a.sync({ mode: 'bogus' as never })).rejects.toThrow('不支持的版本化同步模式：bogus')
     expect(env.server.since(mark)).toEqual([])
     expect((await a.readState()).localHead).toBeNull()
     expect((await a.sync()).action).toBe('uploaded')
