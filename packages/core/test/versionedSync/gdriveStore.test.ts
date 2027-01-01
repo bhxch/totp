@@ -747,7 +747,7 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     fake2.install()
     const store2 = createGDriveSyncStore(defaultCred())
     await store2.put('newdir/f.json', textBytes('f'))
-    expect(newdirQueries).toBe(3) // ensureFolder 前查/后查 + put 跨候选 findFolders 各一次
+    expect(newdirQueries).toBe(2) // ensureFolder 前查 + 后查各一次；findFolders 复用目录缓存不再查询
     const syncFolder = fake2.foldersNamed('totp-backup.totpbackup.sync', 'root')[0]!
     const newdirFolder = fake2.foldersNamed('newdir', syncFolder.id)[0]!
     expect(fake2.filesNamed('f.json', newdirFolder.id)).toHaveLength(1)
@@ -901,8 +901,10 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     const refKeys = ['refs/1.json', 'refs/2.json', 'refs/3.json']
     for (const key of refKeys) await store.put(key, textBytes(key))
 
+    // 新建 store 实例（模拟下一轮同步新 store：无目录缓存）验证根目录查找 + 全量分页
     fake.calls = []
-    expect(await store.list('')).toEqual([...keys, ...refKeys].sort())
+    const fresh = createGDriveSyncStore(defaultCred())
+    expect(await fresh.list('')).toEqual([...keys, ...refKeys].sort())
     const tokenCalls = fake.calls.filter((call) => call.query.pageToken !== undefined)
     expect(tokenCalls.length).toBeGreaterThanOrEqual(3)
     expect(tokenCalls.some((call) => call.query.pageToken === 'pg/2+x==')).toBe(true)
@@ -916,13 +918,37 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     expect(fake.calls[0]!.query.q).toBe(
       `name='${root}' and mimeType='${FOLDER_MIME}' and 'root' in parents and trashed=false`,
     )
-    // 子目录前缀过滤：只返回前缀内 key 且不越界
+    // 复用目录缓存：store.list 不再查询根目录/refs 目录，只列 children；前缀过滤正确
     fake.calls = []
     expect(await store.list('refs/')).toEqual(refKeys.sort())
     expect(await store.list('refs/1')).toEqual(['refs/1.json'])
     expect(await store.list('missing/')).toEqual([])
     expect(fake.calls.every((call) => call.method === 'GET')).toBe(true)
+    expect(fake.calls.some((call) => call.query.q?.startsWith(`name='${root}'`))).toBe(false)
     expect(fake.calls.some((call) => call.query.q?.includes(`'${rootFolder.id}' in parents`))).toBe(true)
+  })
+
+  it('O-09 目录 id 缓存：同 store 同目录后续 put/get/list 不再重复目录查找；新子目录仅首次解析', async () => {
+    const { fake, store, root } = setup()
+    await store.put('refs/a.json', textBytes('a'))
+    const rootFolder = fake.foldersNamed(root, 'root')[0]!
+    const refsFolder = fake.foldersNamed('refs', rootFolder.id)[0]!
+    fake.calls = []
+    await store.put('refs/b.json', textBytes('b'))
+    expect(fake.calls.some((call) => call.method === 'GET' && call.query.q?.includes(`mimeType='${FOLDER_MIME}'`))).toBe(false)
+    expect(fake.calls.some((call) => call.method === 'GET' && call.query.q === `name='b.json' and mimeType='${FILE_MIME}' and '${refsFolder.id}' in parents and trashed=false`)).toBe(true)
+    fake.calls = []
+    expect(await store.get('refs/a.json')).not.toBeNull()
+    expect(fake.calls.some((call) => call.method === 'GET' && call.query.q?.includes(`mimeType='${FOLDER_MIME}'`))).toBe(false)
+    // 新子目录：只解析缺失层一次并缓存
+    fake.calls = []
+    await store.put('deep/sub/x.rev', textBytes('x'))
+    const folderQueries = fake.calls.filter((call) => call.method === 'GET' && call.query.q?.includes(`mimeType='${FOLDER_MIME}'`))
+    expect(folderQueries).toHaveLength(4) // deep + sub 各前查/建后复核一次（root sync 已缓存）
+    fake.calls = []
+    await store.put('deep/sub/y.rev', textBytes('y'))
+    expect(fake.calls.some((call) => call.method === 'GET' && call.query.q?.includes(`mimeType='${FOLDER_MIME}'`))).toBe(false)
+    expect(await store.list('deep/sub/')).toEqual(['deep/sub/x.rev', 'deep/sub/y.rev'])
   })
 
   it('O-09 分页防护：nextPageToken 重复/空串/缺 files/无限续页与条目缺字段容错', async () => {

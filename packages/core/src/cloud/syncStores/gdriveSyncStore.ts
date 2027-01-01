@@ -61,6 +61,27 @@ export function createGDriveSyncStore(
   const objectDirSegments = syncRootSegments.slice(0, -1)
   const { auth, authFetch } = createAuthFetch(cred, LABEL, opts)
   let rootPromise: Promise<RootLocation> | null = null
+  /** 目录（父目录 id + 名称 → 候选子目录 id 升序列表）缓存：同一次 store 生命周期内
+   *  put 的逐级建目录/跨重复目录查找与后续 get/list/delete 不再重复 files.list（每轮同步新 store，缓存
+   *  不跨轮陈旧；空结果不缓存）。并发新建同名目录的确定性选择语义不变。 */
+  const folderCache = new Map<string, string[]>()
+  const folderKey = (parentId: string, name: string): string => `${parentId}\u0000${name}`
+  const folderIdsOf = (items: DriveItem[]): string[] => {
+    const ids = new Set<string>()
+    for (const item of items) {
+      if (typeof item.id === 'string' && item.id !== '') ids.add(item.id)
+    }
+    return [...ids].sort()
+  }
+  async function listFolderCandidates(parentId: string, name: string): Promise<string[]> {
+    const key = folderKey(parentId, name)
+    const cached = folderCache.get(key)
+    if (cached !== undefined) return cached
+    const ids = folderIdsOf(await listFiles(folderQuery(name, parentId)))
+    // 仅缓存非空候选：空结果不缓存（避免把瞬时缺失/失败后的空列表固化，也不让后续 list 跳过服务端查询）
+    if (ids.length > 0) folderCache.set(key, ids)
+    return ids
+  }
 
   /** 主对象 fileId 无法定位父目录时的保守语义（不静默迁 root 造成命名空间分裂）：
    *  - 多级 objectPath（有目录段）：按路径从 Drive root 解析完整 syncRoot 各段（与无 fileId 布局一致）；
@@ -180,12 +201,17 @@ export function createGDriveSyncStore(
   }
 
   async function ensureFolder(parentId: string, name: string): Promise<string> {
-    const before = pickItem(await listFiles(folderQuery(name, parentId)))
-    if (before !== null) return before.id
+    const key = folderKey(parentId, name)
+    const cached = folderCache.get(key)
+    if (cached !== undefined && cached.length > 0) return cached[0]!
+    const before = cached ?? await listFolderCandidates(parentId, name)
+    if (before.length > 0) return before[0]!
     const createdId = await createItem(name, FOLDER_MIME, parentId)
     // 并发建同名目录：创建后重查并把本次创建也纳入候选，按 id 取确定性最小者，避免两端各用各的重复目录互不可见。
-    const after = pickItem([...await listFiles(folderQuery(name, parentId)), { id: createdId }])
-    return after!.id
+    const after = folderIdsOf(await listFiles(folderQuery(name, parentId)))
+    const merged = [...new Set([...after, createdId])].sort()
+    folderCache.set(key, merged)
+    return merged[0]!
   }
 
   /** 追踪目录路径，返回各层所有同名候选目录（并发建重复目录时可能 >1 个），按 id 升序确定性排列。 */
@@ -194,10 +220,9 @@ export function createGDriveSyncStore(
     for (const segment of segments) {
       const next: string[] = []
       for (const parentId of parentIds) {
-        const items = await listFiles(folderQuery(segment, parentId))
-        for (const item of items) {
-          if (typeof item.id !== 'string' || item.id === '' || next.includes(item.id)) continue
-          next.push(item.id)
+        const ids = await listFolderCandidates(parentId, segment)
+        for (const id of ids) {
+          if (!next.includes(id)) next.push(id)
         }
       }
       if (next.length === 0) return []

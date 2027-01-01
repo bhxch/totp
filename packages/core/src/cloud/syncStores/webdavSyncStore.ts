@@ -193,6 +193,8 @@ export function createWebdavSyncStore(cred: WebdavCred): SyncStore {
       }, proxy)
       await ensureHttpOk(LABEL, res, 'PUT')
       await res.arrayBuffer()
+      // 适配器层保留 PUT 后 GET 回读字节校验（SyncStore 契约：put 返回后本客户端至少能读到新内容，
+      // 独立于引擎的修订回读校验；代价是修订上传会多一次 GET，已在 README「已知限制」说明）。
       const readBack = await get(key)
       if (readBack === null || !bytesEqual(readBack, data)) {
         throw new Error('云端校验失败：上传内容与回读不一致')

@@ -37,10 +37,19 @@ export function createOneDriveSyncStore(
   const childrenUrl = (path: string): string =>
     path === '' ? `${GRAPH}/me/drive/root/children` : `${GRAPH}/me/drive/root:/${encodeDrivePath(path)}:/children`
 
+  /** 已确认存在的目录路径缓存（同一 store 实例生命周期内有效；每轮同步新建 store，不跨轮陈旧）：
+   *  put 逐级 MKCOL/POST children 后记入，后续 put 复用父目录跳过重复创建请求；失败段不记入（可重试）。 */
+  const knownFolders = new Set<string>()
   /** 逐级创建目录：conflictBehavior=fail 遇 409 视为已存在继续（并发建共享父目录两端均可推进）。 */
   async function ensureFolderPath(path: string): Promise<void> {
+    if (knownFolders.has(path)) return
     let parent = ''
     for (const segment of path.split('/')) {
+      const current = parent === '' ? segment : `${parent}/${segment}`
+      if (knownFolders.has(current)) {
+        parent = current
+        continue
+      }
       const res = await authFetch(childrenUrl(parent), {
         method: 'POST',
         headers: { ...auth, 'Content-Type': 'application/json' },
@@ -52,7 +61,8 @@ export function createOneDriveSyncStore(
         await ensureHttpOk(LABEL, res, 'POST')
         await res.arrayBuffer()
       }
-      parent = parent === '' ? segment : `${parent}/${segment}`
+      knownFolders.add(current)
+      parent = current
     }
   }
 

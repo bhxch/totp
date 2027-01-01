@@ -431,8 +431,8 @@ describe('OneDrive SyncStore 路径映射与协议行为（O-05/O-10）', () => 
     await store.put('deep/a/b/c.rev', v2)
     expect(bytesEqual(fake.nodeAt(`${root}/deep/a/b/c.rev`)!.content, v2)).toBe(true)
     expect(fake.calls.filter((call) => call.method === 'PUT')).toHaveLength(2)
-    // 第二次 put 仍逐级 POST（fake 对已存在目录返回 409），适配器容忍冲突继续
-    expect(fake.calls.filter((call) => call.method === 'POST')).toHaveLength(8)
+    // 目录路径缓存：第二次 put 同路径不再逐级 POST children（仍只 4 次建目录请求）
+    expect(fake.calls.filter((call) => call.method === 'POST')).toHaveLength(4)
 
     fake.calls = []
     await store.delete('deep/a/b/c.rev')
@@ -669,6 +669,31 @@ describe('OneDrive SyncStore 路径映射与协议行为（O-05/O-10）', () => 
     }
     await expect(store.put('a.json', textBytes('a'))).rejects.toThrow('OneDrive 请求失败（HTTP 403）')
     expect(fake.calls.filter((call) => call.method === 'POST')).toHaveLength(1)
+    // 失败目录不记入缓存：解除故障后重试仍会重新创建目录并成功
+    fake.override = null
+    await store.put('a.json', textBytes('a'))
+    expect(fake.calls.filter((call) => call.method === 'POST')).toHaveLength(2) // 失败 1 次 + 重试补齐 syncRoot 目录 1 次
+    expect(bytesEqual(await store.get('a.json'), textBytes('a'))).toBe(true)
+  })
+
+  it('O-10 目录路径缓存：同目录新 key 零建目录 POST；新子目录只补建缺失层', async () => {
+    const { fake, store, root } = setup()
+    await store.put('deep/a/b/c.rev', textBytes('c'))
+    expect(fake.calls.filter((call) => call.method === 'POST')).toHaveLength(4)
+    fake.calls = []
+    await store.put('deep/a/b/d.rev', textBytes('d'))
+    expect(fake.calls.filter((call) => call.method === 'POST')).toHaveLength(0)
+    await store.put('deep/a/b/newdir/e.rev', textBytes('e'))
+    const newDirPosts = fake.calls.filter((call) => call.method === 'POST')
+    expect(newDirPosts).toHaveLength(1)
+    expect(newDirPosts[0]!.json).toEqual({
+      name: 'newdir',
+      folder: {},
+      '@microsoft.graph.conflictBehavior': 'fail',
+    })
+    expect(await store.list('deep/a/b/')).toEqual(['deep/a/b/c.rev', 'deep/a/b/d.rev', 'deep/a/b/newdir/e.rev'])
+    expect(bytesEqual(await store.get('deep/a/b/newdir/e.rev'), textBytes('e'))).toBe(true)
+    expect(fake.nodeAt(`${root}/deep/a/b/newdir/e.rev`)).not.toBeNull()
   })
 
   it('key/prefix 校验：非法值零请求；合法边界（空 prefix/尾斜杠/含 .. 字符）正常工作', async () => {
