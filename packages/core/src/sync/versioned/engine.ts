@@ -474,12 +474,12 @@ async function runVersionedSyncLocked(
   }
 
   // ---- 1c. 恶意/损坏图防护：祖先含环的 ref 头有界拒绝并忽略（不挂死、不写入本地图、不改云端；
-  //          同一轮其他合法分支不受影响）----
+  //          同一轮其他合法分支不受影响）。环 ref 头仅排除于合并输入，仍纳入 GC 保护（不删其修订）----
   const cyclicHeadIds = [...refHeadDocs.keys()].filter((id) => headReachesCycle(graph, id))
+  const gcProtectedHeads = sortedUniqueStrings(cyclicHeadIds)
   if (cyclicHeadIds.length > 0) {
-    const sortedCyclic = sortedUniqueStrings(cyclicHeadIds)
-    console.warn(`[versionedSync] 忽略包含环的修订引用：${sortedCyclic.join(', ')}`)
-    for (const id of sortedCyclic) {
+    console.warn(`[versionedSync] 忽略包含环的修订引用：${gcProtectedHeads.join(', ')}`)
+    for (const id of gcProtectedHeads) {
       refHeadDocs.delete(id)
       otherRefHeadIds.delete(id)
       if (ownRefHead === id) ownRefHead = null
@@ -589,6 +589,7 @@ async function runVersionedSyncLocked(
         ownRefHead,
         ownRefWritten,
         otherRefHeadIds,
+        gcProtectedHeads,
       )
     }
     return result
@@ -836,6 +837,7 @@ async function runGcSafe(
   ownRefHead: string | null,
   ownRefWritten: boolean,
   otherRefHeadIds: ReadonlySet<string>,
+  protectedHeadIds: readonly string[],
 ): Promise<void> {
   try {
     await runGarbageCollection(
@@ -847,6 +849,7 @@ async function runGcSafe(
       ownRefHead,
       ownRefWritten,
       otherRefHeadIds,
+      protectedHeadIds,
     )
   } catch (err) {
     console.warn(`[versionedSync] 清理跳过：${(err as Error).message}`)
@@ -875,6 +878,7 @@ async function runGarbageCollection(
   ownRefHead: string | null,
   ownRefWritten: boolean,
   otherRefHeadIds: ReadonlySet<string>,
+  protectedHeadIds: readonly string[],
 ): Promise<void> {
   if (state.localHead === null) return
   const store = opts.store
@@ -886,7 +890,8 @@ async function runGarbageCollection(
   const ownRefVisible = refKeys.includes(ownKey) && ownRefHead !== null
   if (!ownRefVisible && !ownRefWritten) return
   // 当前 ref 头集合 = 其他设备有效 ref 头（预检解码）+ 本端最终头（本轮最新；新发布/补 ref 后已更新）
-  const freshRefHeads = sortedUniqueStrings([...otherRefHeadIds, state.localHead])
+  // + 被拒绝合并的环 ref 头（M7：恶意/损坏环修订不作为合并输入，但也绝不能被清理当作垃圾删除）
+  const freshRefHeads = sortedUniqueStrings([...otherRefHeadIds, state.localHead, ...protectedHeadIds])
 
   // 1b. 小历史快路径：当前所有 ref 头最大 generation ≤ 窗口时，任何可达修订深度必在窗口内，
   //     且任何不可达修订 generation ≥ 1 ≥ maxHeadGen - window 必受窗口保护 → 本轮无任何可清对象，

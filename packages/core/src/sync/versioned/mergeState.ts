@@ -109,7 +109,7 @@ function makeConflictRecord(
   winner: 0 | 1,
 ): ConflictRecord {
   const [s0, s1] = sides
-  const id = makeConflictIdSync(kind, targetId, field, [s0.stamp, s1.stamp], [s0.value, s1.value])
+  const id = makeConflictIdSync(kind, targetId, field, [s0.stamp, s1.stamp])
   return {
     id,
     kind,

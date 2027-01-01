@@ -256,7 +256,9 @@ export async function decodeRevisionDoc(
 }
 
 export function serializeRef(head: string, updatedAt: number): Uint8Array {
-  return UTF8_ENCODER.encode(JSON.stringify({ format: 1, head, updatedAt }))
+  // ref updatedAt 为毫秒整数（parseRef 严格校验）：小数向下取整；负数/非有限/NaN 归一 0，确保可往返
+  const ts = Number.isFinite(updatedAt) && updatedAt > 0 ? Math.floor(updatedAt) : 0
+  return UTF8_ENCODER.encode(JSON.stringify({ format: 1, head, updatedAt: ts }))
 }
 
 /** 解析 `refs/<deviceId>.json`；任何畸形输入返回 null，绝不抛错，忽略额外字段（限长拒绝超大对象）；

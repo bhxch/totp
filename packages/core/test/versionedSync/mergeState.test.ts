@@ -557,8 +557,8 @@ describe('A-03 同字段冲突胜者与对称性', () => {
     const c = conflictOf(r, 'note')
     expect(c.sides.map((x) => x.value)).toEqual(['AAA', 'BBB'])
     expect(c.winner).toBe(1)
-    expect(c.id).toBe(makeConflictIdSync('entry', 'e1', 'note', [same, same], ['AAA', 'BBB']))
-    expect(c.id).toBe(makeConflictIdSync('entry', 'e1', 'note', [same, same], ['BBB', 'AAA']))
+    // A-11 Ruling：冲突 id 仅由 kind+targetId+field+排序后 stamps 决定（不含值）
+    expect(c.id).toBe(makeConflictIdSync('entry', 'e1', 'note', [same, same]))
     expect(findEntry(r.snapshot)!.note).toBe('BBB')
     expectSnapshotsEquivalent(r.snapshot, mergeState(base, b, a).snapshot)
   })

@@ -126,12 +126,8 @@ async function resolveOn(
 describe('I-01 碰撞身份：两端同 id、记录字段完整、不重复', () => {
   it('A/B 同改 X.note：两端 RC 同确定性 id 且字段完整；重复同步稳定不新增', { timeout: 30_000 }, async () => {
     const { env, a, b, rc, rcId } = await setupConflict()
-    // 碰撞 id = 确定性身份（排序后的双方 stamp + 等戳值决胜，与 mergeState 同口径）
-    const expectedId = makeConflictIdSync(
-      'entry', 'x1', 'note',
-      [rc.sides[0]!.stamp, rc.sides[1]!.stamp],
-      [rc.sides[0]!.value, rc.sides[1]!.value],
-    )
+    // 碰撞 id = 确定性身份（设计 A-11：仅 kind+targetId+field+排序后双方 stamp，不含值）
+    const expectedId = makeConflictIdSync('entry', 'x1', 'note', [rc.sides[0]!.stamp, rc.sides[1]!.stamp])
     expect(rcId).toBe(expectedId)
     expect(rc).toMatchObject({
       kind: 'entry',
@@ -347,7 +343,7 @@ describe('I-07 已解决冲突超 100 条裁剪：保留最新 100、未解决�
         { value: 'v1', stamp: { logicalTime: 2, deviceId: 'dev-y' } },
       ]
       return {
-        id: makeConflictIdSync('entry', 'x1', field, [sides[0].stamp, sides[1].stamp], [sides[0].value, sides[1].value]),
+        id: makeConflictIdSync('entry', 'x1', field, [sides[0].stamp, sides[1].stamp]),
         kind: 'entry',
         targetId: 'x1',
         field,

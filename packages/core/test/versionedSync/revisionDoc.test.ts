@@ -421,6 +421,21 @@ describe('parseRef / serializeRef', () => {
     expect(parseRef(bytes)).toEqual({ format: 1, head: 'r1', updatedAt: 123 })
   })
 
+  it('serializeRef 对小数 updatedAt 向下取整（负数/非有限/NaN 归 0），产物始终可被 parseRef 解析', () => {
+    expect(decoder.decode(serializeRef('r1', 123.9))).toBe('{"format":1,"head":"r1","updatedAt":123}')
+    expect(parseRef(serializeRef('r1', 1700000000000.75))).toEqual({
+      format: 1,
+      head: 'r1',
+      updatedAt: 1700000000000,
+    })
+    for (const bad of [-1, -0, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const parsed = parseRef(serializeRef('r1', bad))!
+      expect(parsed).not.toBeNull()
+      expect(parsed.updatedAt).toBe(0)
+      expect(Object.is(parsed.updatedAt, 0)).toBe(true)
+    }
+  })
+
   it('parseRef 忽略额外字段，updatedAt 须为非负整数（拒绝小数/负数/非有限；-0 归一 0）', () => {
     expect(
       parseRef(bytesOf(JSON.stringify({ format: 1, head: 'r1', updatedAt: 9, extra: 'x' }))),

@@ -183,33 +183,26 @@ export function normalizeSnapshot(s: SyncSnapshot, fallback: Stamp): SyncSnapsho
 
 /**
  * 冲突确定性身份（同步版）：kind + targetId + field + 按 compareStamp 升序的双方 stamp 哈希。
- * mergeState 为同步纯函数，不能 await crypto.subtle，故复用 sha256HexSync 与同一 hash 口径。
- * 双方 stamp 完全相等且提供了 sideValues 时，按 canonicalJson(value) 升序决胜（与 mergeState 的
- * conflict sides 排序口径一致），保证参数交换得到同一排序与同一 id；未提供 sideValues 时等价。
- * 注意哈希仍只覆盖排序后的双方 stamp（设计 A-11 口径），值决胜仅影响确定性排序。
+ * 按设计 A-11 仅哈希排序后的双方 stamp（不含值）；等戳时 sides 的 canonicalJson(value) 排序决胜由
+ * mergeState 负责，不改变冲突 id 口径。mergeState 为同步纯函数，不能 await crypto.subtle，
+ * 故复用 sha256HexSync 与同一 hash 口径。
  */
 export function makeConflictIdSync(
   kind: TargetKind,
   targetId: string,
   field: string,
   sideStamps: readonly [Stamp, Stamp],
-  sideValues?: readonly [unknown, unknown],
 ): string {
-  const pairs = sideStamps.map((stamp, i) => ({
-    stamp: cloneStamp(stamp),
-    value: sideValues === undefined ? null : (sideValues[i] ?? null),
-  }))
-  pairs.sort((a, b) => compareStamp(a.stamp, b.stamp) || compareString(canonicalJson(a.value), canonicalJson(b.value)))
-  return sha256HexSync(canonicalJson({ kind, targetId, field, sides: pairs.map((p) => p.stamp) }))
+  const sides = [...sideStamps].sort(compareStamp).map(cloneStamp)
+  return sha256HexSync(canonicalJson({ kind, targetId, field, sides }))
 }
 
-/** 冲突确定性身份：kind + targetId + field + 按 compareStamp 升序的双方 stamp 哈希（可选等戳值决胜） */
+/** 冲突确定性身份：kind + targetId + field + 按 compareStamp 升序的双方 stamp 哈希（设计 A-11） */
 export async function makeConflictId(
   kind: TargetKind,
   targetId: string,
   field: string,
   sideStamps: readonly [Stamp, Stamp],
-  sideValues?: readonly [unknown, unknown],
 ): Promise<string> {
-  return makeConflictIdSync(kind, targetId, field, sideStamps, sideValues)
+  return makeConflictIdSync(kind, targetId, field, sideStamps)
 }
