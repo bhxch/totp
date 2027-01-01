@@ -67,7 +67,7 @@ function hrefToKey(href: string, rootCandidates: string[][], currentDir: string)
 function parseCollectionFlag(block: string, href: string): boolean {
   const rt = /<(?:[\w.-]+:)?resourcetype(?:\s[^>]*)?(?:\/>|>([\s\S]*?)<\/(?:[\w.-]+:)?resourcetype\s*>)/i.exec(block)
   if (rt === null) return href.split(/[?#]/)[0]!.endsWith('/')
-  return /<(?:[\w.-]+:)?collection(?:\s[^>]*)?\/?>/.test(rt[1] ?? '')
+  return /<(?:[\w.-]+:)?collection(?:\s[^>]*)?\/?>/i.test(rt[1] ?? '')
 }
 
 /** 解析 207 multistatus：命名空间前缀无关，识别 href 与 resourcetype/collection。 */

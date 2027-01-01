@@ -2,6 +2,9 @@
 // 独立运行 Mock WebDAV（手工/L4 验证）：
 //   node --experimental-strip-types scripts/mock-webdav.ts [--port N] [--user U] [--password P] [--data-dir DIR]
 // 复用测试辅助模块的进程内服务与请求日志；--data-dir 提供持久目录模式（缺省内存模式）。
+// 注意：直接 node 执行时根 package.json 无 "type": "module"，Node 会打印
+// MODULE_TYPELESS_PACKAGE_JSON 警告（功能不受影响）；推荐用 `pnpm run mock:webdav`（已带
+// --disable-warning=MODULE_TYPELESS_PACKAGE_JSON），或自行追加该参数。
 import { MockWebdav } from '../packages/core/test/versionedSync/helpers/mockWebdav.ts'
 import type { RequestLogEntry } from '../packages/core/test/versionedSync/helpers/mockWebdav.ts'
 

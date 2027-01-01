@@ -58,6 +58,8 @@ export interface MockWebdavOptions {
   persistDir?: string
   /** 每条请求日志完成时回调（独立脚本打印用）。 */
   onLog?: (entry: RequestLogEntry) => void
+  /** 隐藏时间窗口（hideFromList durationMs）使用的时钟（缺省 performance.now）；测试可注入确定性假时钟。 */
+  now?: () => number
 }
 
 export type FaultPhase = 'beforeRead' | 'afterRead' | 'beforeCommit' | 'afterCommit' | 'beforeResponse'
@@ -233,6 +235,7 @@ interface InternalOptions {
   listDelayMs: number
   persistDir?: string
   onLog?: (entry: RequestLogEntry) => void
+  now?: () => number
 }
 
 interface PersistedState {
@@ -463,6 +466,7 @@ function resolveOptions(opts: MockWebdavOptions): InternalOptions {
     listDelayMs: opts.listDelayMs ?? 0,
     persistDir: opts.persistDir,
     onLog: opts.onLog,
+    now: opts.now,
   }
 }
 
@@ -619,15 +623,26 @@ export class MockWebdav {
     this.savePersist()
   }
 
+  /** 仅清空请求日志（及与日志同步计数的 depthInfinityViolations）；不清 violations / revisionHashes。
+   *  监控面（违规记录、修订不可变哈希表）为跨日志的全局不变量，需清空时显式调用 resetMonitor()。 */
   resetLog(): void {
     this.log.length = 0
     this.depthInfinityViolations = 0
+  }
+
+  /** 清空监控面：违规记录与修订不可变哈希表（与 resetLog 分离，避免静默丢失违例证据）。 */
+  resetMonitor(): void {
     this.violations.length = 0
     this.revisionHashes.clear()
   }
 
   clearViolations(): void {
     this.violations.length = 0
+  }
+
+  /** 隐藏时间窗口时钟（可注入假时钟保证确定性，不依赖真实 sleep）。 */
+  hideNow(): number {
+    return this.options.now ? this.options.now() : performance.now()
   }
 
   mark(): number {
@@ -647,7 +662,7 @@ export class MockWebdav {
     const opts: HideOptions = typeof lists === 'number' ? { lists } : (lists ?? {})
     this.hidden.set(normalizePath(path), {
       remaining: opts.lists === undefined ? Infinity : opts.lists,
-      expiresAt: opts.durationMs === undefined ? undefined : performance.now() + opts.durationMs,
+      expiresAt: opts.durationMs === undefined ? undefined : this.hideNow() + opts.durationMs,
       ruleId: null,
     })
   }
@@ -659,7 +674,7 @@ export class MockWebdav {
   hiddenState(path: string): HiddenState | null {
     const h = this.hidden.get(path)
     if (h === undefined) return null
-    if (h.expiresAt !== undefined && performance.now() >= h.expiresAt) {
+    if (h.expiresAt !== undefined && this.hideNow() >= h.expiresAt) {
       this.hidden.delete(path)
       return null
     }
@@ -1171,7 +1186,7 @@ export class MockWebdav {
       }
       case 'hideFromList': {
         const remaining = action.lists === undefined ? Infinity : action.lists
-        const expiresAt = action.durationMs === undefined ? undefined : performance.now() + action.durationMs
+        const expiresAt = action.durationMs === undefined ? undefined : this.hideNow() + action.durationMs
         this.hidden.set(ctx.path, { remaining, expiresAt, ruleId: state.id })
         state.hiddenPaths.add(ctx.path)
         return false

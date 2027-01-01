@@ -110,6 +110,7 @@ function runWebdavContract(
       server.hidden.clear()
       server.control.clearFaults()
       server.resetLog()
+      server.resetMonitor()
       cred = { ...webdavCred(server, credOver), serverUrl: `${server.url()}${urlPath}` }
     },
     assertWire() {
@@ -950,6 +951,20 @@ describe('Mock WebDAV 自测（§3.1/§3.2）', () => {
     mock.deleteObject('a/b/c.txt')
     expect(mock.readObject('a/b/c.txt')).toBeNull()
 
+    // resetLog 只清日志，不静默清空 violations/revisionHashes（需显式 resetMonitor）
+    await fetch(`${url}/revisions`, { method: 'MKCOL', headers: h })
+    await fetch(`${url}/revisions/r-imm.rev`, { method: 'PUT', headers: h, body: new Uint8Array([1]) })
+    await fetch(`${url}/revisions/r-imm.rev`, { method: 'PUT', headers: h, body: new Uint8Array([2]) })
+    expect(mock.violations.some((v) => v.type === 'revision-immutable')).toBe(true)
+    expect(mock.revisionHashes.size).toBeGreaterThan(0)
+    mock.resetLog()
+    expect(mock.log).toEqual([])
+    expect(mock.violations.some((v) => v.type === 'revision-immutable')).toBe(true)
+    expect(mock.revisionHashes.size).toBeGreaterThan(0)
+    mock.resetMonitor()
+    expect(mock.violations).toEqual([])
+    expect(mock.revisionHashes.size).toBe(0)
+
     // waitIdle 在有挂起请求时等待
     const barrier = mock.control.barrier({ match: { method: 'GET', path: 'held' }, count: 1, autoRelease: false })
     const pending = fetch(`${url}/held`, { headers: h })
@@ -1234,6 +1249,18 @@ describe('Mock WebDAV 补齐能力（§3.1/§3.2）与断言 helper', () => {
     await store.put('revisions/r1.rev', patternBytes(16, 4))
     expectPutCounts(mock, `${root}/revisions/r1.rev`, 2)
     expect(mock.violations.some((v) => v.type === 'revision-immutable')).toBe(true)
+    // 零匹配不再真空通过：显式期望次数/映射时必须至少匹配到一次 PUT
+    expect(() => expectPutCounts(mock, /\/no-such-prefix\//, 1)).toThrow()
+    expect(() => expectPutCounts(mock, /\/no-such-prefix\//, {})).toThrow()
+    // 带 g/y 标志的正则不因 lastIndex 残留漏匹配
+    expect(putCounts(mock.log, /\/revisions\//g)).toEqual({
+      [`${root}/revisions/r1.rev`]: 2,
+      [`${root}/revisions/r2.rev`]: 1,
+    })
+    expect(putCounts(mock.log, /\/revisions\//y)).toEqual({
+      [`${root}/revisions/r1.rev`]: 2,
+      [`${root}/revisions/r2.rev`]: 1,
+    })
   })
 
   it('删除-列出竞争：父目录 PROPFIND 返回删除前快照一次，GET 仍 404', async () => {
@@ -1257,20 +1284,26 @@ describe('Mock WebDAV 补齐能力（§3.1/§3.2）与断言 helper', () => {
     expect(await store.list('del/')).toEqual(['del/keep'])
   })
 
-  it('hideFromList 时间窗口：到期前不可列（GET 可见），到期后/规则 durationMs 自动可见', async () => {
-    const { mock, store, root } = await setup()
+  it('hideFromList 时间窗口：到期前不可列（GET 可见），到期后/规则 durationMs 自动可见（确定性时钟，无 sleep）', async () => {
+    let nowMs = 1000
+    const { mock, store, root } = await setup({ now: () => nowMs })
     await store.put('h/admin.json', patternBytes(16, 1))
     mock.control.hideFromList(`${root}/h/admin.json`, { durationMs: 60 })
     expect(await store.list('h/')).toEqual([])
     expect(bytesEqual(await store.get('h/admin.json'), patternBytes(16, 1))).toBe(true)
-    await sleep(90)
+    // 到期边界前仍隐藏（expiresAt=1060；1059 未到期）
+    nowMs += 59
+    expect(await store.list('h/')).toEqual([])
+    nowMs += 1
     expect(await store.list('h/')).toEqual(['h/admin.json'])
 
     mock.control.inject({ match: { method: 'PUT', path: `${root}/h/rule.json` }, action: { type: 'hideFromList', durationMs: 60 } })
     await store.put('h/rule.json', patternBytes(16, 2))
     expect(await store.list('h/')).toEqual(['h/admin.json'])
     expect(bytesEqual(await store.get('h/rule.json'), patternBytes(16, 2))).toBe(true)
-    await sleep(90)
+    nowMs += 59
+    expect(await store.list('h/')).toEqual(['h/admin.json'])
+    nowMs += 1
     expect(await store.list('h/')).toEqual(['h/admin.json', 'h/rule.json'])
   })
 

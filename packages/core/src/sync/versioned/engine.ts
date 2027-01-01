@@ -849,7 +849,7 @@ async function runGarbageCollection(
   const freshRefHeads = sortedUniqueStrings([...otherRefHeadIds, state.localHead])
 
   // 1b. 小历史快路径：当前所有 ref 头最大 generation ≤ 窗口时，任何可达修订深度必在窗口内，
-  //     且任何不可达修订 generation ≥ 1 > maxHeadGen - window 必受窗口保护 → 本轮无任何可清对象，
+  //     且任何不可达修订 generation ≥ 1 ≥ maxHeadGen - window 必受窗口保护 → 本轮无任何可清对象，
   //     直接返回（不 list revisions、不解码、稳态零修订 GET）。
   const headDocsAll: RevisionDoc[] = [state.headDoc!]
   for (const id of otherRefHeadIds) {
@@ -923,8 +923,9 @@ async function runGarbageCollection(
   }
 
   // 4. 头不可达/窗口外列出 key 保守判垃圾：解码校验 generation——不可解/损坏孤儿直接判垃圾；
-  //    可解但 generation 较新（> maxHeadGeneration - window，可能是其他设备刚上传、ref list 滞后的
-  //    在途头）保留并缓存；仅旧 generation 的 unreferenced 修订删除。仅删本次列表可见 key。
+  //    可解且 generation ≥ maxHeadGeneration - window（与可达 BFS 深度 ≤ historyWindow 的保留代际一致；
+  //    可能是其他设备刚上传、ref list 滞后的在途头/窗口边界修订）保留并缓存；仅旧 generation 的
+  //    unreferenced 修订删除。仅删本次列表可见 key。
   const minProtectedGeneration = maxHeadGeneration - historyWindow
   const protectedDocs = new Map<string, RevisionDoc>()
   const deletable: Array<[string, string]> = []
@@ -943,7 +944,7 @@ async function runGarbageCollection(
         continue
       }
     }
-    if (doc.generation > minProtectedGeneration) {
+    if (doc.generation >= minProtectedGeneration) {
       protectedDocs.set(id, doc)
     } else {
       deletable.push([id, key])

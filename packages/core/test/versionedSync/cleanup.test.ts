@@ -113,7 +113,7 @@ async function makeChainEnv(commits: number): Promise<{ env: SyncEnv; a: SyncPee
 }
 
 describe('P-02 默认 HISTORY_WINDOW=64 清理：多代历史 + 保护当前头/窗口内修订 + 幂等', () => {
-  it('66 代链默认窗口精确保留最近 64 代（n01..n65）与头，删除 n00；二次同步零 DELETE', { timeout: 60_000 }, async () => {
+  it('66 代链默认窗口精确保留头 + 最近 64 代祖先（n01..n65），删除 n00；二次同步零 DELETE', { timeout: 60_000 }, async () => {
     const env = await makeEnv()
     const seedVault = mkVault([mkEntry('seed')])
     const snap = snapshotFromVault(seedVault, { logicalTime: 1, deviceId: 'dev-seed' })
@@ -547,8 +547,10 @@ describe('GC 可达遍历边界与窗口内保护', () => {
     env.server.deleteObject(`${env.root}/revisions/${ids[3]}.rev`)
     const res = notBusy(await a.sync({ historyWindow: 2 }))
     expect(res.action).toBe('in-sync')
-    // r3 缺失截断：r4 可达；r0,r1,r2 不在窗口内（窗口内无父链可达）且为旧代 → 清理
-    for (const id of ids.slice(0, 3)) expect(hasRevision(env, id), `${id} 应被清理`).toBe(false)
+    // r3 缺失截断：r4 可达；r0,r1（gen1,2）窗口外旧代 → 清理；r2（gen3）为 headGen-window 边界，
+    // 与可达窗口深度 ≤ historyWindow 的保留代际一致，受在途/边界保护而保留
+    for (const id of ids.slice(0, 2)) expect(hasRevision(env, id), `${id} 应被清理`).toBe(false)
+    expect(hasRevision(env, ids[2]!)).toBe(true)
     expect(hasRevision(env, ids[4]!)).toBe(true)
   })
 
@@ -563,14 +565,42 @@ describe('GC 可达遍历边界与窗口内保护', () => {
     }
     const res = notBusy(await a.sync({ store, historyWindow: 2 }))
     expect(res.action).toBe('in-sync')
-    expect(hasRevision(env, ids[3]!)).toBe(true)
-    for (const id of ids.slice(0, 3)) expect(hasRevision(env, id), `${id} 应被清理`).toBe(false)
-    expect(hasRevision(env, ids[4]!)).toBe(true)
+    // 窗口边界保护（generation ≥ headGen - window）对不可达修订同样生效：r2（gen3）保留；r0,r1 清理
+    for (const id of ids.slice(0, 2)) expect(hasRevision(env, id), `${id} 应被清理`).toBe(false)
+    for (const id of ids.slice(2)) expect(hasRevision(env, id), `${id} 应保留`).toBe(true)
   })
 
 })
 
 describe('GC 在途未引用新修订保护（ref list 滞后）', () => {
+  it('代际保护边界与可达窗口一致：generation == headGen - window 的未引用修订保留，更旧一代删除', async () => {
+    const { env, a, ids } = await makeChainEnv(5)
+    const snap = snapshotFromVault(mkVault([mkEntry('o')]), { logicalTime: 1, deviceId: 'dev-orphan' })
+    const boundaryDoc: RevisionDoc = {
+      format: 1, id: 'orphan-boundary', parents: [], deviceId: 'dev-orphan',
+      generation: 3, logicalTime: 3, createdAt: 1, ...snap,
+    }
+    const olderDoc: RevisionDoc = {
+      format: 1, id: 'orphan-older', parents: [], deviceId: 'dev-orphan',
+      generation: 2, logicalTime: 2, createdAt: 1, ...snap,
+    }
+    const boundaryPath = `${env.root}/revisions/orphan-boundary.rev`
+    const olderPath = `${env.root}/revisions/orphan-older.rev`
+    env.server.seedObject(boundaryPath, await encodeRevisionWithMinimalKdf(boundaryDoc, env.password))
+    env.server.seedObject(olderPath, await encodeRevisionWithMinimalKdf(olderDoc, env.password))
+    // headGen=5, window=2 → 保护阈值 3：gen3（窗口边界）保留并缓存；gen2 删除
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect(hasRevision(env, 'orphan-boundary')).toBe(true)
+    expect(hasRevision(env, 'orphan-older')).toBe(false)
+    expect(hasRevision(env, ids[2]!)).toBe(true)
+    // 缓存的边界保护文档后续不再 GET、不删除
+    const mark = env.server.mark()
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('orphan-boundary'))).toBe(false)
+    expect(env.server.since(mark).some((e) => e.method === 'DELETE')).toBe(false)
+    expect(hasRevision(env, 'orphan-boundary')).toBe(true)
+  })
+
   it('窗口外历史下：无 ref 的在途新 generation 修订保留（后续 ref 可见后纳入），坏孤儿仍删除', async () => {
     const { env, a, ids } = await makeChainEnv(5)
     const headVault = await a.readVault()

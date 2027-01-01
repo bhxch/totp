@@ -18,25 +18,38 @@ export function expectZeroWrite(input: LogLike, mark?: number): void {
   expect(writes, `期望零写，实际发生 ${writes.length} 次写请求`).toEqual([])
 }
 
+/** 无状态 path 匹配：字符串精确匹配；正则剥离 g/y 标志后重编译，避免 lastIndex 残留造成漏匹配。 */
+function matchesPath(pattern: string | RegExp, path: string): boolean {
+  if (typeof pattern === 'string') return path === pattern
+  const flags = pattern.flags.replace(/[gy]/g, '')
+  return new RegExp(pattern.source, flags).test(path)
+}
+
 /** 按 key 统计匹配 pattern 的 PUT 请求次数（pattern 为字符串时精确匹配 path，正则为 test）。 */
 export function putCounts(input: LogLike, pattern: string | RegExp = /.*/): Record<string, number> {
   const out: Record<string, number> = {}
   for (const e of entriesOf(input)) {
     if (e.method !== 'PUT') continue
-    const matched = typeof pattern === 'string' ? e.path === pattern : pattern.test(e.path)
-    if (!matched) continue
+    if (!matchesPath(pattern, e.path)) continue
     out[e.path] = (out[e.path] ?? 0) + 1
   }
   return out
 }
 
-/** 断言 PUT 次数：expected 为数字时要求每个匹配 key 次数相等；为 Record 时整体相等；省略仅返回计数。 */
+/** 断言 PUT 次数：expected 为数字时要求每个匹配 key 次数相等；为 Record 时整体相等；省略仅返回计数。
+ * 提供了 expected 时要求 pattern 至少匹配到一次 PUT（避免“零匹配即真空通过”的假阳性）。 */
 export function expectPutCounts(
   input: LogLike,
   pattern: string | RegExp,
   expected?: number | Record<string, number>,
 ): Record<string, number> {
   const counts = putCounts(input, pattern)
+  if (expected !== undefined) {
+    expect(
+      Object.keys(counts).length,
+      `expectPutCounts：模式 ${String(pattern)} 未匹配到任何 PUT 请求`,
+    ).toBeGreaterThan(0)
+  }
   if (typeof expected === 'number') {
     for (const [path, n] of Object.entries(counts)) {
       expect(n, `PUT 次数 ${path}`).toBe(expected)
