@@ -964,4 +964,3 @@ export function withPlan(record: FuzzRecord, plan: FuzzPlanStep[], faults: FuzzF
 function clonePlan(plan: readonly FuzzPlanStep[]): FuzzPlanStep[] {
   return JSON.parse(JSON.stringify(plan)) as FuzzPlanStep[]
 }
-
