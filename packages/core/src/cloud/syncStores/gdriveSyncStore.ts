@@ -144,6 +144,41 @@ export function createGDriveSyncStore(
     return json.id
   }
 
+  const UTF8_ENCODER = new TextEncoder()
+  /** 新建文件采用 multipart/related 一次请求同时提交元数据与内容，避免先建空文件再上传留下 0 字节
+   *  中间态（上传失败/崩溃时云端不会出现空修订对象；已有文件更新仍走 uploadType=media PATCH）。 */
+  function buildMultipartBody(
+    meta: { name: string; mimeType: string; parents: string[] },
+    data: Uint8Array,
+  ): { contentType: string; body: Uint8Array } {
+    const boundary = `totp-sync-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`
+    const head = UTF8_ENCODER.encode(
+      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`
+      + `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`,
+    )
+    const tail = UTF8_ENCODER.encode(`\r\n--${boundary}--\r\n`)
+    const body = new Uint8Array(head.length + data.length + tail.length)
+    body.set(head, 0)
+    body.set(data, head.length)
+    body.set(tail, head.length + data.length)
+    return { contentType: `multipart/related; boundary=${boundary}`, body }
+  }
+
+  async function createFileWithContent(name: string, parent: string, data: Uint8Array): Promise<string> {
+    const { contentType, body } = buildMultipartBody({ name, mimeType: FILE_MIME, parents: [parent] }, data)
+    const res = await authFetch(`${DRIVE_UPLOAD}/files?uploadType=multipart`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': contentType },
+      body,
+    })
+    await ensureHttpOk(LABEL, res, 'POST')
+    const json = (await res.json()) as { id?: unknown }
+    if (typeof json.id !== 'string' || json.id === '') {
+      throw new Error('Google Drive 业务字段缺失：files.create 响应缺少文件 id')
+    }
+    return json.id
+  }
+
   async function ensureFolder(parentId: string, name: string): Promise<string> {
     const before = pickItem(await listFiles(folderQuery(name, parentId)))
     if (before !== null) return before.id
@@ -264,8 +299,11 @@ export function createGDriveSyncStore(
       // 必须就地更新，不能另建到规范目录——否则 get 仍按更小 id 读到旧副本，违反 put→get。
       const folderIds = await findFolders(root.containerId, pathSegments)
       const existing = await findFile(folderIds, name)
-      const id = existing === null ? await createItem(name, FILE_MIME, canonicalParentId) : existing.id
-      await uploadMedia(id, data)
+      if (existing === null) {
+        await createFileWithContent(name, canonicalParentId, data)
+      } else {
+        await uploadMedia(existing.id, data)
+      }
     },
     async delete(key) {
       validateKey(key)

@@ -6,7 +6,7 @@ import type { RevisionDoc, SyncStore, VersionedSyncState } from '../../src/sync/
 import { VERSIONED_SYNC_STATE_KEY, saveVersionedSyncState } from '../../src/sync/versioned/stateStore'
 import { VAULT_KEY } from '../../src/storage/vaultStore'
 import { createBackupEnvelope } from '../../src/backup/envelope'
-import { encodeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
+import { decodeRevisionDoc, encodeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
 import { canonicalJson } from '../../src/cloud/canonical'
 import { docMeta } from '../../src/sync/versioned/localCommit'
 import { canonicalMeta, snapshotFromVault, stripVaultRev } from '../../src/sync/versioned/stamps'
@@ -999,8 +999,8 @@ describe("mode:'pull' 模式与 pending 发布", () => {
     expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(pendingId)
   })
 
-  it('apply 补发布遇到同键修订损坏或内容不一致：拒绝覆盖、保留 pending；移除后重试成功', async () => {
-    // 损坏已存在修订
+  it('apply 补发布本端 pending 修订遇同键损坏或内容不一致残留：删除后重写修复，保留 pending 状态收敛', async () => {
+    // 损坏已存在修订（模拟半上传/0 字节残留）：仅本端未发布 pending 头允许删除重写
     {
       const env = await makeEnv()
       const a = env.addPeer('a')
@@ -1008,20 +1008,25 @@ describe("mode:'pull' 模式与 pending 发布", () => {
       await sync(a)
       await edit(a, (v) => { findEntry(v, 'x1').note = 'corrupt-pending'; v.updatedAt = 2001 })
       const pulled = notBusy(await a.sync({ mode: 'pull' }))
-      const pendingId = pulled.state.localHead!
-      const revPath = `${env.root}/revisions/${pendingId}.rev`
+      const pendingDoc = pulled.state.headDoc!
+      const revPath = `${env.root}/revisions/${pendingDoc.id}.rev`
       env.server.seedObject(revPath, new Uint8Array([9, 8, 7, 6]))
       const mark = env.server.mark()
-      await expect(sync(a)).rejects.toThrow('已存在但无法解析，拒绝覆盖')
-      expect((await a.readState()).pendingPublish).toBe(true)
-      expect(putCounts(env.server.since(mark), new RegExp(`/refs/${a.deviceId}\\.json`))).toEqual({})
-      expect(env.server.readObject(revPath)).not.toBeNull()
-      env.server.deleteObject(revPath)
       const ok = notBusy(await sync(a))
       expect(ok.state.pendingPublish).toBe(false)
-      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(pendingId)
+      expect(putCounts(env.server.since(mark), new RegExp(`/revisions/${pendingDoc.id}\\.rev$`))).toEqual({
+        [`${env.root}/revisions/${pendingDoc.id}.rev`]: 1,
+      })
+      expect(env.server.since(mark).some((e) => e.method === 'DELETE' && e.path.endsWith(`${pendingDoc.id}.rev`))).toBe(true)
+      const stored = env.server.readObject(revPath)!
+      const decoded = await decodeRevisionDoc(stored, a.password, pendingDoc.id)
+      expect(decoded.vault.entries[0]!.note).toBe('corrupt-pending')
+      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`))!.head).toBe(pendingDoc.id)
+      const b = env.addPeer('b')
+      await sync(b)
+      expect(findEntry(await b.readVault(), 'x1').note).toBe('corrupt-pending')
     }
-    // 同键已存在但明文内容不同
+    // 同键已存在但明文内容不同（残留错配对象）：同样删除后重写为 pending 文档
     {
       const env = await makeEnv()
       const a = env.addPeer('a')
@@ -1039,12 +1044,40 @@ describe("mode:'pull' 模式与 pending 发布", () => {
         await encodeRevisionDoc(otherDoc, a.password, a.profile),
       )
       const mark = env.server.mark()
-      await expect(sync(a)).rejects.toThrow('已存在且内容不一致，拒绝覆盖')
-      expect((await a.readState()).pendingPublish).toBe(true)
-      expect(putCounts(env.server.since(mark), new RegExp(`/refs/${a.deviceId}\\.json`))).toEqual({})
-      env.server.deleteObject(`${env.root}/revisions/${pendingDoc.id}.rev`)
-      expect(notBusy(await sync(a)).state.pendingPublish).toBe(false)
+      const ok = notBusy(await sync(a))
+      expect(ok.state.pendingPublish).toBe(false)
+      expect(env.server.since(mark).some((e) => e.method === 'DELETE' && e.path.endsWith(`${pendingDoc.id}.rev`))).toBe(true)
+      expect(putCounts(env.server.since(mark), new RegExp(`/revisions/${pendingDoc.id}\\.rev$`))).toEqual({
+        [`${env.root}/revisions/${pendingDoc.id}.rev`]: 1,
+      })
+      const decoded = await decodeRevisionDoc(
+        env.server.readObject(`${env.root}/revisions/${pendingDoc.id}.rev`)!,
+        a.password,
+        pendingDoc.id,
+      )
+      expect(decoded.vault.entries[0]!.note).toBe('mismatch-pending')
+      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`))!.head).toBe(pendingDoc.id)
     }
+  })
+
+  it('非 pending 修订 id 已存在损坏/错配对象：仍拒绝覆盖、对象与状态不变、无 DELETE', async () => {
+    const { env, a } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+    await edit(a, (v) => { findEntry(v, 'x1').note = 'local-commit'; v.updatedAt = 2001 })
+    const revPath = `${env.root}/revisions/fixed-local-rev.rev`
+    const corruptBytes = new Uint8Array([1, 2, 3, 4])
+    env.server.seedObject(revPath, corruptBytes)
+    const stateBefore = await a.readState()
+    const ownRefBefore = env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!
+    const mark = env.server.mark()
+    await expect(
+      a.sync({ newId: () => 'fixed-local-rev' }),
+    ).rejects.toThrow('已存在但无法解析，拒绝覆盖')
+    expect(env.server.since(mark).some((e) => e.method === 'DELETE')).toBe(false)
+    expect(putCounts(env.server.since(mark), new RegExp(`/revisions/fixed-local-rev\\.rev$`))).toEqual({})
+    expect(env.server.readObject(revPath)).toEqual(corruptBytes)
+    expect(await a.readState()).toEqual(stateBefore)
+    expect(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)).toEqual(ownRefBefore)
+    expect(findEntry(await a.readVault(), 'x1').note).toBe('local-commit')
   })
 
   it('pull pending 待发布期间本地再次修改：合并基准沿用 pending 头，父指针改指其已发布父链', async () => {

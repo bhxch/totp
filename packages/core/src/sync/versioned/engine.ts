@@ -135,27 +135,34 @@ async function putRevisionVerified(store: SyncStore, key: string, bytes: Uint8Ar
 
 /**
  * 幂等发布修订：key 已存在时解码比对内容（同明文不同密文的重试不再覆写，保护修订不可变性），
- * 缺失时编码→PUT→回读校验。已存在但损坏/内容不一致直接拒绝覆盖。
+ * 缺失时编码→PUT→回读校验。已存在但损坏/内容不一致直接拒绝覆盖；唯一例外是本端未发布的 pending
+ * 修订（allowRepair=true，doc.id === 本端 pending 头）：半上传/损坏/错配的残留对象允许删除后重写。
  */
 async function ensureRevisionPublished(
   store: SyncStore,
   doc: RevisionDoc,
   password: string,
   profile: KdfProfile,
+  opts: { allowRepair?: boolean } = {},
 ): Promise<void> {
   const key = revisionKey(doc.id)
   const existing = await store.get(key)
   if (existing !== null) {
-    let decoded: RevisionDoc
+    let decoded: RevisionDoc | null = null
     try {
       decoded = await decodeRevisionDoc(existing, password, doc.id)
     } catch (err) {
-      throw new Error(`修订 ${doc.id} 已存在但无法解析，拒绝覆盖：${(err as Error).message}`)
+      if (!opts.allowRepair) {
+        throw new Error(`修订 ${doc.id} 已存在但无法解析，拒绝覆盖：${(err as Error).message}`)
+      }
     }
-    if (canonicalDocKey(decoded) !== canonicalDocKey(doc)) {
-      throw new Error(`修订 ${doc.id} 已存在且内容不一致，拒绝覆盖`)
+    if (decoded !== null) {
+      if (canonicalDocKey(decoded) === canonicalDocKey(doc)) return
+      if (!opts.allowRepair) {
+        throw new Error(`修订 ${doc.id} 已存在且内容不一致，拒绝覆盖`)
+      }
     }
-    return
+    await store.delete(key)
   }
   const bytes = await encodeRevisionDoc(doc, password, profile)
   await putRevisionVerified(store, key, bytes)
@@ -542,7 +549,8 @@ async function runVersionedSyncLocked(
   if (mode === 'apply' && pendingAtStart) {
     const pendingDoc = state.headDoc!
     const previousOwnHead = ownRefHead
-    await ensureRevisionPublished(opts.store, pendingDoc, opts.password, profile)
+    // 本端未发布的 pending 头（doc.id === localHead 且 pendingPublish）允许修复半上传/损坏的同键残留对象
+    await ensureRevisionPublished(opts.store, pendingDoc, opts.password, profile, { allowRepair: true })
     if (await putOwnRefIfNeeded(opts.store, opts.deviceId, pendingDoc.id, now())) {
       ownRefWritten = true
     }

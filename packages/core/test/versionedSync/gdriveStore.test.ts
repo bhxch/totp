@@ -31,7 +31,63 @@ function defaultCred(over: Partial<GDriveCred> = {}): GDriveCred {
   return { backend: 'gdrive', accessToken: 'tok', ...over }
 }
 
-type FakeCall = BaseFakeCall
+interface MultipartMeta {
+  name: string
+  mimeType: string
+  parents: string[]
+}
+
+interface MultipartPayload {
+  meta: MultipartMeta
+  content: Uint8Array
+}
+
+type FakeCall = BaseFakeCall & { multipart?: MultipartPayload }
+
+/** 解析 multipart/related 请求体（metadata JSON 段 + 二进制内容段）；格式不符返回 null。 */
+function parseMultipartCall(contentType: string, body: Uint8Array | null): MultipartPayload | null {
+  if (body === null) return null
+  const matched = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType)
+  const boundary = (matched?.[1] ?? matched?.[2] ?? '').trim()
+  if (boundary === '') return null
+  const text = new TextDecoder('latin1').decode(body)
+  const delim = `--${boundary}`
+  const parts: Array<{ headers: string; body: Uint8Array }> = []
+  let pos = text.indexOf(delim)
+  while (pos !== -1) {
+    let after = pos + delim.length
+    if (text.startsWith('--', after)) break
+    if (text.startsWith('\r\n', after)) after += 2
+    const next = text.indexOf(delim, after)
+    if (next === -1) break
+    let end = next
+    if (text.slice(end - 2, end) === '\r\n') end -= 2
+    const sep = text.indexOf('\r\n\r\n', after)
+    if (sep === -1 || sep > end) return null
+    parts.push({
+      headers: text.slice(after, sep),
+      body: body.slice(sep + 4, end),
+    })
+    pos = next
+  }
+  if (parts.length < 2) return null
+  let meta: unknown
+  try {
+    meta = JSON.parse(new TextDecoder().decode(parts[0]!.body))
+  } catch {
+    return null
+  }
+  if (
+    meta === null || typeof meta !== 'object'
+    || typeof (meta as MultipartMeta).name !== 'string'
+    || typeof (meta as MultipartMeta).mimeType !== 'string'
+    || !Array.isArray((meta as MultipartMeta).parents)
+    || typeof (meta as MultipartMeta).parents[0] !== 'string'
+  ) {
+    return null
+  }
+  return { meta: meta as MultipartMeta, content: parts[1]!.body }
+}
 
 interface FakeNode {
   id: string
@@ -161,6 +217,9 @@ class FakeGDrive {
     const headers = headersOf(init)
     const body = bodyBytesOf(init)
     const json = parseJsonBody(headers, body)
+    const multipart = /^multipart\/related/i.test(headers['Content-Type'] ?? '')
+      ? parseMultipartCall(headers['Content-Type'] ?? '', body)
+      : undefined
     const call: FakeCall = {
       label,
       method,
@@ -171,6 +230,7 @@ class FakeGDrive {
       body,
       proxy,
       json,
+      ...(multipart !== undefined ? { multipart } : {}),
     }
     this.calls.push(call)
     if (Object.keys(headers).some((name) => /^if-(match|none-match)$/i.test(name))) {
@@ -197,11 +257,37 @@ class FakeGDrive {
       if (call.method === 'GET') return this.getItem(id, call)
       if (call.method === 'DELETE') return this.deleteItem(id)
     }
+    if (u.origin === 'https://www.googleapis.com' && u.pathname === '/upload/drive/v3/files') {
+      if (call.method === 'POST' && call.query.uploadType === 'multipart') return this.createMultipart(call)
+    }
     if (u.origin === 'https://www.googleapis.com' && u.pathname.startsWith('/upload/drive/v3/files/')) {
       const id = decodeURIComponent(u.pathname.slice('/upload/drive/v3/files/'.length))
       if (call.method === 'PATCH') return this.uploadMedia(id, call)
     }
     throw new Error(`意外请求：${call.method} ${call.url}`)
+  }
+
+  private createMultipart(call: FakeCall): Response {
+    const payload = call.multipart
+    if (payload === undefined || payload === null) return new Response('bad multipart', { status: 400 })
+    const { meta, content } = payload
+    const parent = meta.parents[0]!
+    if (parent !== 'root') {
+      const parentNode = this.nodes.get(parent)
+      if (parentNode === undefined || parentNode.trashed || parentNode.mimeType !== FOLDER_MIME) {
+        return new Response('parent not found', { status: 404 })
+      }
+    }
+    const node: FakeNode = {
+      id: this.nextId(),
+      name: meta.name,
+      mimeType: meta.mimeType,
+      parents: [parent],
+      content: content.slice(),
+      trashed: false,
+    }
+    this.nodes.set(node.id, node)
+    return jsonRes({ id: node.id, name: node.name, mimeType: node.mimeType, parents: node.parents })
   }
 
   private listFiles(call: FakeCall): Response {
@@ -330,8 +416,13 @@ function runGDriveContract(credOver: Partial<GDriveCred> = {}, fakeOpts: { pageS
         if (call.method === 'POST' && call.path === '/drive/v3/files') {
           const body = callJson(call)
           expect(typeof body.name).toBe('string')
-          expect(body.mimeType === FOLDER_MIME || body.mimeType === FILE_MIME).toBe(true)
+          expect(body.mimeType).toBe(FOLDER_MIME)
           expect(Array.isArray(body.parents)).toBe(true)
+        }
+        if (call.method === 'POST' && call.path === '/upload/drive/v3/files') {
+          expect(call.query.uploadType).toBe('multipart')
+          expect(call.headers['Content-Type']).toMatch(/^multipart\/related; boundary=/)
+          expect(call.multipart).toBeDefined()
         }
         if (call.method === 'PATCH') {
           expect(call.path.startsWith('/upload/drive/v3/files/')).toBe(true)
@@ -400,15 +491,17 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     expect(createRoot.url).toBe(`${DRIVE_API}/files`)
     expect(createRoot.headers['Content-Type']).toBe('application/json')
     expect(callJson(createRoot)).toEqual({ name: root, mimeType: FOLDER_MIME, parents: ['root'] })
-    // 创建文件在 refs 目录下，mimeType=application/json
-    const createFile = fake.calls.find((call) => call.method === 'POST' && callJson(call).name === 'dev-a.json')!
-    expect(callJson(createFile)).toEqual({ name: 'dev-a.json', mimeType: FILE_MIME, parents: [refsFolder.id] })
-    // 上传 media：PATCH uploadType=media + octet-stream
-    const upload = fake.calls.find((call) => call.method === 'PATCH' && call.path === `/upload/drive/v3/files/${devFile.id}`)!
-    expect(upload.url).toBe(`${DRIVE_UPLOAD}/files/${devFile.id}?uploadType=media`)
-    expect(upload.headers['Content-Type']).toBe('application/octet-stream')
-    expect(upload.headers.Authorization).toBe('Bearer tok')
-    expect(bytesEqual(upload.body, bytesA)).toBe(true)
+    // 新建文件用 multipart/related 一次请求提交元数据+内容（不先建 0 字节空文件、无后续 PATCH）
+    const createFile = fake.calls.find(
+      (call) => call.method === 'POST' && call.path === '/upload/drive/v3/files'
+        && call.multipart?.meta.name === 'dev-a.json',
+    )!
+    expect(createFile.url).toBe(`${DRIVE_UPLOAD}/files?uploadType=multipart`)
+    expect(createFile.headers['Content-Type']).toMatch(/^multipart\/related; boundary=/)
+    expect(createFile.headers.Authorization).toBe('Bearer tok')
+    expect(createFile.multipart!.meta).toEqual({ name: 'dev-a.json', mimeType: FILE_MIME, parents: [refsFolder.id] })
+    expect(bytesEqual(createFile.multipart!.content, bytesA)).toBe(true)
+    expect(fake.calls.some((call) => call.method === 'PATCH')).toBe(false)
     // 文件查找 query 精确限定 parent + name + mimeType + trashed=false
     const lookup = fake.calls.find(
       (call) => call.method === 'GET' && call.path === '/drive/v3/files' && call.query.q?.startsWith("name='dev-a.json'"),
@@ -442,8 +535,12 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     await store.put('refs/dev-a.json', second)
     expect(fake.filesNamed('dev-a.json', refsFolder.id)).toHaveLength(1)
     expect(bytesEqual(await store.get('refs/dev-a.json'), second)).toBe(true)
-    expect(fake.calls.filter((call) => call.method === 'PATCH')).toHaveLength(2)
-    expect(fake.calls.filter((call) => call.method === 'POST' && callJson(call).name === 'dev-a.json')).toHaveLength(1)
+    // 首次新建走 multipart（1 次 POST），覆盖更新走 media PATCH（1 次），不重复建文件
+    expect(fake.calls.filter((call) => call.method === 'PATCH')).toHaveLength(1)
+    expect(fake.calls.filter(
+      (call) => call.method === 'POST' && call.path === '/upload/drive/v3/files'
+        && call.multipart?.meta.name === 'dev-a.json',
+    )).toHaveLength(1)
 
     const fileId = fake.filesNamed('dev-a.json', refsFolder.id)[0]!.id
     await store.delete('refs/dev-a.json')
@@ -483,7 +580,10 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     const apostropheFile = fake.calls.find((call) => call.method === 'GET' && call.query.q?.startsWith("name='a\\'b.json'"))
     expect(apostropheFile).toBeDefined()
     // 含 " and " 的目录名不被误切（query 中该值仍带引号完整出现）
-    const andLookup = fake.calls.find((call) => call.method === 'POST' && callJson(call).name === 'a and b.json')
+    const andLookup = fake.calls.find(
+      (call) => call.method === 'POST' && call.path === '/upload/drive/v3/files'
+        && call.multipart?.meta.name === 'a and b.json',
+    )
     expect(andLookup).toBeDefined()
     expect(await store.list('and/')).toEqual(['and/a and b.json'])
   })
@@ -589,8 +689,11 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     expect(updated[0]!.id).toBe(oldFile.id)
     expect(bytesEqual(updated[0]!.content, textBytes('new'))).toBe(true)
     expect(bytesEqual(await store.get('dup/key.json'), textBytes('new'))).toBe(true)
-    // put 未新建文件：仅一次 PATCH upload（无 POST 创建文件）
-    expect(fake.calls.filter((call) => call.method === 'POST' && callJson(call).name === 'key.json')).toHaveLength(0)
+    // put 未新建文件：仅一次 PATCH upload（无文件创建请求）
+    expect(fake.calls.filter(
+      (call) => call.method === 'POST' && call.path === '/upload/drive/v3/files'
+        && call.multipart?.meta.name === 'key.json',
+    )).toHaveLength(0)
   })
 
   it('O-09 候选列表异常条目容错：缺 id/空 id 跳过、重复目录 id 去重、新建后列表仍空回落本次创建 id', async () => {
@@ -722,7 +825,10 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     expect(bytesEqual(primary.content, textBytes('primary'))).toBe(true)
     const parentsLookup = fake.calls.find((call) => call.method === 'GET' && call.path === '/drive/v3/files/legacy1')!
     expect(parentsLookup.query.fields).toBe('parents')
-    expect(fake.calls.some((call) => call.method === 'PATCH' || call.method === 'DELETE')).toBe(true)
+    expect(fake.calls.some(
+      (call) => call.method === 'DELETE'
+        || (call.method === 'POST' && call.path === '/upload/drive/v3/files'),
+    )).toBe(true)
     expect(
       fake.calls.some(
         (call) => (call.method === 'PATCH' || call.method === 'DELETE') && call.path.includes('/files/legacy1'),
@@ -1048,6 +1154,30 @@ describe('Google Drive SyncStore 路径映射与协议行为（O-05/O-09）', ()
     }
     await expect(store.list('')).rejects.toThrow()
     await expect(store.get('a.json')).rejects.toThrow()
+  })
+
+  it('O-12 新建 multipart 上传失败或响应缺 id：不留 0 字节中间文件；缺 id 抛业务字段缺失', async () => {
+    const fake = new FakeGDrive()
+    fake.override = (call) => {
+      if (call.method === 'POST' && call.path === '/upload/drive/v3/files') return new Response('boom', { status: 500 })
+      return null
+    }
+    fake.install()
+    const store = createGDriveSyncStore(defaultCred())
+    await expect(store.put('refs/a.json', textBytes('payload'))).rejects.toThrow('Google Drive 请求失败（HTTP 500）')
+    const rootFolder = fake.foldersNamed('totp-backup.totpbackup.sync', 'root')[0]!
+    const refsFolder = fake.foldersNamed('refs', rootFolder.id)[0]!
+    expect(fake.filesNamed('a.json', refsFolder.id)).toHaveLength(0)
+    expect([...fake.nodes.values()].some((node) => node.mimeType === FILE_MIME)).toBe(false)
+
+    fake.override = (call) => {
+      if (call.method === 'POST' && call.path === '/upload/drive/v3/files') return jsonRes({})
+      return null
+    }
+    await expect(store.put('refs/b.json', textBytes('b'))).rejects.toThrow(
+      'Google Drive 业务字段缺失：files.create 响应缺少文件 id',
+    )
+    expect(fake.filesNamed('b.json', refsFolder.id)).toHaveLength(0)
   })
 
   it('fileId 父目录查询瞬时失败后重置缓存可重试（不永久缓存失败）', async () => {
