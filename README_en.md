@@ -207,12 +207,12 @@ Backup features live on the Sync page (desktop main window / extension options):
 
 ### Cloud sync
 
-Sync data across devices through your own cloud drive / object storage. Entry point: the "Cloud sync" card; cloud objects are encrypted backup envelopes.
+Sync data across devices through your own cloud drive / object storage. Entry point: the "Cloud sync" card; cloud objects are encrypted backup envelopes. Eligible primary sources (overwrite retention) automatically use the versioned revision DAG and field-level merge, while other sources stay on the legacy single-object path (see "Sync semantics").
 
 #### Source model (multiple targets)
 
 - Cloud sync is managed as a **source list**: "Add source" opens a five-backend menu, and **multiple sources of the same type are allowed** (e.g. two WebDAV accounts); each source is configured independently:
-  - Name (to tell same-type sources apart), enable toggle
+  - Name (to tell same-type sources apart), enable toggle, **role** (Primary / Replica; exactly one enabled source is primary, and replicas only converge the primary's result)
   - Credentials and target file path (each backend defaults to `totp-backup.totpbackup`)
   - **Retention**: overwrite (single fixed object) or keep latest N (keep sources write a timestamped `vault-date-time.totpbackup` per sync and roll-delete the oldest cloud backups beyond N)
   - Auto-sync preference (after changes / scheduled, independent per source)
@@ -230,6 +230,7 @@ Sync data across devices through your own cloud drive / object storage. Entry po
 | GitHub Gist | GitHub Token + Gist ID (secret gist recommended to keep backups off public pages) |
 
 - S3 upload is a pure-fetch AWS Signature V4 implementation (no SDK), compatible with MinIO and other self-hosted services
+- All five backends provide a versioned-sync `SyncStore` adapter (WebDAV is the reference implementation; S3 / Google Drive / OneDrive / GitHub Gist implement the same contract); the existing single-object backends remain for backups, legacy-path sync and legacy-format import
 - Self-hosted WebDAV/S3 (MinIO) must allow cross-origin (CORS), or the extension's requests are blocked by the browser
 
 #### Encryption and passphrase
@@ -239,21 +240,37 @@ Sync data across devices through your own cloud drive / object storage. Entry po
 
 #### Sync semantics
 
+**Versioned auto-merge (primary + overwrite retention)**
+
+- Eligible sources: enabled, role Primary, retention Overwrite, backend one of WebDAV / S3-compatible / Google Drive / OneDrive / GitHub Gist, and the host provides a cross-context sync lease (in-process lease on desktop, browser Web Locks on the extension); everything else (Keep latest N sources, Replica sources, disabled sources, unavailable lease) uses the legacy single-object path below for the whole source — the UI has no per-source switch
+- Beside the legacy single object the cloud uses a separate namespace `<object path>.sync/`: `refs/<device ID>.json` is a per-device mutable pointer (random revision id and timestamp only), and `revisions/<random UUID>.rev` is an immutable full encrypted revision snapshot (envelope-encrypted vault, tombstones, per-field stamps and conflict records); no ETag, conditional writes or server-side locks are used
+- Each sync first commits local changes (write revision, then own ref), then reads all refs and missing ancestors and performs a field-level three-way merge against the revision DAG's common ancestor: entries/tags merge per field and different fields changed on both sides coexist; deletes propagate via tombstones, and modify/delete collisions keep the modification plus a conflict record; concurrent different values for the same field are decided deterministically by the `(logicalTime, deviceId)` total order with an encrypted conflict record keeping both values; multiple heads are folded in revision-id order so every device gets the same reproducible result
+- The merge result is **applied directly** locally with no preview/two-step confirmation, identically for manual and automatic sync (confirmation remains only on the legacy path); a context that fails to acquire the lease skips the round (`busy`) with zero cloud writes
+- Unresolved conflicts never block sync; the Cloud sync card's "Field-level conflicts" list shows each target, field, both values and the current winner (secrets masked by default with a reveal toggle), and "Keep side A / Keep side B" commits a new revision that propagates on later syncs; resolved records keep the latest 100 by timestamp, unresolved ones are never trimmed; old unreachable revisions are garbage-collected in the background with a default 64-generation window, and a lagging client hitting a trimmed ancestor falls back to degraded merge (may record conflicts, never loses content)
+- Multi-source: the primary syncs versioned state and applies it locally first, then the same vault is written to every replica's legacy single object; replicas never read/write `refs/`/`revisions/`, and conflict records live only on the primary and locally. Changing the primary role makes the new primary run a first-use migration; the old primary's versioned namespace is not migrated automatically
+
+**Legacy coexistence, migration and rollback**
+
+- The legacy single object (`totp-backup.totpbackup`, etc.) is **never deleted or overwritten by the versioned path**: when a primary first switches to versioned sync and the legacy object exists, it is decrypted and merged with unsynced local changes using the existing baseline (or degraded rules) into the first revision; later rounds only read-check the legacy object's canonical content hash — if an old client still writes the legacy object, its new content enters the DAG as a parentless revision source and merges normally (unknown tombstones follow degraded rules), leaving the legacy object untouched
+- The old `SourceSyncState` is left untouched (for troubleshooting/fallback); versioned state is stored separately per source (sealed like the legacy baseline when vault encryption is enabled), and the versioned namespace never interferes with the legacy object. Rolling back to an older app build does not corrupt new data — it simply cannot see revisions under `.sync/`; the UI currently offers no explicit fallback switch, and for development/troubleshooting the legacy path can still read/write the legacy object (the two histories do not merge automatically)
+
+**Legacy single-object path (Keep latest N / Replica sources and other ineligible sources)**
+
 - Sources run sequentially (not concurrently), each with its own baseline: read back the cloud object, compare with the baseline, decrypt with the passphrase; a single source's failure does not block the others (upload traffic/request count grows linearly with source count)
 - Convergence: after any source adopts a newer cloud version, the final step pushes it back to the other sources whose baselines differ, preventing sources from fighting each other
 - Conflict (cloud differs from the local baseline): the cloud wins (LWW, remote wins); before overwriting locally, the local data is saved as a conflict copy — desktop writes `conflict-{source id}-{date}-{time}.totpbackup` into the backup directory (excluded from rolling deletion, restorable from the backup list); the extension saves it as a download
-- When the remote cannot be decrypted with the current passphrase (mismatch/corruption) it errors out immediately with no writes and the local data is untouched; on "failed: passphrase mismatch" you can "reset cloud with current passphrase" (three-step confirmation, local wins)
+- When the remote cannot be decrypted with the current passphrase (mismatch/corruption) it errors out immediately with no writes and the local data is untouched; on "failed: passphrase mismatch" you can "reset cloud with current passphrase" (three-step confirmation, local wins); a versioned primary does not support that legacy reset (it asks you to verify the passphrase and sync again)
 - Adopting cloud data requires an explicit prompt and two-step confirmation; afterwards the cloud data replaces the whole vault
 
 #### Automatic cloud sync
 
 - Each source offers two triggers: "auto sync after changes" (debounced 10s, merging bursts) and "scheduled auto sync" (15 minutes / 1 hour / 6 hours / daily)
 - Full-featured on desktop; **on the extension, automatic sync runs only while the options page is open** (the Service Worker background holds no session passphrase/DEK and cannot encrypt, so no background alarm), stopping when the page closes
-- Automatic runs happen only in an unlocked session with the backup passphrase ready; automatically adopting a cloud version skips confirmation (unlike manual sync's two-step confirmation); results stay quiet — the status line shows "last auto sync: time + success/failure/skipped + per-source details"; a Chinese skip reason is shown when the backup passphrase is unset / the vault is locked / no source is enabled
+- Automatic runs happen only in an unlocked session with the backup passphrase ready; automatically adopting a cloud version skips confirmation (legacy manual sync still has a two-step confirmation; versioned primary sync applies directly for both manual and automatic runs); results stay quiet — the status line shows "last auto sync: time + success/failure/skipped + per-source details"; a Chinese skip reason is shown when the backup passphrase is unset / the vault is locked / no source is enabled; when the automatic content gate hits, the run degrades to a read-only pull round (no cloud writes, yet remote revisions are still fetched)
 
 #### Cloud backup list and management
 
-- Each cloud source has an on-demand "cloud backups" list (manual refresh, no auto-fetch): remote encrypted backups listed newest-first by file name
+- Each cloud source has an on-demand "cloud backups" list (manual refresh, no auto-fetch): remote encrypted backups listed newest-first by file name; the list covers legacy single-object backup files only and does not show versioned revisions under `.sync/` (revisions are managed by the sync engine's history window)
 - **Restore**: pick a historical backup; after decryption checks pass and a two-step confirmation, it replaces the current vault wholesale (restoring a historical copy does not touch the sync baseline; later syncs converge by the existing rules)
 - **Export**: save the remote encrypted envelope as-is (no decryption); desktop uses a save dialog, the extension uses a browser download
 - **Delete**: removed from the cloud after a two-step confirmation and the source list refreshes automatically; the GitHub Gist backend performs a pseudo-delete (its API has no true delete — content is emptied and the skeleton remains, but it immediately disappears from the list and rolling cleanup)
@@ -363,10 +380,11 @@ pnpm typecheck     # typecheck: core is plain tsc; ui/extension/desktop use vue-
 
 - Both extension targets are **Manifest V3**: Firefox `strict_min_version: 140.0`, gecko id `totp@bhxch.github.io` (immutable after first AMO publish); manifest config in [apps/extension/wxt.config.ts](apps/extension/wxt.config.ts); CI asserts both artifacts in the "Assert MV3 artifacts" step ([.github/workflows/build.yml](.github/workflows/build.yml))
 - End-to-end verification infra (test-only, no runtime impact): [scripts/inject-test-shim.mjs](scripts/inject-test-shim.mjs) injects a chrome shim plus fetch/clipboard mocks into build artifacts, driven by `?seedVault=` / `?seedKeys=` / `?tabUrl=`; verification reports across rounds live in [docs/review/](docs/review/)
+- Local cloud-sync debugging: run `pnpm run mock:webdav` to start the standalone Mock WebDAV server (real HTTP, Basic auth; optional `--port N` / `--user U` / `--password P` / `--data-dir DIR` for persistent storage; equivalent to `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-strip-types scripts/mock-webdav.ts`, using only Node's native strip-types with no extra dependencies); it logs every request so browser/desktop instances can manually observe the versioned sync protocol (the script reuses the test helper and does not ship in the product)
 
 ## Architecture and docs index
 
-- [packages/core](packages/core/) — pure TS core: OTP engine (HOTP/TOTP/Steam/URI), match strategies, crypto and envelope, backup source model, cloud sync orchestration (multi-target/scheduler/rolling delete), importers (17+ formats and the dedupe tree), storage abstraction
+- [packages/core](packages/core/) — pure TS core: OTP engine (HOTP/TOTP/Steam/URI), match strategies, crypto and envelope, backup source model, cloud sync orchestration (multi-target/scheduler/rolling delete/versioned revision DAG and `SyncStore` adapters), importers (17+ formats and the dedupe tree), storage abstraction
 - [packages/ui](packages/ui/) — Vue 3 shared layer: MD3 component library ([packages/ui/src/components/md/](packages/ui/src/components/md/)), theme system ([packages/ui/src/theme/](packages/ui/src/theme/): 10 seed colors × light/dark 35-role tokens + an AMOLED contrast overlay, lazy-loaded on demand), five-page navigation and pages, stores (DEK key store/passphrase rotation/unlock state machine), shared runners for both hosts (cloud sync/backup)
 - [apps/extension](apps/extension/) — WXT browser extension (Chrome/Edge/Firefox, all MV3): popup, options (isomorphic five pages), background, DEK session persistence, cloud credential migration
 - [apps/desktop](apps/desktop/) — Tauri 2 desktop app (reuses [packages/ui](packages/ui/)): main window five pages, mini popup, auto backup/cloud sync runners, window resource release, built-in MCP server, Rust side (backup directory commands / DPAPI / osAutoUnlock / Windows lock events / release policy / MCP server)
@@ -391,7 +409,7 @@ Why the extension requests access to all http/https sites (host_permissions): cl
 
 See the [plan13-16 full code review](docs/review/2026-09-18-plan13-16-full-code-review.md) and the [batch-8 six-spec review and verification](docs/review/2026-09-22-six-specs-review-and-verification.md).
 
-- **Manual cloud sync has no content gate**: a manual run always pushes and pulls in full (the cloud object is rewritten even when nothing changed); automatic runs go through a persistent content gate and degrade to pull-only — nothing is uploaded when the content is unchanged, and two devices both sitting idle no longer kick each other into conflict copies
+- **The legacy manual cloud-sync path has no content gate**: a manual run always pushes and pulls in full (the legacy single object is rewritten even when nothing changed); automatic runs go through a persistent content gate and degrade to pull-only — nothing is uploaded when the content is unchanged, and two devices both sitting idle no longer kick each other into conflict copies; a versioned primary is also zero-write at steady state, and when the automatic gate hits, the pull-only round still fetches remote revisions
 - **Google Drive keeps only 1 remote object** (timestamped names do not apply to gdrive — the backend overwrites by name; the keep config is hidden for this backend)
 - **The "keep locked after restart" toggle is currently greyed out and disabled on both desktop and extension** (neither has session-level credential storage: the desktop is always locked after restart; the extension keeps credentials in session storage only, cleared when the browser exits); the "lock on system lock" trigger is unavailable on mac/Linux (backlog)
 - **Firefox (MV3)**: clipboard auto-clear unavailable (no offscreen API, clearing degrades to foreground-only, unscheduled); idle/lock auto-lock is supported per MDN compatibility (including the `locked` state, min_version 140) — if anything misbehaves on real hardware, rely on the runtime degradation notice; Passkey (PRF) unlock is limited — the entry hides itself when probing fails

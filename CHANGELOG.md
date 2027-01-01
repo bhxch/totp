@@ -6,6 +6,10 @@ GitHub Release 说明的开头（其后附自动生成的提交列表）。
 
 ## [未发布]
 
+### 新增
+
+- **云同步升级为带版本的修订 DAG 自动合并（仅主源 + 覆盖保留策略的源启用）**。符合条件的源在旧单对象旁使用独立命名空间 `<对象路径>.sync/`：`refs/<设备 ID>.json` 为每设备只写的指针，`revisions/<随机 UUID>.rev` 为不可变的全量信封加密修订（含 vault、墓碑、逐字段 stamps 与冲突记录），不依赖 ETag/条件写/服务端锁。每轮先提交本地改动再读各端 ref 与缺失祖先，按修订图共同祖先做字段级三方合并：条目/标签逐字段自动合并，删除写墓碑传播，删/改对撞保留修改并记冲突，同字段并发改不同值按 `(logicalTime, deviceId)` 全序确定性决胜并以加密 `ConflictRecord` 保留双方值；多头按修订 id 排序折叠，各端结果确定一致。合并结果直接应用到本地，手动与自动同步均无预览/两步确认门；未解决冲突不阻塞同步，在「云同步」卡「字段级冲突」列表逐条选择 A/B 方（secret 默认掩码），解决状态随修订传播；已解决记录保留最新 100 条，历史修订按默认 64 代窗口后台清理，落后端遇已清理祖先自动降级合并。多源中仅启用的主源且保留策略为「覆盖」、后端为 WebDAV / S3 兼容 / Google Drive / OneDrive / GitHub Gist 且宿主租约可用（桌面进程内租约、扩展 Web Locks）时走版本化路径；副本源与「保留最近 N 份」源仍走旧单对象路径（先同步主源再收敛复制）。旧单对象永不删除或改写：首次启用会导入并与本地改动合并，之后每轮只读检测其内容哈希变化以接收旧版客户端写入；旧 `SourceSyncState` 保留不动。新增独立 Mock WebDAV 调试脚本（`pnpm run mock:webdav`，真实 HTTP、Basic 认证、可选持久目录）。自动化测试覆盖字段级合并/墓碑/冲突生命周期/DAG/租约/多端多源/迁移/故障恢复/固定种子随机化收敛，以及 WebDAV 真实 HTTP Mock 集成与五个后端的 `SyncStore` 契约测试（S3 / Google Drive / OneDrive / GitHub Gist 为 fake HTTP 契约测试，未做真实公网云服务端到端验证）
+
 ### 变更
 
 - **桌面版：Tauri 运行时及生态联动升级至 2.13.1**（tauri 2.13.1 / tauri-build 2.8.1 / tauri-plugin 2.8.1 / tauri-utils 2.11.1 / wry 0.58.2，dialog 2.9.0、fs 2.8.0 下限同步抬升以锁定 2.13 生态组合；Linux 端 GTK 系依赖随上游 0.18→0.19/0.22 一并升级）。内置 MCP 桥接插件回归 crates.io 上游 0.13.3——上游已适配 Tauri 2.13 的 webview2-com ^0.39.1 / windows ^0.62.2，此前为适配 Tauri 2.12 引入的本地 vendored fork 与 `[patch.crates-io]` 一并移除
