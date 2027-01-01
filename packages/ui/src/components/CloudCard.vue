@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { BackupSource, CloudCred, EntryConflict, OtpEntry, SourceSyncState, Tag, VersionedConflictEntry } from '@totp/core'
-import { BACKEND_LABEL, contentHashVault, openBackupEnvelope, pushEnvelope, resolveObjectPath, resolveTimestampPath, syncMultipleTargets } from '@totp/core'
+import { BACKEND_LABEL, contentHashVault, gistSyncRootFits, openBackupEnvelope, pushEnvelope, resolveObjectPath, resolveSyncRoot, resolveTimestampPath, syncMultipleTargets } from '@totp/core'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { VueStore } from '../store'
@@ -548,6 +548,13 @@ const plaintextAck = ref(false)
 /** 云-I2：任一源草稿 custom 代理地址为空/非法 → 整体拦截保存（不落盘任何内容）；字段区已有就地错误行 */
 const hasInvalidProxy = computed(() => sources.value.some((s) => customProxyUrlError(credDrafts.value[s.id]?.proxy) !== null))
 
+/** GitHub Gist 目标路径过长预校验：版本化同步 key 编码为 gist 文件名（上限 255 字符），长 objectPath
+ *  会在同步时才抛「key 过长」；保存前拦截并提示缩短（仅检查非空白 gist 草稿）。 */
+const hasTooLongGistPath = computed(() => sources.value.some((s) => {
+  const d = credDrafts.value[s.id]
+  return !!d && !isBlankCred(d) && d.backend === 'gist' && !gistSyncRootFits(resolveSyncRoot(d))
+}))
+
 /**
  * 保存凭据：源元数据整列表落盘 + 逐源把编辑副本写入保管区（含禁用源——凭据与启用态独立，
  * 跳过会造成编辑静默丢失；空白凭据跳过并提示——空白行从未配置过，写入只会污染保管区）。
@@ -564,6 +571,11 @@ async function onSaveCreds(): Promise<void> {
   }
   if (hasInvalidProxy.value) {
     msg.value = t('cloudCard.proxyUrlSaveBlocked')
+    msgKind.value = 'err'
+    return
+  }
+  if (hasTooLongGistPath.value) {
+    msg.value = t('cloudCard.gistObjectPathTooLong')
     msgKind.value = 'err'
     return
   }

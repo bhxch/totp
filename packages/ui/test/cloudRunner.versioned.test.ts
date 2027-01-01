@@ -11,9 +11,9 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   CloudHttpError, MemorySyncLease, contentHashVault, createBackupEnvelope, createSyncEnvelope,
-  emptyVersionedSyncState,
-  type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type EntryConflict, type SourceSyncState,
-  type SyncLease, type SyncStore, type VersionedSyncState,
+  emptyVersionedSyncState, encodeRevisionDoc, serializeRef, snapshotFromVault,
+  type BackupSource, type CloudBackend, type CloudCred, type ConflictRecord, type EntryConflict,
+  type RevisionDoc, type SourceSyncState, type SyncLease, type SyncStore, type VersionedSyncState,
 } from '@totp/core'
 import { createCloudSyncRunner, type CloudRunnerDeps } from '../src/components/cloudRunner'
 import { createTestI18n } from './helpers/i18n'
@@ -193,6 +193,60 @@ function makeVersionedDeps(over: VersionedDepsOverrides = {}) {
     saveContentHash, makeBackend, makeSyncStore, makeSyncLease,
   }
 }
+
+  it('provider 历史窗口：Gist primary 收窄为 24（清理窗口外旧修订，文件数远低于 300），WebDAV primary 保持 64', { timeout: 30_000 }, async () => {
+    const emptyVaultJson = vault([])
+    const seedChain = async (store: FakeSyncStore): Promise<void> => {
+      const snap = snapshotFromVault(
+        { version: 2, entries: [], tags: [], updatedAt: 0 },
+        { logicalTime: 1, deviceId: 'dev-seed' },
+      )
+      let prev: string | null = null
+      for (let i = 1; i <= 30; i++) {
+        const id = `r${String(i).padStart(2, '0')}`
+        const doc: RevisionDoc = {
+          format: 1,
+          id,
+          parents: prev === null ? [] : [prev],
+          deviceId: 'dev-seed',
+          generation: i,
+          logicalTime: i,
+          createdAt: 1000 + i,
+          ...snap,
+        }
+        store.map.set(`revisions/${id}.rev`, await encodeRevisionDoc(doc, PW, 'fast'))
+        prev = id
+      }
+      store.map.set('refs/dev-other.json', serializeRef(prev!, 1))
+    }
+    // Gist primary：host 传入 window 24 → head gen30（r30）清理窗口外 r01..r05，保留 r06..r30（25 个修订 + 2 refs << 300）
+    const gistStore = fakeSyncStore()
+    await seedChain(gistStore)
+    const gistCred: CloudCred = { backend: 'gist', token: 'tok', gistId: 'gid' }
+    const hGist = makeVersionedDeps({
+      store: gistStore,
+      getVaultJson: () => emptyVaultJson,
+      loadSources: async () => [{ source: source('s1', { kind: 'gist' }), cred: gistCred }],
+    })
+    await createCloudSyncRunner(hGist.deps).run('auto')
+    for (let i = 1; i <= 5; i++) {
+      expect(gistStore.map.has(`revisions/r${String(i).padStart(2, '0')}.rev`), `r${i} 应被清理`).toBe(false)
+    }
+    for (let i = 6; i <= 30; i++) {
+      expect(gistStore.map.has(`revisions/r${String(i).padStart(2, '0')}.rev`), `r${i} 应保留`).toBe(true)
+    }
+    const gistRevCount = [...gistStore.map.keys()].filter((k) => k.startsWith('revisions/')).length
+    expect(gistRevCount).toBe(25)
+    expect(gistRevCount + 2).toBeLessThan(300)
+    // WebDAV primary：默认 window 64（head gen30 ≤ 64 小历史快路径）→ 旧修订全部保留
+    const webdavStore = fakeSyncStore()
+    await seedChain(webdavStore)
+    const hWebdav = makeVersionedDeps({ store: webdavStore, getVaultJson: () => emptyVaultJson })
+    await createCloudSyncRunner(hWebdav.deps).run('auto')
+    for (let i = 1; i <= 30; i++) {
+      expect(webdavStore.map.has(`revisions/r${String(i).padStart(2, '0')}.rev`), `r${i} 应保留`).toBe(true)
+    }
+  })
 
 describe('版本化 primary 路由（Task 14）', () => {
   it('eligible primary 走 v2：写 SyncStore 命名空间、旧单对象零写、旧 SourceSyncState 不读不写（无旧对象）、状态/内容门/进度/摘要接线', async () => {

@@ -299,6 +299,7 @@
     "forcePathStyleLabel": "强制 path-style（兼容老 bucket / 自建 S3）",
     "gistPublicLabel": "公开 gist（public）",
     "gistPublicWarn": "当前 gist 为 public，备份内容会暴露在公开页，建议改为 secret gist",
+    "gistObjectPathTooLong": "目标文件路径过长：GitHub Gist 同步文件名（含 36 位修订 ID 编码）将超过 255 字符上限，请缩短目标文件路径",
     "gdriveTokenLabel": "Access Token（Google OAuth）",
     "onedriveTokenLabel": "Access Token（Microsoft Graph）",
     "oauthModeManual": "手工 Token",

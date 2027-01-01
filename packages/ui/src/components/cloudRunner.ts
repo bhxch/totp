@@ -40,6 +40,7 @@
 import {
   contentHashVault, isAuthError, isAuthErrorCode, isVersionedPrimaryCandidate, isVersionedPrimaryEligible,
   openBackupEnvelope, resolveObjectPath, syncMultipleTargets, syncVersionedPrimaryAndReplicas, syncWithCloudRev,
+  versionedHistoryWindowFor,
   type BackupSource, type CloudBackend, type CloudCred, type ConflictBackupResult, type ConflictRecord,
   type EntryConflict, type KdfProfile, type MultiTargetInput, type RevSyncOutcome, type SourceSyncState,
   type SyncLease, type SyncLeaseHandle, type SyncStore, type TargetResult, type VersionedLegacyReader,
@@ -426,6 +427,8 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
           deviceId: await deps.deviceId(),
           lease: heldLease,
           mode,
+          // 按 primary provider 能力选择历史窗口（Gist 单 gist 300 文件/1MB 限制 → 24，其余 64）
+          historyWindow: versionedHistoryWindowFor(primary.source.kind),
           loadVersionedState: (id) => deps.loadVersionedState!(id),
           saveVersionedState: (id, state) => deps.saveVersionedState!(id, state),
           // 编排已对 primary 采纳/合并与 replica 推进 final 全部调用 applyVaultJson（不可再二次 persist）

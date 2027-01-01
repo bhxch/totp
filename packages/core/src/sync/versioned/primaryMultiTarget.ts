@@ -40,6 +40,7 @@ import {
   type VersionedLegacyReader,
   type VersionedSyncResult,
 } from './engine'
+import { versionedHistoryWindowFor } from './historyWindow'
 import type { SyncLease, SyncStore, VersionedSyncState } from './types'
 
 /** primary 目标输入：key 为源 id；source/cred/backend 随输入携带供宿主路由与 legacy reader 装配。 */
@@ -178,7 +179,8 @@ export async function syncVersionedPrimaryAndReplicas(
       deviceId,
       now: opts.now,
       newId: opts.newId,
-      historyWindow: opts.historyWindow,
+      // 未显式指定时按 primary provider 能力选择（Gist 收窄窗口，其余默认 64）
+      historyWindow: opts.historyWindow ?? versionedHistoryWindowFor(primary.source.kind),
       mode,
       loadState: () => opts.loadVersionedState(primary.key),
       saveState: (state) => opts.saveVersionedState(primary.key, state),

@@ -9,6 +9,7 @@ import { RevisionGraph, synthesizeBaseSnapshot } from './dag'
 import { refDeviceOf, REF_PREFIX, refKey, REV_PREFIX, revisionKey } from './keys'
 import { withSyncLease } from './lease'
 import { buildLocalDoc, docMeta, isDirty } from './localCommit'
+import { DEFAULT_HISTORY_WINDOW } from './historyWindow'
 import { docToSnapshot, mergeState } from './mergeState'
 import { decodeRevisionDoc, encodeRevisionDoc, parseRef, serializeRef } from './revisionDoc'
 import { canonicalMeta, normalizeSnapshot, snapshotFromVault, stripVaultRev } from './stamps'
@@ -56,7 +57,6 @@ export type VersionedSyncResult =
       newRevisionId?: string
     }
 
-const DEFAULT_HISTORY_WINDOW = 64
 const LEGACY_STAMP_DEVICE = 'legacy-import'
 
 interface LoadedLegacy {

@@ -299,6 +299,7 @@
     "forcePathStyleLabel": "Force path-style (for legacy buckets / self-hosted S3)",
     "gistPublicLabel": "Public gist (public)",
     "gistPublicWarn": "This gist is public: backup content will be exposed on a public page. Consider a secret gist",
+    "gistObjectPathTooLong": "Target file path too long: GitHub Gist sync file names (including the encoded 36-character revision id) would exceed the 255-character limit. Shorten the target file path",
     "gdriveTokenLabel": "Access Token (Google OAuth)",
     "onedriveTokenLabel": "Access Token (Microsoft Graph)",
     "oauthModeManual": "Manual token",

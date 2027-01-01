@@ -466,3 +466,28 @@ describe('CloudCard OAuth 凭据表单（spec §5⑦）', () => {
     expect((p.creds.s1 as GDriveCred).oauth).toBeUndefined()
   })
 })
+
+describe('CloudCard Gist 长目标路径预校验', () => {
+  it('保存凭据拦截编码后 gist 文件名超过 255 字符的 objectPath 并提示；缩短后正常保存', async () => {
+    const shortPath = 'short.totpbackup'
+    const longPath = `${'a'.repeat(300)}.totpbackup`
+    const p = makePlatform({
+      loadSources: vi.fn().mockResolvedValue([src({ id: 'g1', kind: 'gist', name: 'Gist' })]),
+      creds: { g1: { backend: 'gist', token: 'tok', gistId: 'gid', objectPath: shortPath } },
+    })
+    const w = await mountCard(p)
+    await w.find('button.target-toggle').trigger('click')
+    const pathInput = w.find('input[aria-label="目标文件路径"]')
+    await pathInput.setValue(longPath)
+    await w.find('button.creds-save').trigger('click')
+    await flushPromises()
+    expect(p.saveCred).not.toHaveBeenCalled()
+    expect(w.text()).toContain('目标文件路径过长')
+    await pathInput.setValue(shortPath)
+    await w.find('button.creds-save').trigger('click')
+    await flushPromises()
+    expect(p.saveCred).toHaveBeenCalledWith('g1', expect.objectContaining({
+      backend: 'gist', objectPath: shortPath,
+    }))
+  })
+})

@@ -11,6 +11,11 @@ import { createOneDriveSyncStore } from './syncStores/onedriveSyncStore'
 import { createGistSyncStore } from './syncStores/gistSyncStore'
 
 export { createGDriveSyncStore, createGistSyncStore, createOneDriveSyncStore, createS3SyncStore, createWebdavSyncStore }
+export {
+  GIST_SYNC_MAX_FILENAME_LENGTH,
+  gistSyncMaxRevisionFileNameLength,
+  gistSyncRootFits,
+} from './syncStores/gistSyncStore'
 
 export type SyncStoreProvider = 'webdav' | 's3' | 'gdrive' | 'onedrive' | 'gist'
 

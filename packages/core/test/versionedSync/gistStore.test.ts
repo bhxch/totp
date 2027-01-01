@@ -3,7 +3,15 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { CloudHttpError, __resetCloudFetchForTest, isAuthError, setCloudFetch } from '../../src/cloud/backend'
 import type { CloudCred, CloudProxy, GistCred } from '../../src/cloud/backend'
-import { createGistSyncStore, createSyncStore, isVersionedSyncProvider, resolveSyncRoot } from '../../src/cloud/syncStore'
+import {
+  GIST_SYNC_MAX_FILENAME_LENGTH,
+  createGistSyncStore,
+  createSyncStore,
+  gistSyncMaxRevisionFileNameLength,
+  gistSyncRootFits,
+  isVersionedSyncProvider,
+  resolveSyncRoot,
+} from '../../src/cloud/syncStore'
 import { runStoreContract } from './storeContract'
 import {
   assertNoConditional,
@@ -21,8 +29,8 @@ const GIST_ID = 'gist-abc123'
 const GIST_TOKEN = 'ghp_test_token'
 const FILE_PREFIX = 'totp-sync__'
 const PAYLOAD_PREFIX = 'TOTP-SYNC-V1:'
-const TRUNCATED_ERROR = '同步对象过大：GitHub Gist 返回截断内容'
-const LIST_TRUNCATED_ERROR = '同步对象过多：GitHub Gist 文件列表被截断'
+const TRUNCATED_ERROR = '同步对象过大：GitHub Gist 单文件超过 1MB 被截断，无法读取完整内容'
+const LIST_TRUNCATED_ERROR = '同步对象过多：GitHub Gist 文件列表超过 300 个被截断，无法完整列出'
 const TOO_LONG_ERROR = 'GitHub Gist 文件名超过 255 字符'
 
 afterEach(() => {
@@ -207,6 +215,19 @@ describe('Gist SyncStore 工厂与 provider 白名单（O-13）', () => {
       expect(isVersionedSyncProvider(provider)).toBe(true)
     }
     expect(() => createSyncStore({ backend: 'ftp' } as unknown as CloudCred)).toThrow('未知的同步 provider')
+  })
+
+  it('长 objectPath 预校验：默认 syncRoot 的修订文件名可容纳；超长路径 gistSyncRootFits=false', () => {
+    const defaultRoot = resolveSyncRoot(defaultCred())
+    expect(gistSyncMaxRevisionFileNameLength(defaultRoot)).toBe(115)
+    expect(gistSyncRootFits(defaultRoot)).toBe(true)
+    expect(gistSyncRootFits('nested/dir/totp-backup.totpbackup.sync')).toBe(true)
+    // 255 字符边界：默认 root 下修订文件名 115，剩余 140 字符余量（base64url 每 3 字节 4 字符）
+    const fitsBoundary = `${'a'.repeat(104)}.sync`
+    expect(gistSyncMaxRevisionFileNameLength(fitsBoundary)).toBeLessThanOrEqual(GIST_SYNC_MAX_FILENAME_LENGTH)
+    const tooLong = `${'a'.repeat(300)}.totpbackup.sync`
+    expect(gistSyncMaxRevisionFileNameLength(tooLong)).toBeGreaterThan(GIST_SYNC_MAX_FILENAME_LENGTH)
+    expect(gistSyncRootFits(tooLong)).toBe(false)
   })
 })
 

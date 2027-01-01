@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OtpEntry, Tag, Vault } from '../../src/model'
 import type { RevisionDoc, SyncStore, VersionedSyncState } from '../../src/sync/versioned/types'
 import { REV_PREFIX } from '../../src/sync/versioned/keys'
+import { versionedHistoryWindowFor } from '../../src/sync/versioned/historyWindow'
 import { aesGcmEncrypt, bytesToBase64, deriveKek, randomBytes } from '../../src/crypto/aesgcm'
 import { docMeta } from '../../src/sync/versioned/localCommit'
 import { normalizeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
@@ -162,6 +163,62 @@ describe('P-02 默认 HISTORY_WINDOW=64 清理：多代历史 + 保护当前头/
     expect(again.action).toBe('in-sync')
     expectZeroWrite(env.server, mark)
     expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('/revisions/'))).toBe(false)
+    expect(deleteCount(env, mark)).toBe(0)
+    expectNoViolations(env.server)
+  })
+})
+
+describe('provider 差异化历史窗口（Gist 300 文件限制）', () => {
+  it('versionedHistoryWindowFor：Gist 24，其他 64；30 代链按 Gist 窗口清理窗口外旧修订且文件数远低于 300', async () => {
+    expect(versionedHistoryWindowFor('gist')).toBe(24)
+    for (const provider of ['webdav', 's3', 'gdrive', 'onedrive']) {
+      expect(versionedHistoryWindowFor(provider)).toBe(64)
+    }
+    const env = await makeEnv()
+    const seedVault = mkVault([mkEntry('seed')])
+    const snap = snapshotFromVault(seedVault, { logicalTime: 1, deviceId: 'dev-seed' })
+    const ids = Array.from({ length: 30 }, (_, i) => `g${String(i).padStart(2, '0')}`)
+    let lastDoc: RevisionDoc | null = null
+    for (let i = 0; i < ids.length; i++) {
+      const doc: RevisionDoc = {
+        format: 1,
+        id: ids[i]!,
+        parents: i === 0 ? [] : [ids[i - 1]!],
+        deviceId: 'dev-seed',
+        generation: i + 1,
+        logicalTime: i + 1,
+        createdAt: 1000 + i,
+        ...snap,
+      }
+      env.server.seedObject(`${env.root}/revisions/${doc.id}.rev`, await encodeRevisionWithMinimalKdf(doc, env.password))
+      lastDoc = doc
+    }
+    const head = normalizeRevisionDoc(lastDoc!)
+    env.server.seedObject(`${env.root}/refs/dev-a.json`, serializeRef(head.id, 1))
+    const a = env.addPeer('a', { deviceId: 'dev-a' })
+    await a.writeVault(head.vault)
+    const state: VersionedSyncState = {
+      format: 1,
+      localHead: head.id,
+      headDoc: head,
+      workingMeta: docMeta(head),
+      legacyImportedHash: null,
+      pendingPublish: false,
+      headApplied: true,
+    }
+    await a.writeState(state)
+    const res = notBusy(await sync(a, { historyWindow: versionedHistoryWindowFor('gist') }))
+    expect(res.action).toBe('in-sync')
+    // head gen30, window24 → 深度 0..24 保留 g05..g29；g00..g04 窗口外清理
+    for (let i = 0; i < 5; i++) expect(hasRevision(env, ids[i]!), `${ids[i]} 应被清理`).toBe(false)
+    for (let i = 5; i < 30; i++) expect(hasRevision(env, ids[i]!), `${ids[i]} 应保留`).toBe(true)
+    const revKeys = env.server.listKeys(`${env.root}/revisions/`).filter((k) => k.endsWith('.rev'))
+    expect(revKeys.length).toBeLessThanOrEqual(25)
+    // 修订文件 + refs 总数远低于 Gist 单 gist 300 文件硬限制
+    expect(revKeys.length + 1).toBeLessThan(300)
+    // 稳态再次同步零 DELETE
+    const mark = env.server.mark()
+    expect(notBusy(await sync(a, { historyWindow: versionedHistoryWindowFor('gist') })).action).toBe('in-sync')
     expect(deleteCount(env, mark)).toBe(0)
     expectNoViolations(env.server)
   })

@@ -17,11 +17,11 @@ const GIST_URL = 'https://api.github.com/gists'
 const FILE_PREFIX = 'totp-sync__'
 const PAYLOAD_PREFIX = 'TOTP-SYNC-V1:'
 /** GitHub Gist 文件名长度上限：超过时本地提前抛错，不发起请求。 */
-const MAX_FILENAME_LENGTH = 255
+export const GIST_SYNC_MAX_FILENAME_LENGTH = 255
 const BASE64URL_RE = /^[A-Za-z0-9_-]*$/
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
-const TRUNCATED_ERROR = '同步对象过大：GitHub Gist 返回截断内容'
-const LIST_TRUNCATED_ERROR = '同步对象过多：GitHub Gist 文件列表被截断'
+const TRUNCATED_ERROR = '同步对象过大：GitHub Gist 单文件超过 1MB 被截断，无法读取完整内容'
+const LIST_TRUNCATED_ERROR = '同步对象过多：GitHub Gist 文件列表超过 300 个被截断，无法完整列出'
 const INVALID_PAYLOAD_B64_ERROR = '同步对象格式错误：GitHub Gist 文件载荷不是合法 base64'
 
 interface GistFileMeta {
@@ -54,10 +54,21 @@ function fileNameForScoped(scoped: string): string {
 
 function fileNameOf(syncRoot: string, key: string): string {
   const name = fileNameForScoped(`${syncRoot}/${key}`)
-  if (name.length > MAX_FILENAME_LENGTH) {
-    throw new Error(`同步 key 过长：GitHub Gist 文件名超过 ${MAX_FILENAME_LENGTH} 字符`)
+  if (name.length > GIST_SYNC_MAX_FILENAME_LENGTH) {
+    throw new Error(`同步 key 过长：GitHub Gist 文件名超过 ${GIST_SYNC_MAX_FILENAME_LENGTH} 字符`)
   }
   return name
+}
+
+/** 给定 syncRoot 下最长常规版本化逻辑 key（`revisions/<36 位修订 UUID>.rev`）编码后的 gist 文件名长度。
+ *  用于凭据保存前预校验长 objectPath 是否会让同步修订文件名超过 255 字符上限（其余 key 更短）。 */
+export function gistSyncMaxRevisionFileNameLength(syncRoot: string): number {
+  return fileNameForScoped(`${syncRoot}/revisions/${'0'.repeat(36)}.rev`).length
+}
+
+/** 凭据保存前预校验：syncRoot 下版本化同步 key 编码后的 gist 文件名是否能容纳于 255 字符上限。 */
+export function gistSyncRootFits(syncRoot: string): boolean {
+  return gistSyncMaxRevisionFileNameLength(syncRoot) <= GIST_SYNC_MAX_FILENAME_LENGTH
 }
 
 /** 文件名 → 完整 scoped 字符串（syncRoot + '/' + key）；非本前缀/非法编码/非规范编码返回 null。 */
