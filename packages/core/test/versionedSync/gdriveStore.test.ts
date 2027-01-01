@@ -230,7 +230,7 @@ class FakeGDrive {
       body,
       proxy,
       json,
-      ...(multipart !== undefined ? { multipart } : {}),
+      ...(multipart != null ? { multipart } : {}),
     }
     this.calls.push(call)
     if (Object.keys(headers).some((name) => /^if-(match|none-match)$/i.test(name))) {

@@ -190,7 +190,7 @@ export function createGDriveSyncStore(
     const res = await authFetch(`${DRIVE_UPLOAD}/files?uploadType=multipart`, {
       method: 'POST',
       headers: { ...auth, 'Content-Type': contentType },
-      body,
+      body: new Uint8Array(body),
     })
     await ensureHttpOk(LABEL, res, 'POST')
     const json = (await res.json()) as { id?: unknown }

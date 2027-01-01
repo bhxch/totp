@@ -1021,7 +1021,7 @@ describe("mode:'pull' 模式与 pending 发布", () => {
       const stored = env.server.readObject(revPath)!
       const decoded = await decodeRevisionDoc(stored, a.password, pendingDoc.id)
       expect(decoded.vault.entries[0]!.note).toBe('corrupt-pending')
-      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`))!.head).toBe(pendingDoc.id)
+      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(pendingDoc.id)
       const b = env.addPeer('b')
       await sync(b)
       expect(findEntry(await b.readVault(), 'x1').note).toBe('corrupt-pending')
@@ -1056,7 +1056,7 @@ describe("mode:'pull' 模式与 pending 发布", () => {
         pendingDoc.id,
       )
       expect(decoded.vault.entries[0]!.note).toBe('mismatch-pending')
-      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`))!.head).toBe(pendingDoc.id)
+      expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(pendingDoc.id)
     }
   })
 
