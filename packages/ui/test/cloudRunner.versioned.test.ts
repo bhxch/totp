@@ -1035,7 +1035,7 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     expect(h2.recordStatus).not.toHaveBeenCalled()
     // busy 且租约可用：handled（ok=false，不触发旧流程）
     const h3 = makeVersionedDeps({ lease: { acquire: async () => null, isAvailable: () => true } })
-    await expect(createCloudSyncRunner(h3.deps).runVersionedManual()).resolves.toEqual({ ok: false })
+    await expect(createCloudSyncRunner(h3.deps).runVersionedManual()).resolves.toEqual({ ok: false, reason: 'busy' })
     expect(h3.recordStatus).toHaveBeenCalledWith(null, '另一上下文正在同步')
     // busy 且租约不可用：回退返回 null，零云请求
     const legacy4 = fakeBackend()
@@ -1062,7 +1062,7 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
       },
     })
     const rBoom = createCloudSyncRunner(boom.deps)
-    await expect(rBoom.runVersionedManual()).resolves.toEqual({ ok: false })
+    await expect(rBoom.runVersionedManual()).resolves.toEqual({ ok: false, reason: 'failed', detail: 'store boom' })
     expect(boom.onError).toHaveBeenCalled()
     expect(boom.recordStatus).toHaveBeenLastCalledWith(false, 'store boom')
     // isVersionedPrimarySource：loadSources 抛错 → false（不抛）
@@ -1103,6 +1103,16 @@ describe('版本化错误分类、replica 隔离与冲突回调（L-07/R-04）',
     await expect(r7.runVersionedManual([{ source: source('s1'), cred: WEBDAV_CRED }])).resolves.toEqual({ ok: true })
     expect(h7.loadSources).not.toHaveBeenCalled()
     expect(h7.store.puts).toBeGreaterThanOrEqual(2)
+  })
+
+  it('runVersionedManual 失败详情：primary 目标失败返回 reason=failed + detail 错误摘要，不触发旧流程', async () => {
+    const failing = fakeSyncStore()
+    failing.put = async () => { throw new Error('put boom') }
+    const h = makeVersionedDeps({ store: failing })
+    const res = await createCloudSyncRunner(h.deps).runVersionedManual()
+    expect(res).toMatchObject({ ok: false, reason: 'failed' })
+    expect(res?.detail).toContain('put boom')
+    expect(h.recordStatus).toHaveBeenLastCalledWith(false, expect.stringContaining('put boom'))
   })
 
   it('v2 合并输出 replica 旧路径冲突记录 → onMergeConflicts 入库（fire-and-forget）', async () => {

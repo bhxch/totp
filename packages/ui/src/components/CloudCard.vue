@@ -653,6 +653,16 @@ async function onSync(): Promise<void> {
           try {
             p.onManualSynced?.()
           } catch { /* 宿主通知失败不影响同步结果呈现 */ }
+        } else if (v2.reason === 'busy') {
+          // 另一上下文占用租约（可重试）：与 legacy 跳过提示同风格，显式卡内反馈
+          msg.value = t('cloudCard.syncBusy')
+          msgKind.value = 'hint'
+        } else {
+          // 同步失败（primary/replica 目标失败或入口抛错）：复用 legacy 失败文案格式展示错误摘要
+          msg.value = v2.detail !== undefined && v2.detail !== ''
+            ? t('cloudCard.failed', { message: trunc(v2.detail) })
+            : t('cloudCard.syncFailed')
+          msgKind.value = 'err'
         }
         return
       }

@@ -206,6 +206,8 @@ interface VersionedRunResult {
   outcome: 'handled' | 'fallback'
   /** recordStatus 的 ok 语义（busy 跳过态为 null；fallback 不使用） */
   ok: boolean | null
+  /** ok=false 时的错误摘要（primary 或 replica 失败首因），供手动入口卡内失败提示 */
+  error?: string
 }
 
 interface VersionedContext {
@@ -535,7 +537,16 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
     }
     const ok = primaryResult !== null && allTargetsSettled(replicaResults)
     deps.recordStatus?.(ok, labels.join('; '))
-    return { outcome: 'handled', ok }
+    let error: string | undefined
+    if (!ok) {
+      if (primaryResult === null) {
+        error = r.primaryError ?? 'primary failed'
+      } else {
+        const failedReplica = replicaResults.find((x) => !x.outcome || x.convergeError)
+        error = failedReplica?.error ?? failedReplica?.convergeError ?? 'replica failed'
+      }
+    }
+    return { outcome: 'handled', ok, ...(error !== undefined ? { error } : {}) }
   }
 
   const replicaResultLabel = (x: TargetResult, mode: 'apply' | 'pull'): string => {
@@ -873,12 +884,23 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
       let result: VersionedManualSyncResult | null = null
       try {
         const outcome = await runVersioned(versioned, 'apply', secret, deps.getVaultJson())
-        if (outcome.outcome === 'handled') result = { ok: outcome.ok === true }
-        else resetVersionedTracking()
+        if (outcome.outcome !== 'handled') {
+          resetVersionedTracking()
+        } else if (outcome.ok === true) {
+          result = { ok: true }
+        } else if (outcome.ok === null) {
+          result = { ok: false, reason: 'busy' }
+        } else {
+          result = {
+            ok: false,
+            reason: 'failed',
+            ...(outcome.error !== undefined ? { detail: outcome.error } : {}),
+          }
+        }
       } catch (err) {
         deps.onError?.(err)
         deps.recordStatus?.(false, errMsg(err).slice(0, 100))
-        result = { ok: false }
+        result = { ok: false, reason: 'failed', detail: errMsg(err) }
       }
       if (result !== null) deps.onConflicts?.(onConflictsCount())
       return result

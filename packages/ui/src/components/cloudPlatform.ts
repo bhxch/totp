@@ -55,9 +55,13 @@ export function isPlaintextHttpUrl(url: string): boolean {
 /** 云同步自动触发偏好（变更触发/间隔触发及间隔分钟数；与 BackupAutoPrefs 共用 AutoPrefsShape） */
 export interface CloudAutoPrefs extends AutoPrefsShape {}
 
-/** 版本化手动同步入口结果（CloudPlatform.runVersionedManualSync）：ok=全部目标成功（触发 onManualSynced） */
+/** 版本化手动同步入口结果（CloudPlatform.runVersionedManualSync）：ok=全部目标成功（触发 onManualSynced）。
+ *  ok=false 时 reason 区分 busy（另一上下文占用租约，可重试）与 failed（同步失败，detail 为错误摘要），
+ *  供 CloudCard 卡内提示与 legacy 失败文案一致。 */
 export interface VersionedManualSyncResult {
   ok: boolean
+  reason?: 'busy' | 'failed'
+  detail?: string
 }
 
 /** 手动 v2 入口入参对：卡内当前（含未保存草稿）源与有效凭据（编辑副本优先，无则已存凭据） */

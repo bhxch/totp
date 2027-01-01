@@ -396,6 +396,44 @@ describe('CloudCard v2 手动入口草稿与轮转（复审 Important 1 / Low 3 
     }))
   })
 
+  it('v2 手动入口 ok=false 卡内反馈：busy 提示可重试、failed 显示错误摘要（无摘要用通用失败文案）', async () => {
+    // busy（另一上下文正在同步）
+    {
+      const onManualSynced = vi.fn()
+      const p = makePlatform({
+        loadSources: vi.fn(async () => [SOURCE]),
+        runVersionedManualSync: vi.fn(async () => ({ ok: false, reason: 'busy' as const })),
+        onManualSynced,
+      })
+      const w = await mountCard(p)
+      await clickSync(w)
+      await vi.waitFor(() => expect(w.text()).toContain('另一上下文正在同步，请稍后重试'))
+      expect(w.find('.hint').exists()).toBe(true)
+      expect(onManualSynced).not.toHaveBeenCalled()
+    }
+    // failed + detail：复用 legacy「失败：{message}」文案
+    {
+      const p = makePlatform({
+        loadSources: vi.fn(async () => [SOURCE]),
+        runVersionedManualSync: vi.fn(async () => ({ ok: false, reason: 'failed' as const, detail: 'boom error detail' })),
+      })
+      const w = await mountCard(p)
+      await clickSync(w)
+      await vi.waitFor(() => expect(w.text()).toContain('失败：boom error detail'))
+      expect(w.find('.err').exists()).toBe(true)
+    }
+    // failed 无 detail：通用失败文案
+    {
+      const p = makePlatform({
+        loadSources: vi.fn(async () => [SOURCE]),
+        runVersionedManualSync: vi.fn(async () => ({ ok: false, reason: 'failed' as const })),
+      })
+      const w = await mountCard(p)
+      await clickSync(w)
+      await vi.waitFor(() => expect(w.text()).toContain('同步失败'))
+    }
+  })
+
   it('Low 3：v2 入口凭据失效被 host authFailureThrows 抛错后，CloudCard 仍刷新自动状态行', async () => {
     const loadAutoStatus = vi.fn(async () => 's1: 失败（HTTP 401）')
     const p = makePlatform({

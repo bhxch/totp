@@ -732,7 +732,7 @@ describe('host runner v2 冲突镜像与解决器', () => {
     a.leaseState.busy = true // 本轮 manual 走 busy：若误按持久化 s2 前置 prune，s1 条目会被误清且不回填
     await expect(a.runner.runVersionedManual([
       { source: src('s1'), cred: WEBDAV_CRED },
-    ])).resolves.toEqual({ ok: false })
+    ])).resolves.toEqual({ ok: false, reason: 'busy' })
     expect(a.store.versionedConflicts.value.map((e) => e.sourceId)).toEqual(['s1'])
     expect(a.store.versionedConflictCount.value).toBe(1)
     expect(a.store.versionedConflicts.value[0]!.record.id).toBe(conflict.id)
