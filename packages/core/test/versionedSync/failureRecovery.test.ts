@@ -1078,6 +1078,35 @@ describe("mode:'pull' 模式与 pending 发布", () => {
     expect(await a.readState()).toEqual(stateBefore)
     expect(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)).toEqual(ownRefBefore)
     expect(findEntry(await a.readVault(), 'x1').note).toBe('local-commit')
+    // 非 pending 同键已存在但明文内容不同：同样拒绝覆盖（不删除/不改写，保留本地改动）
+    const env2 = await makeEnv()
+    const p = env2.addPeer('p')
+    await p.writeVault(mkVault([mkEntry('x1', { note: 'base' })]))
+    await sync(p)
+    await edit(p, (v) => { findEntry(v, 'x1').note = 'local-commit-mismatch'; v.updatedAt = 2001 })
+    const stateBefore2 = await p.readState()
+    const head = stateBefore2.headDoc!
+    const otherDoc = {
+      ...head,
+      id: 'fixed-local-rev',
+      parents: [head.id],
+      generation: head.generation + 1,
+      logicalTime: head.logicalTime + 1,
+      vault: { ...head.vault, entries: [{ ...head.vault.entries[0]!, note: 'different-content' }] },
+    }
+    const revPath2 = `${env2.root}/revisions/fixed-local-rev.rev`
+    const otherBytes = await encodeRevisionDoc(otherDoc, p.password, p.profile)
+    env2.server.seedObject(revPath2, otherBytes)
+    const ownRefBefore2 = env2.server.readObject(`${env2.root}/refs/${p.deviceId}.json`)!
+    const mark2 = env2.server.mark()
+    await expect(
+      p.sync({ newId: () => 'fixed-local-rev' }),
+    ).rejects.toThrow('已存在且内容不一致，拒绝覆盖')
+    expect(env2.server.since(mark2).some((e) => e.method === 'DELETE')).toBe(false)
+    expect(env2.server.readObject(revPath2)).toEqual(otherBytes)
+    expect(await p.readState()).toEqual(stateBefore2)
+    expect(env2.server.readObject(`${env2.root}/refs/${p.deviceId}.json`)).toEqual(ownRefBefore2)
+    expect(findEntry(await p.readVault(), 'x1').note).toBe('local-commit-mismatch')
   })
 
   it('pull pending 待发布期间本地再次修改：合并基准沿用 pending 头，父指针改指其已发布父链', async () => {

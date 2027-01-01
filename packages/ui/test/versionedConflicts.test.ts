@@ -459,7 +459,14 @@ interface Device {
   onConflicts: ReturnType<typeof vi.fn>
   onVersionedConflicts: ReturnType<typeof vi.fn>
   conflictCounts: number[]
-  leaseState: { busy: boolean; unavailable: boolean; acquireThrows: boolean; availabilityThrows: boolean }
+  leaseState: {
+    busy: boolean
+    unavailable: boolean
+    acquireThrows: boolean
+    availabilityThrows: boolean
+    leaseFactoryThrows: boolean
+    availableHandleWhenUnavailable: boolean
+  }
 }
 
 async function makeDevice(opts: {
@@ -485,11 +492,20 @@ async function makeDevice(opts: {
   const onVersionedConflicts = vi.fn()
   const recordStatus = vi.fn()
   const contentHash = opts.contentHash ?? new Map<string, string>()
-  const leaseState = { busy: false, unavailable: false, acquireThrows: false, availabilityThrows: false }
+  const leaseState = {
+    busy: false,
+    unavailable: false,
+    acquireThrows: false,
+    availabilityThrows: false,
+    leaseFactoryThrows: false,
+    availableHandleWhenUnavailable: false,
+  }
   const lease: SyncLease = {
     acquire: async () => {
       if (leaseState.acquireThrows) throw new Error('IPC acquire failed')
-      return leaseState.busy || leaseState.unavailable ? null : { release: async () => {} }
+      if (leaseState.busy) return null
+      if (leaseState.unavailable && !leaseState.availableHandleWhenUnavailable) return null
+      return { release: async () => {} }
     },
     isAvailable: () => {
       if (leaseState.availabilityThrows) throw new Error('IPC availability failed')
@@ -511,7 +527,10 @@ async function makeDevice(opts: {
     onConflicts,
     onVersionedConflicts,
     makeSyncStore: (_cred, sourceId) => opts.storeForSource?.[sourceId ?? 's1'] ?? opts.shared,
-    makeSyncLease: () => lease,
+    makeSyncLease: () => {
+      if (leaseState.leaseFactoryThrows) throw new Error('IPC lease factory failed')
+      return lease
+    },
   }
   const runner = createCloudSyncRunnerForStore(store, adapter, o)
   return { adapter, store, runner, onConflicts, onVersionedConflicts, conflictCounts, leaseState }
@@ -629,7 +648,7 @@ describe('host runner v2 冲突镜像与解决器', () => {
     expect(a.store.versionedConflictCount.value).toBe(0)
   })
 
-  it('瞬时租约 IPC/凭据空窗不清空冲突镜像：acquire 抛错 / isAvailable 抛错 / 凭据缓存空均跳过 prune', async () => {
+  it('瞬时租约 IPC/凭据空窗不清空冲突镜像：acquire 抛错 / isAvailable 抛错 / 凭据缓存空均跳过 prune', { timeout: 30_000 }, async () => {
     // acquire 抛错（租约 IPC 瞬时失败）：不当作失活，保留镜像
     {
       const { a } = await seedConflict()
@@ -654,9 +673,35 @@ describe('host runner v2 冲突镜像与解决器', () => {
       expect(a.store.versionedConflictCount.value).toBe(1)
       expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
     }
+    // 租约工厂抛错（IPC 瞬时失败）：同样不当作失活，保留镜像
+    {
+      const { a } = await seedConflict()
+      a.leaseState.leaseFactoryThrows = true
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    }
+    // isAvailable 抛错 + busy（acquire 返回 null 后可用性不可判定）：保留镜像
+    {
+      const { a } = await seedConflict()
+      a.leaseState.busy = true
+      a.leaseState.availabilityThrows = true
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    }
+    // 拿到句柄但 isAvailable=false（明确不可用，回退 legacy）：视为失活并回收镜像
+    {
+      const { a } = await seedConflict()
+      a.leaseState.unavailable = true
+      a.leaseState.availableHandleWhenUnavailable = true
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(0)
+      expect(a.store.versionedConflicts.value).toEqual([])
+    }
   })
 
-  it('解决器瞬时故障不丢弃账本条目：acquire/isAvailable 抛错、凭据暂缺报可重试错误，恢复后正常裁决', async () => {
+  it('解决器瞬时故障不丢弃账本条目：acquire/isAvailable/租约工厂抛错、凭据暂缺报可重试错误，恢复后正常裁决', async () => {
     const { a, conflict } = await seedConflict()
     a.leaseState.acquireThrows = true
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('同步租约暂时不可用，请稍后重试')
@@ -665,7 +710,16 @@ describe('host runner v2 冲突镜像与解决器', () => {
     a.leaseState.availabilityThrows = true
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('同步租约暂时不可用，请稍后重试')
     expect(a.store.versionedConflictCount.value).toBe(1)
+    // acquire 返回 null 且可用性抛错（不可判定）：同样可重试不丢条目
+    a.leaseState.busy = true
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('同步租约暂时不可用，请稍后重试')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    a.leaseState.busy = false
     a.leaseState.availabilityThrows = false
+    a.leaseState.leaseFactoryThrows = true
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('同步租约暂时不可用，请稍后重试')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    a.leaseState.leaseFactoryThrows = false
     const creds = a.store.credsCache.value
     a.store.credsCache.value = {}
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('云源凭据暂不可用，请稍后重试')
@@ -675,6 +729,24 @@ describe('host runner v2 冲突镜像与解决器', () => {
     await a.store.resolveVersionedConflictOp(conflict.id, conflict.winner)
     expect(a.store.versionedConflictCount.value).toBe(0)
     expect(a.store.versionedConflicts.value).toEqual([])
+  })
+
+  it('解决器明确不可用（isAvailable=false）按源失活报不存在并丢弃条目', { timeout: 20_000 }, async () => {
+    // acquire 返回 null 且 isAvailable=false（明确回退 legacy）
+    {
+      const { a, conflict } = await seedConflict()
+      a.leaseState.unavailable = true
+      await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('版本化冲突不存在')
+      expect(a.store.versionedConflictCount.value).toBe(0)
+    }
+    // 取得句柄但 isAvailable=false（静态降级租约）
+    {
+      const { a, conflict } = await seedConflict()
+      a.leaseState.unavailable = true
+      a.leaseState.availableHandleWhenUnavailable = true
+      await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('版本化冲突不存在')
+      expect(a.store.versionedConflictCount.value).toBe(0)
+    }
   })
 
   it('宿主镜像回收①：移除源 / 改 keep 回退 legacy 后旧源条目清除且计数归零', async () => {
