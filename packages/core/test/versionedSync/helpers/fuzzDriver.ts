@@ -7,7 +7,6 @@ import { canonicalJson } from '../../../src/cloud/canonical'
 import { validateVaultObject } from '../../../src/storage/vaultStore'
 import { resolveConflict } from '../../../src/sync/versioned/conflictResolution'
 import { canonicalMeta, stripVaultRev } from '../../../src/sync/versioned/stamps'
-import type { SyncMetaState } from '../../../src/sync/versioned/types'
 import {
   createSeededRandom,
   createSyncEnv,
@@ -87,11 +86,20 @@ export interface FuzzRecord {
   faults: FuzzFault[]
 }
 
+export interface FuzzFaultStat {
+  type: FuzzFault['type']
+  at: number
+  peer?: number
+  /** 该故障是否真实命中（服务器日志出现对应 faultId / hideRef 后产生对应客户端的 PROPFIND 列表） */
+  hit: boolean
+}
+
 export interface FuzzRunResult {
   final: { vault: string; meta: string; head: string | null; heads: Array<string | null> }
   ledger: IntentLedgerOp[]
   sentinels: string[]
   revisionCount: number
+  faultStats: FuzzFaultStat[]
 }
 
 function compareString(a: string, b: string): number {
@@ -151,7 +159,7 @@ export function generateFuzzRecord(seed: number, opts: { peerCount?: number; opC
   const syncSteps: number[] = []
   let opIndex = 0
 
-  const makeOp = (stage: number): FuzzOp => {
+  const makeOp = (): FuzzOp => {
     const id = `fz-${seedTag}-op-${opIndex++}`
     const peer = Math.floor(rng() * peerCount)
     const roll = rng()
@@ -226,7 +234,7 @@ export function generateFuzzRecord(seed: number, opts: { peerCount?: number; opC
 
   for (let stage = 0; stage < stageCount; stage++) {
     for (let k = 0; k < buckets[stage]!; k++) {
-      const op = makeOp(stage)
+      const op = makeOp()
       ops.push(op)
       plan.push({ kind: 'op', opId: op.id })
     }
@@ -268,7 +276,9 @@ export function generateFuzzRecord(seed: number, opts: { peerCount?: number; opC
   for (const at of chosenSteps.sort((a, b) => a - b)) {
     const step = plan[at] as Extract<FuzzPlanStep, { kind: 'sync' }>
     const targetPeer = step.peers[Math.floor(rng() * step.peers.length)]!
-    const type = pickOne(faultTypes, rng)
+    let type = pickOne(faultTypes, rng)
+    // deleteStatus 仅在会触发 GC DELETE 的小窗口步骤可命中；无小窗口时改用其他类型避免空转计划
+    if (type === 'deleteStatus' && step.historyWindow === undefined) type = 'listStatus'
     if (type === 'hideRef') {
       faults.push({ at, type, peer: targetPeer })
     } else if (type === 'delayList') {
@@ -290,6 +300,7 @@ interface ExecContext {
   env: SyncEnv
   peers: SyncPeer[]
   ledger: IntentLedgerOp[]
+  faultStats: FuzzFaultStat[]
 }
 
 function baseEntry(uuid: string, now: number, fields: Record<string, unknown> = {}): OtpEntry {
@@ -319,66 +330,89 @@ function entityRecord(vault: Vault, kind: 'entry' | 'tag', id: string): Record<s
   return vault.tags.find((t) => t.id === id) as unknown as Record<string, unknown> | undefined
 }
 
-/** 当前操作发生前，对端本地已“观察到”的先前账本操作（用于记录显式覆盖/删除因果）。 */
-function observedPriorOps(
+/** 先前账本操作在当前对端操作前被“观察到”的字段/元素粒度事实（用于字段级覆盖/删除因果）。 */
+interface ObservedPrior {
+  op: IntentLedgerOp
+  /** 先前 op.fields 中与 preVault 实体当前值相等的字段名（仅这些字段算被观察到） */
+  observedFields: string[]
+  /** 先前 op.addedTagIds 中已出现在 preVault 实体 tagIds 的元素 */
+  observedTagElements: string[]
+  /** preVault 中实体缺失且先前 op 是删除：观察到该删除（重建时可豁免整条先前删除 op） */
+  observedAbsent: boolean
+}
+
+function observePrior(
   preVault: Vault,
   prior: readonly IntentLedgerOp[],
   targetKind: 'entry' | 'tag',
   targetId: string,
-): IntentLedgerOp[] {
+): ObservedPrior[] {
   const entity = entityRecord(preVault, targetKind, targetId)
-  const out: IntentLedgerOp[] = []
+  const out: ObservedPrior[] = []
   for (const p of prior) {
     if (p.targetKind !== targetKind || p.targetId !== targetId) continue
     if (p.kind === 'resolve-conflict') continue
     if (p.kind === 'entry-delete' || p.kind === 'tag-delete') {
-      if (entity === undefined) out.push(p)
+      if (entity === undefined) out.push({ op: p, observedFields: [], observedTagElements: [], observedAbsent: true })
       continue
     }
     if (entity === undefined) continue
-    if (p.fields !== undefined && Object.keys(p.fields).length > 0) {
-      if (Object.entries(p.fields).every(([f, v]) => sameVal(entity[f], v))) {
-        out.push(p)
-        continue
+    const observedFields: string[] = []
+    if (p.fields !== undefined) {
+      for (const [f, v] of Object.entries(p.fields)) {
+        if (sameVal(entity[f], v)) observedFields.push(f)
       }
     }
+    let observedTagElements: string[] = []
     if (p.addedTagIds !== undefined && p.addedTagIds.length > 0) {
       const ids = Array.isArray(entity.tagIds) ? (entity.tagIds as string[]) : []
-      if (p.addedTagIds.every((el) => ids.includes(el))) {
-        out.push(p)
-        continue
-      }
+      observedTagElements = p.addedTagIds.filter((el) => ids.includes(el))
+    }
+    if (observedFields.length > 0 || observedTagElements.length > 0) {
+      out.push({ op: p, observedFields, observedTagElements, observedAbsent: false })
     }
   }
   return out
 }
 
-function computeSupersedes(
-  observed: readonly IntentLedgerOp[],
+/** 字段粒度覆盖 token：仅同字段被新操作写入且先前等值被观察到时豁免该字段；tagIds 按元素豁免。 */
+function computeWriteTokens(
+  observed: readonly ObservedPrior[],
   newFields: Record<string, unknown> | undefined,
   newTagIds: readonly string[] | undefined,
-  isDelete: boolean,
 ): string[] {
-  const out: string[] = []
-  for (const p of observed) {
-    if (isDelete) {
-      out.push(p.opId)
+  const tokens = new Set<string>()
+  for (const o of observed) {
+    if (o.observedAbsent) {
+      tokens.add(o.op.opId)
       continue
     }
-    if (p.kind === 'entry-delete' || p.kind === 'tag-delete') {
-      // 观察到删除后重新创建
-      out.push(p.opId)
-      continue
+    if (newFields !== undefined) {
+      for (const f of o.observedFields) {
+        if (Object.prototype.hasOwnProperty.call(newFields, f)) tokens.add(`${o.op.opId}#field:${f}`)
+      }
     }
-    if (p.fields !== undefined && newFields !== undefined) {
-      const keys = Object.keys(newFields)
-      if (keys.some((k) => Object.prototype.hasOwnProperty.call(p.fields!, k))) out.push(p.opId)
-    }
-    if (p.addedTagIds !== undefined && newTagIds !== undefined) {
-      if (p.addedTagIds.some((el) => !newTagIds.includes(el))) out.push(p.opId)
+    if (newTagIds !== undefined) {
+      for (const el of o.observedTagElements) {
+        if (!newTagIds.includes(el)) tokens.add(`${o.op.opId}#tagIds:${el}`)
+      }
     }
   }
-  return [...new Set(out)]
+  return [...tokens]
+}
+
+/** 删除 token：仅对删除者本地观察到等值的字段/元素逐个豁免（跨端删改对撞下未观察到的值仍须保留在 vault/RC）。 */
+function computeDeleteTokens(observed: readonly ObservedPrior[]): string[] {
+  const tokens = new Set<string>()
+  for (const o of observed) {
+    if (o.observedAbsent) {
+      tokens.add(o.op.opId)
+      continue
+    }
+    for (const f of o.observedFields) tokens.add(`${o.op.opId}#field:${f}`)
+    for (const el of o.observedTagElements) tokens.add(`${o.op.opId}#tagIds:${el}`)
+  }
+  return [...tokens]
 }
 
 function isTagOpKind(kind: FuzzOpKind): boolean {
@@ -420,7 +454,7 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
     const id = op.targetId
     const idx = vault.tags.findIndex((t) => t.id === id)
     const existing = idx >= 0 ? vault.tags[idx] : undefined
-    const observed = observedPriorOps(vault, ctx.ledger, 'tag', id)
+    const observed = observePrior(vault, ctx.ledger, 'tag', id)
     if (op.kind === 'delete-tag') {
       if (existing === undefined) return
       const headHas = state.headDoc !== null && state.headDoc.vault.tags.some((t) => t.id === id)
@@ -432,7 +466,7 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
         targetKind: 'tag',
         targetId: id,
         localCancel: !headHas,
-        supersedes: computeSupersedes(observed, undefined, undefined, true),
+        supersedes: computeDeleteTokens(observed),
       })
       return
     }
@@ -458,7 +492,7 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
       targetKind: 'tag',
       targetId: id,
       fields: { name },
-      supersedes: computeSupersedes(observed, { name }, undefined, false),
+      supersedes: computeWriteTokens(observed, { name }, undefined),
     })
     return
   }
@@ -467,7 +501,7 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
   const id = op.targetId
   const idx = vault.entries.findIndex((e) => e.uuid === id)
   const existing = idx >= 0 ? vault.entries[idx] : undefined
-  const observed = observedPriorOps(vault, ctx.ledger, 'entry', id)
+  const observed = observePrior(vault, ctx.ledger, 'entry', id)
 
   if (op.kind === 'delete-entry') {
     if (existing === undefined) return
@@ -480,7 +514,7 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
       targetKind: 'entry',
       targetId: id,
       localCancel: !headHas,
-      supersedes: computeSupersedes(observed, undefined, undefined, true),
+      supersedes: computeDeleteTokens(observed),
     })
     return
   }
@@ -506,16 +540,13 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
     entry.updatedAt = now
     vault.updatedAt = now
     await peer.writeVault(vault)
-    const baseFields = created
-      ? { issuer: 'base-issuer', label: id, secret: 'JBSWY3DPEHPK3PXP' }
-      : undefined
+    // 缺实体时仅合成必需默认字段（不记为用户改动）；账本只记实际 tagIds 增删（addedTagIds）
     push({
       kind: created ? 'entry-recreate' : 'entry-tagIds',
       targetKind: 'entry',
       targetId: id,
-      ...(baseFields !== undefined ? { fields: baseFields } : {}),
       ...(added.length > 0 ? { addedTagIds: added } : {}),
-      supersedes: computeSupersedes(observed, baseFields, created ? undefined : entry.tagIds, false),
+      supersedes: computeWriteTokens(observed, undefined, entry.tagIds),
     })
     return
   }
@@ -533,20 +564,17 @@ async function executeOp(ctx: ExecContext, op: FuzzOp): Promise<void> {
   }
   vault.updatedAt = now
   await peer.writeVault(vault)
-  const current = vault.entries.find((e) => e.uuid === id)!
-  const ledgerFields: Record<string, unknown> = created
-    ? { issuer: current.issuer, label: current.label, secret: current.secret, ...fieldsWritten }
-    : { ...fieldsWritten }
+  // 缺实体时 baseEntry 合成的必需默认字段不是用户改动意图：账本只记录 op.fields 实际写入的字段
   push({
     kind: created ? 'entry-recreate' : op.kind === 'edit-matchRules' ? 'entry-matchRules' : 'entry-fields',
     targetKind: 'entry',
     targetId: id,
-    fields: ledgerFields,
-    supersedes: computeSupersedes(observed, fieldsWritten, undefined, false),
+    fields: { ...fieldsWritten },
+    supersedes: computeWriteTokens(observed, fieldsWritten, undefined),
   })
 }
 
-function faultMatcherFor(record: FuzzRecord, step: Extract<FuzzPlanStep, { kind: 'sync' }>, fault: FuzzFault, root: string, peers: SyncPeer[]): { matcher: FaultMatcher; action: Parameters<SyncEnv['server']['control']['inject']>[0]['action']; crashPeer?: number } | 'hide' {
+function faultMatcherFor(fault: FuzzFault, root: string, peers: SyncPeer[]): { matcher: FaultMatcher; action: Parameters<SyncEnv['server']['control']['inject']>[0]['action']; crashPeer?: number } | 'hide' {
   const peer = fault.peer !== undefined ? peers[fault.peer]! : undefined
   const client = peer?.name
   const refPath = (p: SyncPeer): string => `${root}/refs/${p.deviceId}.json`
@@ -601,28 +629,31 @@ function faultMatcherFor(record: FuzzRecord, step: Extract<FuzzPlanStep, { kind:
         crashPeer: fault.peer,
       }
   }
-  void step
-  void record
 }
 
-async function runSyncStep(ctx: ExecContext, step: Extract<FuzzPlanStep, { kind: 'sync' }>, record: FuzzRecord, fault: FuzzFault | undefined, stepIndex: number): Promise<void> {
+async function runSyncStep(
+  ctx: ExecContext,
+  step: Extract<FuzzPlanStep, { kind: 'sync' }>,
+  fault: FuzzFault | undefined,
+  stepIndex: number,
+): Promise<void> {
   const root = ctx.env.root
   const handles: FaultRuleHandle[] = []
   const crashPeers = new Set<number>()
-  const hideFault = fault?.type === 'hideRef'
+  let injectedHandleId: number | null = null
+  let hidePeer: SyncPeer | null = null
   if (fault !== undefined) {
-    if (hideFault) {
-      const peer = ctx.peers[fault.peer ?? step.peers[0]!]!
-      ctx.env.server.control.hideFromList(`${root}/refs/${peer.deviceId}.json`, 1)
+    if (fault.type === 'hideRef') {
+      hidePeer = ctx.peers[fault.peer ?? step.peers[0]!]!
+      ctx.env.server.control.hideFromList(`${root}/refs/${hidePeer.deviceId}.json`, 1)
     } else {
-      const built = faultMatcherFor(record, step, fault, root, ctx.peers)
+      const built = faultMatcherFor(fault, root, ctx.peers)
       if (built !== 'hide') {
-        const matchTarget = built.matcher
-        const actionTarget = built.action
-        handles.push(ctx.env.server.control.inject({ match: matchTarget, action: actionTarget }))
+        const handle = ctx.env.server.control.inject({ match: built.matcher, action: built.action })
+        handles.push(handle)
+        injectedHandleId = handle.id
         if (built.crashPeer !== undefined) crashPeers.add(built.crashPeer)
       }
-      void stepIndex
     }
   }
   const overrides = step.historyWindow !== undefined ? { historyWindow: step.historyWindow } : {}
@@ -648,12 +679,23 @@ async function runSyncStep(ctx: ExecContext, step: Extract<FuzzPlanStep, { kind:
       }
     }
     if (failure !== undefined) {
-      const faultMatched = ctx.env.server.since(mark).some((e) => e.faultIds.length > 0)
-      if (!faultMatched && !hideFault) throw failure
+      // 仅当本步确有故障规则命中日志（faultIds）时才视为预期故障；hideRef 注入不产生 faultId，
+      // 任何异常都视为无关异常照常抛出，避免吞掉真实错误（M3）。
+      const faultMatched =
+        injectedHandleId !== null && ctx.env.server.since(mark).some((e) => e.faultIds.includes(injectedHandleId))
+      if (!faultMatched) throw failure
     }
   } finally {
+    if (fault !== undefined) {
+      const log = ctx.env.server.since(mark)
+      const hit =
+        hidePeer !== null
+          ? log.some((e) => e.method === 'PROPFIND' && e.client === hidePeer!.name)
+          : injectedHandleId !== null && log.some((e) => e.faultIds.includes(injectedHandleId))
+      ctx.faultStats.push({ type: fault.type, at: stepIndex, peer: fault.peer, hit })
+    }
     for (const h of handles) h.dispose()
-    if (hideFault) ctx.env.server.control.clearHidden()
+    if (hidePeer !== null) ctx.env.server.control.clearHidden()
     for (const idx of crashPeers) {
       try {
         await ctx.peers[idx]!.restart()
@@ -742,7 +784,7 @@ export async function runFuzzRecord(record: FuzzRecord): Promise<FuzzRunResult> 
       )
     }
     const sentinels = collectSentinels(record.ops)
-    const ctx: ExecContext = { env, peers, ledger: [] }
+    const ctx: ExecContext = { env, peers, ledger: [], faultStats: [] }
     const opsById = new Map(record.ops.map((o) => [o.id, o]))
     const faultsByAt = new Map<number, FuzzFault>()
     for (const f of record.faults) faultsByAt.set(f.at, f)
@@ -775,7 +817,7 @@ export async function runFuzzRecord(record: FuzzRecord): Promise<FuzzRunResult> 
         await executeOp(ctx, op)
       } else {
         const fault = faultsByAt.get(stepIndex)
-        await runSyncStep(ctx, step, record, fault, stepIndex)
+        await runSyncStep(ctx, step, fault, stepIndex)
         await assertLight(peers)
         if (!midSampled && sampleOrdinal >= 0 && syncOrdinal >= sampleOrdinal && (await isConverged(peers))) {
           await assertAllInvariants(midOptions())
@@ -819,6 +861,7 @@ export async function runFuzzRecord(record: FuzzRecord): Promise<FuzzRunResult> 
       ledger: ctx.ledger.slice(),
       sentinels,
       revisionCount,
+      faultStats: ctx.faultStats.slice(),
     }
   } finally {
     await env.close()
@@ -922,4 +965,3 @@ function clonePlan(plan: readonly FuzzPlanStep[]): FuzzPlanStep[] {
   return JSON.parse(JSON.stringify(plan)) as FuzzPlanStep[]
 }
 
-export type { SyncMetaState }

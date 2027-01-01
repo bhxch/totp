@@ -9,14 +9,32 @@ import {
   runFuzzSeed,
   shrinkFuzzRecord,
   withPlan,
+  type FuzzFault,
+  type FuzzFaultStat,
   type FuzzOp,
   type FuzzPlanStep,
   type FuzzRecord,
+  type FuzzRunResult,
 } from './helpers/fuzzDriver'
 
 const FULL_FUZZ = process.env.FULL_FUZZ === '1'
-const DEFAULT_SEEDS = Array.from({ length: 20 }, (_, i) => i + 1)
+// 默认集：基础 20 种子 + 评审 FULL_FUZZ=1 暴露的 4 个 INV-1 假阳性回归种子（26/39/58/82）
+const REGRESSION_SEEDS = [26, 39, 58, 82]
+const DEFAULT_SEEDS = [...Array.from({ length: 20 }, (_, i) => i + 1), ...REGRESSION_SEEDS]
 const SEEDS = FULL_FUZZ ? Array.from({ length: 100 }, (_, i) => i + 1) : DEFAULT_SEEDS
+const FAULT_TYPES: FuzzFault['type'][] = [
+  'putStatus',
+  'afterCommit',
+  'crash',
+  'listStatus',
+  'getStatus',
+  'deleteStatus',
+  'delayList',
+  'hideRef',
+]
+/** 随机种子（默认集）各步故障命中统计，供 M3 故障覆盖下限断言汇总。 */
+const seedFaultStats: FuzzFaultStat[] = []
+let seedRuns = 0
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -28,6 +46,8 @@ describe('Q-01..Q-04 固定种子随机化收敛与全局不变量（INV-1..INV-
       // 故障注入会由 WebDAV 适配器输出预期错误日志；静默以保持测试输出可读（断言仍通过抛错/不变量把关）
       vi.spyOn(console, 'error').mockImplementation(() => {})
       const { result } = await runFuzzSeed(seed)
+      seedFaultStats.push(...result.faultStats)
+      seedRuns += 1
       // 每颗种子必须至少执行过账本操作（否则随机计划退化为空转）
       expect(result.ledger.length).toBeGreaterThan(0)
       expect(result.final.heads.every((h) => h === result.final.head)).toBe(true)
@@ -140,5 +160,114 @@ describe('Q-06 同一操作集不同同步顺序：最终规范化结果与冲�
     expect(conflictsOf(r1.final.meta).length).toBeGreaterThan(0)
     expect(conflictsOf(r2.final.meta)).toEqual(conflictsOf(r1.final.meta))
     expect(conflictsOf(r3.final.meta)).toEqual(conflictsOf(r1.final.meta))
+  })
+})
+
+describe('M3 故障命中覆盖统计与下限断言', () => {
+  const revId = 'fz-e0'
+
+  function writeListGetFaultRecord(): FuzzRecord {
+    const ops: FuzzOp[] = [
+      {
+        id: 'fc-o0', peer: 0, kind: 'add-entry', targetId: revId,
+        fields: { issuer: 'SENT-fc-issuer', label: 'SENT-fc-label', secret: 'SENT-fc-secret', note: 'SENT-fc-note' },
+      },
+      { id: 'fc-o1', peer: 0, kind: 'edit-field', targetId: revId, fields: { note: 'SENT-fc-edit1' } },
+      { id: 'fc-o2', peer: 0, kind: 'edit-field', targetId: revId, fields: { note: 'SENT-fc-edit2' } },
+      { id: 'fc-o3', peer: 0, kind: 'edit-field', targetId: revId, fields: { note: 'SENT-fc-edit3' } },
+    ]
+    const plan: FuzzPlanStep[] = [
+      { kind: 'op', opId: 'fc-o0' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 1 upload root
+      { kind: 'sync', peers: [1], concurrent: false }, // 2 download
+      { kind: 'op', opId: 'fc-o1' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 4 putStatus revision
+      { kind: 'sync', peers: [0], concurrent: false }, // 5 afterCommit revision
+      { kind: 'sync', peers: [0], concurrent: false }, // 6 crash ref
+      { kind: 'sync', peers: [0], concurrent: false }, // 7 putStatus ref
+      { kind: 'sync', peers: [0], concurrent: false }, // 8 healthy upload
+      { kind: 'op', opId: 'fc-o2' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 10 afterCommit ref
+      { kind: 'sync', peers: [0], concurrent: false }, // 11 healthy complete
+      { kind: 'sync', peers: [1], concurrent: false }, // 12 listStatus
+      { kind: 'sync', peers: [1], concurrent: false }, // 13 delayList
+      { kind: 'sync', peers: [1], concurrent: false }, // 14 hideRef
+      { kind: 'op', opId: 'fc-o3' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 16 healthy upload
+      { kind: 'sync', peers: [1], concurrent: false }, // 17 getStatus
+      { kind: 'sync', peers: [1], concurrent: false }, // 18 healthy catch-up
+    ]
+    const faults: FuzzFault[] = [
+      { at: 4, type: 'putStatus', target: 'revision', status: 500, peer: 0 },
+      { at: 5, type: 'afterCommit', target: 'revision', status: 500, peer: 0 },
+      { at: 6, type: 'crash', target: 'ref', status: 500, peer: 0 },
+      { at: 7, type: 'putStatus', target: 'ref', status: 500, peer: 0 },
+      { at: 10, type: 'afterCommit', target: 'ref', status: 500, peer: 0 },
+      { at: 12, type: 'listStatus', status: 500, peer: 1 },
+      { at: 13, type: 'delayList', ms: 5, peer: 1 },
+      { at: 14, type: 'hideRef', peer: 1 },
+      { at: 17, type: 'getStatus', status: 500, peer: 1 },
+    ]
+    return { seed: 9101, peerCount: 2, ops, plan, faults }
+  }
+
+  function deleteFaultRecord(): FuzzRecord {
+    const ops: FuzzOp[] = [
+      {
+        id: 'fd-o0', peer: 0, kind: 'add-entry', targetId: revId,
+        fields: { issuer: 'SENT-fd-issuer', label: 'SENT-fd-label', secret: 'SENT-fd-secret', note: 'SENT-fd-note' },
+      },
+      { id: 'fd-o1', peer: 0, kind: 'edit-field', targetId: revId, fields: { note: 'SENT-fd-edit1' } },
+      { id: 'fd-o2', peer: 0, kind: 'edit-field', targetId: revId, fields: { note: 'SENT-fd-edit2' } },
+    ]
+    const plan: FuzzPlanStep[] = [
+      { kind: 'op', opId: 'fd-o0' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 1 root gen1
+      { kind: 'op', opId: 'fd-o1' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 3 gen2
+      { kind: 'op', opId: 'fd-o2' },
+      { kind: 'sync', peers: [0], concurrent: false }, // 5 gen3
+      { kind: 'sync', peers: [0], concurrent: false, historyWindow: 1 }, // 6 deleteStatus（GC DELETE 命中）
+      { kind: 'sync', peers: [0], concurrent: false, historyWindow: 1 }, // 7 清理完成
+    ]
+    const faults: FuzzFault[] = [{ at: 6, type: 'deleteStatus', status: 500, peer: 0 }]
+    return { seed: 9102, peerCount: 1, ops, plan, faults }
+  }
+
+  function aggregate(results: FuzzRunResult[]): Map<FuzzFault['type'], { planned: number; hit: number }> {
+    const map = new Map<FuzzFault['type'], { planned: number; hit: number }>()
+    for (const r of results) {
+      for (const st of r.faultStats) {
+        const cur = map.get(st.type) ?? { planned: 0, hit: 0 }
+        cur.planned += 1
+        if (st.hit) cur.hit += 1
+        map.set(st.type, cur)
+      }
+    }
+    return map
+  }
+
+  it('受控记录确保 8 类故障全部真实命中（含 5xx/afterCommit/crash/list/get/delete/delay/hideRef）', { timeout: 120_000 }, async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const results = [await runFuzzRecord(writeListGetFaultRecord()), await runFuzzRecord(deleteFaultRecord())]
+    const stats = aggregate(results)
+    for (const type of FAULT_TYPES) {
+      const entry = stats.get(type)
+      expect(entry, `故障类型 ${type} 未被执行/未命中`).toBeDefined()
+      expect(entry!.planned, `故障类型 ${type} 计划次数`).toBeGreaterThanOrEqual(1)
+      expect(entry!.hit, `故障类型 ${type} 真实命中次数`).toBe(entry!.planned)
+    }
+    // 随机种子集：统计故障命中率下限（避免计划大量空转）。仅当同一进程已运行种子用例时断言
+    // （-t 单独过滤本用例时不依赖模块态）；完整套件中默认集 ≥20 种子 / FULL_FUZZ=1 为 100 种子。
+    if (seedRuns > 0) {
+      if (!FULL_FUZZ) expect(seedRuns).toBeGreaterThanOrEqual(DEFAULT_SEEDS.length)
+      const randomStats = aggregate([{ faultStats: seedFaultStats } as FuzzRunResult])
+      let planned = 0
+      let hit = 0
+      for (const v of randomStats.values()) { planned += v.planned; hit += v.hit }
+      expect(planned, '随机种子应包含故障计划').toBeGreaterThan(0)
+      expect(hit, `随机故障命中率过低：${hit}/${planned}`).toBeGreaterThanOrEqual(Math.floor(planned * 0.5))
+    }
   })
 })

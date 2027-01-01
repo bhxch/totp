@@ -227,11 +227,11 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
       },
       async readState() {
         await ready
-        return loadVersionedSyncState(storage, peerSourceId)
+        return loadVersionedSyncState(storage, peerSourceId, peerOpts.stateSeal)
       },
       async writeState(state: VersionedSyncState) {
         await ready
-        await saveVersionedSyncState(storage, peerSourceId, state)
+        await saveVersionedSyncState(storage, peerSourceId, state, peerOpts.stateSeal)
       },
       async editState(fn) {
         const state = await peer.readState()
@@ -303,6 +303,10 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
   }
 }
 
+/** 原始本地 vault 编辑（不自动记账）。意图账本（INV-1）由需要防丢改动 oracle 的调用方提供：
+ *  fuzzDriver 在每次随机编辑时按字段粒度记录 `IntentLedgerOp`（helpers/invariants.ts）并传入
+ *  `assertAllInvariants({ ledger })`；专项测试可自行构造 IntentLedgerOp[]。L1 套件的稳定观察点
+ *  默认不带 ledger 调用（其他 INV-2..INV-12 仍全量校验）。 */
 export async function edit(
   peer: SyncPeer,
   fn: (vault: Vault) => Vault | void | Promise<Vault | void>,

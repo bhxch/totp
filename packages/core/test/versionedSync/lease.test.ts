@@ -22,7 +22,6 @@ import {
   sync,
   type FakeClock,
   type SyncEnv,
-  type SyncPeer,
 } from './helpers/syncFixture'
 import { assertAllInvariants } from './helpers/invariants'
 import { expectZeroWrite } from './helpers/webdavAssertions'

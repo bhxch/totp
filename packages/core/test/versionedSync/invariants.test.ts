@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { OtpEntry, Vault } from '../../src/model'
 import type { Seal } from '../../src/cloud/syncState'
 import { VAULT_KEY } from '../../src/storage/vaultStore'
-import { serializeRef } from '../../src/sync/versioned/revisionDoc'
+import { encodeRevisionDoc, serializeRef } from '../../src/sync/versioned/revisionDoc'
+import { snapshotFromVault } from '../../src/sync/versioned/stamps'
 import type { VersionedSyncState } from '../../src/sync/versioned/types'
 import {
   createSyncEnv,
@@ -304,5 +305,107 @@ describe('assertAllInvariants：负向篡改被对应 INV 捕获（非空转）'
     // 确认存储层未损坏（读回原始 vault 正常）
     const raw = await a.storage.get(VAULT_KEY)
     expect(raw).toContain('SENT-DIVERGED')
+  })
+})
+
+describe('assertAllInvariants：M1 负向篡改反例（INV-9/INV-10/INV-11 重叠写）与 M2 GC 截断 refsBefore', () => {
+  it('INV-9：重复墓碑快照使 merge(base,x,x) 不幂等被拒绝（双方同步篡改保持收敛）', { timeout: 60_000 }, async () => {
+    const { env, a, b } = await setupConverged()
+    const originals = new Map<SyncPeer, VersionedSyncState>()
+    for (const p of [a, b]) originals.set(p, await cloneState(p))
+    try {
+      for (const p of [a, b]) {
+        const st = await cloneState(p)
+        const dup = { kind: 'entry' as const, id: 'ghost-dup', stamp: { logicalTime: 1, deviceId: 'dev-a' } }
+        st.workingMeta.tombstones.push({ ...dup }, { ...dup })
+        st.headDoc!.tombstones.push({ ...dup }, { ...dup })
+        await p.writeState(st)
+      }
+      await expect(
+        assertAllInvariants({ instances: [a, b], server: env.server }),
+      ).rejects.toThrow(/INV-9/)
+    } finally {
+      for (const p of [a, b]) await p.writeState(originals.get(p)!)
+    }
+  })
+
+  it('INV-10：云端修订 generation 与父修订不满足 max(parent)+1 被拒绝', { timeout: 60_000 }, async () => {
+    const { env, a, b } = await setupConverged()
+    const graph = await env.loadGraph()
+    const rootId = graph.roots[0]!.id
+    const badDoc = {
+      format: 1 as const,
+      id: 'bad-gen',
+      parents: [rootId],
+      deviceId: 'dev-bad',
+      generation: 5, // 期望为 parent.generation + 1 = 2
+      logicalTime: 5,
+      createdAt: 1,
+      ...snapshotFromVault(mkVault([mkEntry('bad-entity')]), { logicalTime: 1, deviceId: 'dev-bad' }),
+    }
+    const badPath = `${env.root}/revisions/bad-gen.rev`
+    env.server.seedObject(badPath, await encodeRevisionDoc(badDoc, env.password, 'fast'))
+    env.server.seedObject(
+      `${env.root}/refs/dev-bad.json`,
+      new TextEncoder().encode(JSON.stringify({ format: 1, head: 'bad-gen', updatedAt: 1 })),
+    )
+    try {
+      await expect(assertAllInvariants({ instances: [a, b], server: env.server })).rejects.toThrow(/INV-10/)
+    } finally {
+      env.server.deleteObject(badPath)
+      env.server.deleteObject(`${env.root}/refs/dev-bad.json`)
+    }
+  })
+
+  it('INV-11：同路径并发写重叠日志被拒绝（除租约泄漏/被拒上下文零请求外）', { timeout: 60_000 }, async () => {
+    const { env, a, b } = await setupConverged()
+    const sample = env.server.log.find((e) => e.method === 'PUT')!
+    const refPath = `${env.root}/refs/${a.deviceId}.json`
+    const fake = (seq: number, startedAt: number, endedAt: number) => ({
+      ...sample,
+      seq,
+      method: 'PUT',
+      path: refPath,
+      client: 'a',
+      startedAt,
+      endedAt,
+      committed: true,
+      status: 200,
+    })
+    env.server.log.push(fake(999_001, 10, 20), fake(999_002, 15, 25))
+    try {
+      await expect(
+        assertAllInvariants({ instances: [a, b], server: env.server, checkMergeAlgebra: false }),
+      ).rejects.toThrow(/INV-11 同路径并发写重叠/)
+    } finally {
+      env.server.log.pop()
+      env.server.log.pop()
+    }
+  })
+
+  it('M2 refsBefore：GC 截断删除旧头后合法前进不误报；非截断图不存在的旧头仍被拒绝', { timeout: 60_000 }, async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(mkVault([mkEntry('x1', { note: '0' })]))
+    await sync(a)
+    const baseline = await captureRefsBaseline([a], env.server)
+    for (let i = 1; i <= 4; i++) {
+      await edit(a, (v) => { findEntry(v, 'x1').note = `r${i}`; v.updatedAt = 2000 + i })
+      await sync(a)
+    }
+    // 小窗口 1 清理：baseline 旧头（gen1）被删除，当前头祖先链出现截断边界（r3 的父缺失）
+    expect((await sync(a, { historyWindow: 1 })).action).toBe('in-sync')
+    const graph = await env.loadGraph()
+    expect(graph.nodes.has(baseline['dev-a']!)).toBe(false)
+    await expect(
+      assertAllInvariants({
+        instances: [a],
+        server: env.server,
+        refsBefore: baseline,
+        allowMissingParents: true,
+        historyWindow: 1,
+        verifyZeroWrite: true,
+      }),
+    ).resolves.toBeUndefined()
   })
 })

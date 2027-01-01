@@ -5,7 +5,7 @@ import type { OtpEntry, Tag, Vault } from '../../../src/model'
 import { canonicalJson } from '../../../src/cloud/canonical'
 import { validateVaultObject } from '../../../src/storage/vaultStore'
 import { docMeta } from '../../../src/sync/versioned/localCommit'
-import { docToSnapshot, mergeState } from '../../../src/sync/versioned/mergeState'
+import { mergeState } from '../../../src/sync/versioned/mergeState'
 import { validateRevisionDoc } from '../../../src/sync/versioned/revisionDoc'
 import { VERSIONED_SYNC_STATE_KEY } from '../../../src/sync/versioned/stateStore'
 import { MemorySyncLease } from '../../../src/sync/versioned/lease'
@@ -56,7 +56,10 @@ export interface IntentLedgerOp {
   fields?: Record<string, unknown>
   /** tagIds 集合操作显式新增的元素（不丢改动检查） */
   addedTagIds?: string[]
-  /** 本操作明确覆盖/删除的先前 opId（驱动按“用户已观察到该值”记录因果） */
+  /** 字段粒度显式覆盖/删除豁免 token（驱动按“用户已观察到等值字段/元素”记录因果）：
+   *  - `${opId}#field:${field}`：该先前 op 的该字段被后续写/删除显式覆盖或删除；
+   *  - `${opId}#tagIds:${element}`：该先前 op 新增的 tagIds 元素被显式移除/删除；
+   *  - `${opId}`：整条操作被豁免（仅用于观察到删除后又显式重建——先前删除 op 整体失效）。 */
   supersedes?: string[]
   conflictId?: string
   pick?: 0 | 1
@@ -184,10 +187,6 @@ function objectPrefixKeys(root: string): { refs: string; revisions: string } {
   return { refs: `${base}refs/`, revisions: `${base}revisions/` }
 }
 
-function conflictSideCompare(a: { value: unknown; stamp: { logicalTime: number; deviceId: string } }, b: { value: unknown; stamp: { logicalTime: number; deviceId: string } }): number {
-  return compareStamp(a.stamp, b.stamp) || compareString(canonicalJson(normVal(a.value)), canonicalJson(normVal(b.value)))
-}
-
 function conflictContentKey(c: ConflictRecord): string {
   return canonicalJson({
     id: c.id,
@@ -245,6 +244,24 @@ function rawString(vault: Vault): string {
 
 function headDocContentKey(doc: RevisionDoc): string {
   return `${canonicalJson(stripVaultRev(doc.vault))}\u0000${canonicalMeta(docMeta(doc))}`
+}
+
+/** 从 startId 沿父链遍历现有节点：若可达祖先链上存在缺失父节点（历史清理截断边界）返回 true。 */
+function hasTruncatedAncestry(startId: string, nodes: ReadonlyMap<string, RevisionDoc>): boolean {
+  if (!nodes.has(startId)) return false
+  const visited = new Set<string>()
+  const stack: string[] = [startId]
+  while (stack.length > 0) {
+    const id = stack.pop()!
+    if (visited.has(id)) continue
+    visited.add(id)
+    const doc = nodes.get(id)!
+    for (const parent of doc.parents) {
+      if (!nodes.has(parent)) return true
+      if (!visited.has(parent)) stack.push(parent)
+    }
+  }
+  return false
 }
 
 /** 把 refsBefore 归一化为 Map（支持 Map 或普通对象） */
@@ -541,9 +558,19 @@ export async function assertAllInvariants(opts: InvariantOptions): Promise<void>
     const forward = prevDoc !== undefined && curDoc !== undefined && graph.isAncestor(prev, cur.head)
     const equivalent =
       prevDoc !== undefined && curDoc !== undefined && headDocContentKey(prevDoc) === headDocContentKey(curDoc)
+    // GC 截断后旧头/中间祖先可能已被清理：旧头已被删（prevDoc 缺失）时，仅当当前头祖先链存在
+    // 清理截断边界（可达祖先链有缺失父）才视为合法前进；旧头仍在但中间父链截断时，不得回退到更老祖先。
+    let truncatedForward = false
+    if (!forward && !equivalent && curDoc !== undefined) {
+      if (prevDoc === undefined) {
+        truncatedForward = hasTruncatedAncestry(cur.head, nodes)
+      } else {
+        truncatedForward = hasTruncatedAncestry(cur.head, nodes) && !graph.isAncestor(cur.head, prev)
+      }
+    }
     expect(
-      forward || equivalent,
-      `INV-5 ref 回退/分支漂移：${deviceId} ${prev} -> ${cur.head}（既非后代也非内容等价）`,
+      forward || equivalent || truncatedForward,
+      `INV-5 ref 回退/分支漂移：${deviceId} ${prev} -> ${cur.head}（既非后代、非内容等价，也无合法截断边界）`,
     ).toBe(true)
   }
   // 本端 ref 头对齐 localHead（apply 稳定态）
@@ -684,10 +711,10 @@ export async function assertAllInvariants(opts: InvariantOptions): Promise<void>
           `INV-8 冲突 ${c.id} 等戳 sides 未按 canonicalJson(value) 升序`,
         ).toBe(true)
       }
-      const expectedId = makeConflictIdSync(c.kind, c.targetId, c.field, [s0.stamp, s1.stamp], [s0.value, s1.value])
+      const expectedId = makeConflictIdSync(c.kind, c.targetId, c.field, [s0.stamp, s1.stamp])
       expect(c.id, `INV-8 冲突 id 与确定性身份不符：${c.id}`).toBe(expectedId)
       // 参数交换对称
-      const swappedId = makeConflictIdSync(c.kind, c.targetId, c.field, [s1.stamp, s0.stamp], [s1.value, s0.value])
+      const swappedId = makeConflictIdSync(c.kind, c.targetId, c.field, [s1.stamp, s0.stamp])
       expect(swappedId, `INV-8 冲突 ${c.id} id 对参数交换不对称`).toBe(c.id)
       expect(c.winner === 0 || c.winner === 1, `INV-8 冲突 ${c.id} winner 非法`).toBe(true)
       if (c.field !== 'present') {
@@ -791,15 +818,20 @@ export async function assertAllInvariants(opts: InvariantOptions): Promise<void>
       ).toBe(false)
     }
 
-    const supersededByOp = (op: IntentLedgerOp, index: number, field: string): boolean => {
+    /** 字段粒度豁免：仅同端后续写同字段/删除目标，或他端观察到等值字段后显式覆盖/删除才豁免该字段。 */
+    const supersededField = (op: IntentLedgerOp, index: number, field: string): boolean => {
       for (let j = index + 1; j < ledger.length; j++) {
         const later = ledger[j]!
-        if (later.supersedes?.includes(op.opId)) return true
+        const tokens = later.supersedes
+        if (tokens !== undefined) {
+          if (tokens.includes(`${op.opId}#field:${field}`)) return true
+          if (tokens.includes(op.opId)) return true
+        }
         if (later.peer !== op.peer) continue
         if (later.targetKind !== op.targetKind || later.targetId !== op.targetId) continue
         if (later.kind === 'entry-delete' || later.kind === 'tag-delete') return true
         if (later.kind === 'entry-tagIds' && field === 'tagIds') return true
-        // 同端后续显式写入同一字段（含 recreate/tag-create/rename 的字段）覆盖先前值
+        // 同端后续显式写入同一字段（含 recreate/tag-create/rename 的字段）覆盖先前该字段值
         if (later.fields !== undefined && Object.prototype.hasOwnProperty.call(later.fields, field)) {
           return true
         }
@@ -841,7 +873,20 @@ export async function assertAllInvariants(opts: InvariantOptions): Promise<void>
           return true
         }
       }
-      return supersededByOp(op, index, 'tagIds')
+      for (let j = index + 1; j < ledger.length; j++) {
+        const later = ledger[j]!
+        const tokens = later.supersedes
+        if (tokens !== undefined) {
+          if (tokens.includes(`${op.opId}#tagIds:${el}`)) return true
+          if (tokens.includes(op.opId)) return true
+        }
+        if (later.peer !== op.peer) continue
+        if (later.targetKind !== op.targetKind || later.targetId !== op.targetId) continue
+        if (later.kind === 'entry-delete' || later.kind === 'tag-delete') return true
+        if (later.kind === 'entry-tagIds') return true
+        if (later.fields !== undefined && Object.prototype.hasOwnProperty.call(later.fields, 'tagIds')) return true
+      }
+      return false
     }
 
     const laterExplicitRecreate = (op: IntentLedgerOp, index: number): boolean =>
@@ -890,7 +935,7 @@ export async function assertAllInvariants(opts: InvariantOptions): Promise<void>
       const fields = op.fields ?? {}
       for (const [field, value] of Object.entries(fields)) {
         if (fieldValueSatisfied(op, field, value)) continue
-        if (supersededByOp(op, index, field)) continue
+        if (supersededField(op, index, field)) continue
         failInvariant(
           `INV-1 丢失改动：${op.peer} ${op.kind} ${op.targetKind}/${op.targetId}.${field} 值 ${JSON.stringify(value)} 未出现在最终 vault 或冲突记录中`,
         )
