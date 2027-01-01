@@ -2,12 +2,14 @@
 // Task 8：故障恢复 F-01..F-16、pull 模式与 pending 发布。
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OtpEntry, Tag, Vault } from '../../src/model'
-import type { SyncStore, VersionedSyncState } from '../../src/sync/versioned/types'
+import type { RevisionDoc, SyncStore, VersionedSyncState } from '../../src/sync/versioned/types'
 import { VERSIONED_SYNC_STATE_KEY, saveVersionedSyncState } from '../../src/sync/versioned/stateStore'
 import { VAULT_KEY } from '../../src/storage/vaultStore'
 import { createBackupEnvelope } from '../../src/backup/envelope'
 import { encodeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
-import { snapshotFromVault } from '../../src/sync/versioned/stamps'
+import { canonicalJson } from '../../src/cloud/canonical'
+import { docMeta } from '../../src/sync/versioned/localCommit'
+import { canonicalMeta, snapshotFromVault, stripVaultRev } from '../../src/sync/versioned/stamps'
 import {
   createSyncEnv,
   edit,
@@ -109,6 +111,51 @@ function assertNoRefToMissing(env: SyncEnv): void {
     if (ref === null) continue
     expect(env.server.readObject(`${env.root}/revisions/${ref.head}.rev`), `${key} -> ${ref.head}`).not.toBeNull()
   }
+}
+
+function revisionContentKey(doc: RevisionDoc): string {
+  return `${canonicalJson(stripVaultRev(doc.vault))}\u0000${canonicalMeta(docMeta(doc))}`
+}
+
+/**
+ * J-04/J-05 恢复后共用的收口断言：
+ * - localHead 与已应用 vault、已发布本端 ref 一致（稳定态无 pending）；
+ * - 从当前 ref 头可达的修订内容唯一（无重复内容分支增长；崩溃遗留孤儿修订允许存在）；
+ * - 全量全局不变量 + 稳态再同步零写、零修订数增长（允许孤儿，不再造重复分支）。
+ */
+async function assertRecoveredStable(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+): Promise<void> {
+  for (const peer of peers) {
+    const state = await peer.readState()
+    expect(state.localHead, `${peer.name} 恢复后 localHead 应非空`).not.toBeNull()
+    expect(state.headDoc, `${peer.name} 恢复后 headDoc 应非空`).not.toBeNull()
+    expect(state.headDoc!.id, `${peer.name} localHead 与 headDoc 不一致`).toBe(state.localHead)
+    expect(state.pendingPublish, `${peer.name} 稳定态不应残留 pendingPublish`).toBe(false)
+    expect(
+      canonicalJson(stripVaultRev(await peer.readVault())),
+      `${peer.name} 已应用 vault 与 localHead 快照不一致`,
+    ).toBe(canonicalJson(stripVaultRev(state.headDoc!.vault)))
+    const refBytes = env.server.readObject(`${env.root}/refs/${peer.deviceId}.json`)
+    expect(refBytes, `${peer.name} 本端 ref 缺失`).not.toBeNull()
+    expect(parseRef(refBytes!)?.head, `${peer.name} 本端 ref 头未对齐 localHead`).toBe(state.localHead)
+  }
+  const graphBefore = await env.loadGraph()
+  const byContent = new Map<string, string[]>()
+  for (const id of graphBefore.reachableFromRefs()) {
+    const key = revisionContentKey(graphBefore.nodes.get(id)!)
+    const ids = byContent.get(key) ?? []
+    ids.push(id)
+    byContent.set(key, ids)
+  }
+  for (const ids of byContent.values()) {
+    expect(ids, `可达修订出现重复内容分支：${ids.join(', ')}`).toHaveLength(1)
+  }
+  const nodeCountBefore = graphBefore.nodes.size
+  await inv(env, peers, { verifyZeroWrite: true })
+  const graphAfter = await env.loadGraph()
+  expect(graphAfter.nodes.size, '稳态再同步出现重复内容分支/修订增长').toBe(nodeCountBefore)
 }
 
 describe('F-01..F-05 发布阶段失败与重试', () => {
@@ -1157,6 +1204,7 @@ describe('J-04 本地同步状态损坏/换 DEK：保守恢复不丢本地改动
     // 重新收敛后状态恢复有效且 ref 完整
     expect((await a.readState()).localHead).not.toBeNull()
     assertNoRefToMissing(env)
+    await assertRecoveredStable(env, [a, b])
   })
 
   it('密封状态换 DEK/unseal 失败 → 回落空状态；本地 vault 不丢、不把本地误判干净覆盖云端，重同步收敛', { timeout: 30_000 }, async () => {
@@ -1188,6 +1236,7 @@ describe('J-04 本地同步状态损坏/换 DEK：保守恢复不丢本地改动
     expect(va.entries.some((e) => e.uuid === 'x1')).toBe(true)
     expect((await a.readState()).localHead).not.toBeNull()
     assertNoRefToMissing(env)
+    await assertRecoveredStable(env, [a])
   })
 })
 
@@ -1211,6 +1260,7 @@ describe('J-05 四个崩溃点冻结重启：本地改动不丢、无 ref→miss
       expect(await converged([a, b])).toBe(true)
       expect(findEntry(await a.readVault(), 'x1').note).toBe('j5-p1')
       assertNoRefToMissing(env)
+      await assertRecoveredStable(env, [a, b])
     }
 
     // (2) 修订 PUT 成功后、ref PUT 前崩溃（ref PUT 500 未提交）+ restart
@@ -1232,6 +1282,7 @@ describe('J-05 四个崩溃点冻结重启：本地改动不丢、无 ref→miss
       expect(await converged([a, b])).toBe(true)
       expect(findEntry(await a.readVault(), 'x1').note).toBe('j5-p2')
       assertNoRefToMissing(env)
+      await assertRecoveredStable(env, [a, b])
     }
 
     // (3) 合并结果应用前崩溃（applyVaultJson 抛错）+ restart
@@ -1263,6 +1314,7 @@ describe('J-05 四个崩溃点冻结重启：本地改动不丢、无 ref→miss
       expect(findEntry(va, 'x1').note).toBe('j5-p3-local')
       expect(findEntry(va, 'y1').note).toBe('j5-p3-remote')
       assertNoRefToMissing(env)
+      await assertRecoveredStable(env, [a, b])
     }
 
     // (4) 合并结果已应用、状态保存前崩溃（第二次 saveState 抛错）+ restart
@@ -1293,6 +1345,7 @@ describe('J-05 四个崩溃点冻结重启：本地改动不丢、无 ref→miss
       expect(findEntry(va, 'x1').note).toBe('j5-p4-local')
       expect(findEntry(va, 'y1').note).toBe('j5-p4-remote')
       assertNoRefToMissing(env)
+      await assertRecoveredStable(env, [a, b])
     }
   })
 })

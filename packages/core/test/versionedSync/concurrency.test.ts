@@ -455,8 +455,19 @@ describe('E-07 清理与并发读取竞态：B 读取旧修订期间 A 小窗口
     expect(findEntry(v, 'y1').note).toBe('B-edit')
     expect(findEntry(v, 'x1').note).toBe('a4')
     const meta = (await a.readState()).workingMeta
-    // 降级合并产生的冲突（如有）必须保留可追溯的双方值（a4 与 B 侧原值均可查）
-    expect(canonicalJson(meta).includes('a4') || findEntry(v, 'x1').note === 'a4').toBe(true)
+    // 缺失父走降级合并（base=null）：同 id 不同字段值必须留下可追溯的冲突记录，
+    // 胜者按 stamp 全序选择，败者（B 侧原值 x0 / y0）不得被静默覆盖
+    const xConflict = meta.conflicts.find((c) => c.kind === 'entry' && c.targetId === 'x1' && c.field === 'note')
+    expect(xConflict, '降级合并应产生 x1.note 冲突').toBeDefined()
+    expect(xConflict!.base, '降级合并冲突 base 应为 null').toBeNull()
+    expect(xConflict!.sides.map((side) => side.value)).toEqual(['x0', 'a4'])
+    expect(xConflict!.sides[xConflict!.winner]!.value).toBe('a4')
+    const yConflict = meta.conflicts.find((c) => c.kind === 'entry' && c.targetId === 'y1' && c.field === 'note')
+    expect(yConflict, '降级合并应产生 y1.note 冲突').toBeDefined()
+    expect(yConflict!.base, '降级合并冲突 base 应为 null').toBeNull()
+    expect(yConflict!.sides.map((side) => side.value)).toEqual(['y0', 'B-edit'])
+    expect(yConflict!.sides[yConflict!.winner]!.value).toBe('B-edit')
+    for (const c of meta.conflicts) expect(c.base, `冲突 ${c.targetId}.${c.field} base 应为 null`).toBeNull()
     expect(env.server.violations).toEqual([])
     unprotect()
     await assertAllInvariants({
