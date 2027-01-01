@@ -789,6 +789,36 @@ describe('buildLocalDoc：以 headDoc 为父的增量提交（B-03 / B-06 / I-02
     expect(doc1.stamps.entries['e1']!.fields).not.toBe(frozen.head.stamps.entries['e1']!.fields)
   })
 
+  it('workingMeta 条目 stamp 记录缺 fields 字段时安全跳过（不抛错，沿用父戳）', () => {
+    const headBase = seedHead()
+    const head = headBase
+    const working = clone(head.vault)
+    working.entries.find((e) => e.uuid === 'e1')!.note = 'changed-without-fields'
+    const workingMeta: SyncMetaState = {
+      ...docMeta(head),
+      stamps: {
+        entries: {
+          ...docMeta(head).stamps.entries,
+          // 运行时稀疏/旧形态：条目 stamp 记录只有 present，缺 fields（旧代码此处会抛 TypeError）
+          e1: { present: st(1, 'dev-a') } as unknown as SyncMetaState['stamps']['entries'][string],
+        },
+        tags: docMeta(head).stamps.tags,
+      },
+    }
+    const doc = buildLocalDoc({
+      id: 'r2',
+      createdAt: 2,
+      deviceId: 'dev-a',
+      headDoc: head,
+      workingMeta,
+      vault: working,
+    })
+    const commit = st(2, 'dev-a')
+    expect(doc.stamps.entries['e1']!.fields.note).toEqual(commit)
+    expect(doc.stamps.entries['e1']!.fields.label).toEqual(st(1, 'dev-a'))
+    expect(doc.stamps.entries['e1']!.present).toEqual(st(1, 'dev-a'))
+  })
+
   it('稀疏运行时 headDoc/workingMeta 缺省字段按默认空值处理', () => {
     const sparseHead = {
       format: 1,

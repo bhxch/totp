@@ -356,7 +356,7 @@ export function buildLocalDoc(opts: {
           fields[f] = cloneStamp(commitStamp)
           continue
         }
-        const workingStamp = workingRec?.fields[f]
+        const workingStamp = workingRec?.fields?.[f]
         if (workingStamp !== undefined) fields[f] = maxStamp(fields[f], workingStamp)!
       }
       entryStamps[eid] = {

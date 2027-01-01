@@ -259,7 +259,8 @@ export function serializeRef(head: string, updatedAt: number): Uint8Array {
   return UTF8_ENCODER.encode(JSON.stringify({ format: 1, head, updatedAt }))
 }
 
-/** 解析 `refs/<deviceId>.json`；任何畸形输入返回 null，绝不抛错，忽略额外字段（限长拒绝超大对象） */
+/** 解析 `refs/<deviceId>.json`；任何畸形输入返回 null，绝不抛错，忽略额外字段（限长拒绝超大对象）；
+ *  updatedAt 须为非负整数（毫秒时间戳，拒绝小数/负数/非有限/-0 归一 0） */
 export function parseRef(bytes: Uint8Array): RefDoc | null {
   if (!(bytes instanceof Uint8Array) || bytes.length > 4096) return null
   try {
@@ -269,8 +270,9 @@ export function parseRef(bytes: Uint8Array): RefDoc | null {
     const head = parsed.head
     if (!isSafeId(head)) return null
     const updatedAt = parsed.updatedAt
-    if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < 0) return null
-    return { format: 1, head, updatedAt }
+    if (typeof updatedAt !== 'number' || !Number.isInteger(updatedAt) || updatedAt < 0) return null
+    // updatedAt 为毫秒时间戳（非负整数）；-0 归一为 0，保证解析结果确定且可规范序列化
+    return { format: 1, head, updatedAt: updatedAt === 0 ? 0 : updatedAt }
   } catch {
     return null
   }

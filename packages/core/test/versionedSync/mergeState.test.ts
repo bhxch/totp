@@ -557,6 +557,8 @@ describe('A-03 同字段冲突胜者与对称性', () => {
     const c = conflictOf(r, 'note')
     expect(c.sides.map((x) => x.value)).toEqual(['AAA', 'BBB'])
     expect(c.winner).toBe(1)
+    expect(c.id).toBe(makeConflictIdSync('entry', 'e1', 'note', [same, same], ['AAA', 'BBB']))
+    expect(c.id).toBe(makeConflictIdSync('entry', 'e1', 'note', [same, same], ['BBB', 'AAA']))
     expect(findEntry(r.snapshot)!.note).toBe('BBB')
     expectSnapshotsEquivalent(r.snapshot, mergeState(base, b, a).snapshot)
   })

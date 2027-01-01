@@ -49,4 +49,18 @@ describe('makeConflictId', () => {
     const b = await makeConflictId('entry', 'e1', 'note', [{ ...s1 }, { ...s1 }])
     expect(a).toBe(b)
   })
+
+  it('等戳不同值时按 canonicalJson(value) 决胜且参数交换得到同一 id（与 mergeState 同口径）', async () => {
+    const s: Stamp = { logicalTime: 5, deviceId: 'same' }
+    const ab = await makeConflictId('entry', 'e1', 'note', [s, s], ['AAA', 'BBB'])
+    const ba = await makeConflictId('entry', 'e1', 'note', [s, s], ['BBB', 'AAA'])
+    expect(ab).toBe(ba)
+    expect(ab).toBe(await sha256Hex(canonicalJson({ kind: 'entry', targetId: 'e1', field: 'note', sides: [s, s] })))
+    // 值不同不影响 stamp-only 哈希口径；缺省 sideValues 与显式相同值结果一致
+    expect(await makeConflictId('entry', 'e1', 'note', [s, s])).toBe(ab)
+    const other: Stamp = { logicalTime: 5, deviceId: 'other' }
+    expect(await makeConflictId('entry', 'e1', 'note', [other, s], ['BBB', 'AAA'])).toBe(
+      await makeConflictId('entry', 'e1', 'note', [s, other], ['AAA', 'BBB']),
+    )
+  })
 })

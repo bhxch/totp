@@ -421,7 +421,7 @@ describe('parseRef / serializeRef', () => {
     expect(parseRef(bytes)).toEqual({ format: 1, head: 'r1', updatedAt: 123 })
   })
 
-  it('parseRef 忽略额外字段，updatedAt 须为非负有限数', () => {
+  it('parseRef 忽略额外字段，updatedAt 须为非负整数（拒绝小数/负数/非有限；-0 归一 0）', () => {
     expect(
       parseRef(bytesOf(JSON.stringify({ format: 1, head: 'r1', updatedAt: 9, extra: 'x' }))),
     ).toEqual({ format: 1, head: 'r1', updatedAt: 9 })
@@ -430,10 +430,22 @@ describe('parseRef / serializeRef', () => {
       head: 'r1',
       updatedAt: 0,
     })
+    // 毫秒时间戳允许大整数与安全整数边界
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":1700000000000}'))).toEqual({
+      format: 1,
+      head: 'r1',
+      updatedAt: 1700000000000,
+    })
+    // -0 是数学整数：归一为 +0，保证规范序列化与确定性
+    const negZero = parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":-0}'))!
+    expect(negZero).toEqual({ format: 1, head: 'r1', updatedAt: 0 })
+    expect(Object.is(negZero.updatedAt, 0)).toBe(true)
     expect(parseRef(bytesOf(JSON.stringify({ format: 1, head: 'r1' })))).toBeNull()
     expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":"bad"}'))).toBeNull()
     expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":1e999}'))).toBeNull()
     expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":-1}'))).toBeNull()
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":1.5}'))).toBeNull()
+    expect(parseRef(bytesOf('{"format":1,"head":"r1","updatedAt":-0.5}'))).toBeNull()
   })
 
   it('parseRef 对畸形字节/非对象/错格式/非法 head 返回 null 且不抛错', () => {
