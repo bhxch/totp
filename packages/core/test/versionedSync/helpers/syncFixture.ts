@@ -11,6 +11,7 @@ import type { WebdavCred } from '../../../src/cloud/backend'
 import { resolveSyncRoot } from '../../../src/cloud/syncStore'
 import { createWebdavSyncStore } from '../../../src/cloud/syncStores/webdavSyncStore'
 import { canonicalJson } from '../../../src/cloud/canonical'
+import type { Seal } from '../../../src/cloud/syncState'
 import type { KdfProfile } from '../../../src/crypto/kdfProfile'
 import { runVersionedSync, type VersionedSyncResult, type VersionedSyncSourceOpts } from '../../../src/sync/versioned/engine'
 import { MemorySyncLease } from '../../../src/sync/versioned/lease'
@@ -80,6 +81,8 @@ export interface SyncPeerOptions {
   /** applyVaultJson 落盘前的可选变换（模拟宿主写路径规范化/推进 rev 等）。 */
   vaultTransform?: (json: string) => string
   storage?: StorageAdapter
+  /** 可选版本化状态 Seal（启用后版本化状态按源密封落盘，J-03/N-01）；缺省明文落盘。 */
+  stateSeal?: Seal
 }
 
 export type SyncCallOverrides = Partial<VersionedSyncSourceOpts>
@@ -248,8 +251,8 @@ export async function createSyncEnv(opts: SyncEnvOptions = {}): Promise<SyncEnv>
           now: peerOpts.now ?? (() => peer.clock.now()),
           newId: peer.newId,
           mode: 'apply',
-          loadState: () => loadVersionedSyncState(storage, sid),
-          saveState: (s) => saveVersionedSyncState(storage, sid, s),
+          loadState: () => loadVersionedSyncState(storage, sid, peerOpts.stateSeal),
+          saveState: (s) => saveVersionedSyncState(storage, sid, s, peerOpts.stateSeal),
           loadVaultJson: async () => {
             const raw = await storage.get(VAULT_KEY)
             return raw ?? JSON.stringify(createVault())
