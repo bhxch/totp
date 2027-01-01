@@ -501,16 +501,26 @@ describe('G-08 孤儿修订不被当作远端头；窗口外可清、窗口内�
     const v = await p.readVault()
     expect(v.entries.map((e) => e.uuid)).toEqual(['base'])
     expect(v.entries.some((e) => e.uuid === 'orphan-old' || e.uuid === 'orphan-win')).toBe(false)
-    // GC（headGen=5, window=2 → 保护阈值 3）：gen1 旧孤儿删除，坏孤儿删除，gen4 窗口内孤儿保留
+    // GC（headGen=5, window=2 → 保护阈值 3）：gen1 旧孤儿删除，gen4 窗口内孤儿保留；
+    // 损坏孤儿首次 GC 只登记不删（避免误删其他设备在途半成品），下一轮确认仍不可解才删除
     expect(env.server.readObject(`${env.root}/revisions/g08-orphan-old.rev`)).toBeNull()
-    expect(env.server.readObject(`${env.root}/revisions/g08-bad.rev`)).toBeNull()
+    expect(env.server.readObject(`${env.root}/revisions/g08-bad.rev`)).not.toBeNull()
+    expect(r1.state.gcUndecodableSeen).toEqual(['g08-bad'])
     expect(env.server.readObject(`${env.root}/revisions/g08-orphan-win.rev`)).not.toBeNull()
     expect(env.server.readObject(`${env.root}/revisions/g08-r5.rev`)).not.toBeNull()
-    // 再次同步：窗口内孤儿命中共缓存，不再 GET，零写
+    // 再次同步：窗口内孤儿命中缓存不再 GET；坏孤儿经二次确认删除，登记清空
     const mark = env.server.mark()
     expect(notBusy(await p.sync({ historyWindow: 2 })).action).toBe('in-sync')
     expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('g08-orphan-win'))).toBe(false)
-    expectZeroWrite(env.server, mark)
+    expect(env.server.readObject(`${env.root}/revisions/g08-bad.rev`)).toBeNull()
+    expect(env.server.since(mark).filter((e) => e.method === 'DELETE').map((e) => e.path)).toEqual([
+      `${env.root}/revisions/g08-bad.rev`,
+    ])
+    expect((await p.readState()).gcUndecodableSeen).toEqual([])
+    // 第三次同步稳态零写
+    const markZero = env.server.mark()
+    expect(notBusy(await p.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expectZeroWrite(env.server, markZero)
     expect(env.server.readObject(`${env.root}/revisions/g08-orphan-win.rev`)).not.toBeNull()
   })
 })

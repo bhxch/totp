@@ -105,7 +105,12 @@ function unresolvedConflicts(meta: SyncMetaState): ConflictRecord[] {
 
 function makeState(
   doc: RevisionDoc,
-  opts: { pendingPublish: boolean; legacyImportedHash: string | null; headApplied?: boolean },
+  opts: {
+    pendingPublish: boolean
+    legacyImportedHash: string | null
+    headApplied?: boolean
+    gcUndecodableSeen?: string[]
+  },
 ): VersionedSyncState {
   return {
     format: 1,
@@ -115,6 +120,7 @@ function makeState(
     legacyImportedHash: opts.legacyImportedHash,
     pendingPublish: opts.pendingPublish,
     headApplied: opts.headApplied ?? true,
+    gcUndecodableSeen: opts.gcUndecodableSeen ?? [],
   }
 }
 
@@ -588,6 +594,7 @@ async function runVersionedSyncLocked(
     const nextState = makeState(doc, {
       pendingPublish: false,
       legacyImportedHash: legacyHashSafeAtNextSave ?? state.legacyImportedHash,
+      gcUndecodableSeen: state.gcUndecodableSeen,
     })
     await opts.saveState(nextState)
     state = nextState
@@ -614,10 +621,10 @@ async function runVersionedSyncLocked(
 
   const gcAndReturn = async (
     nextState: VersionedSyncState,
-    result: VersionedSyncResult,
+    result: Exclude<VersionedSyncResult, { action: 'busy' }>,
   ): Promise<VersionedSyncResult> => {
     if (mode === 'apply') {
-      await runGcSafe(
+      const finalState = await runGcSafe(
         opts,
         nextState,
         historyWindow,
@@ -628,6 +635,7 @@ async function runVersionedSyncLocked(
         otherRefHeadIds,
         gcProtectedHeads,
       )
+      if (finalState !== nextState) return { ...result, state: finalState }
     }
     return result
   }
@@ -643,6 +651,7 @@ async function runVersionedSyncLocked(
         pendingPublish: true,
         legacyImportedHash: effectiveLegacyHash(),
         headApplied: false,
+        gcUndecodableSeen: state.gcUndecodableSeen,
       })
       await opts.saveState(pendingState)
       if (vaultChanged) await opts.applyVaultJson(JSON.stringify(pendingLocalDoc.vault))
@@ -713,6 +722,7 @@ async function runVersionedSyncLocked(
     const nextState = makeState(remoteDoc, {
       pendingPublish: false,
       legacyImportedHash: effectiveLegacyHash(),
+      gcUndecodableSeen: state.gcUndecodableSeen,
     })
     await opts.saveState(nextState)
     return gcAndReturn(nextState, {
@@ -789,6 +799,7 @@ async function runVersionedSyncLocked(
     const nextState = makeState(adopted, {
       pendingPublish: false,
       legacyImportedHash: effectiveLegacyHash(),
+      gcUndecodableSeen: state.gcUndecodableSeen,
     })
     await opts.saveState(nextState)
     return gcAndReturn(nextState, {
@@ -842,6 +853,7 @@ async function runVersionedSyncLocked(
     const nextState = makeState(mergeDoc, {
       pendingPublish: false,
       legacyImportedHash: effectiveLegacyHash(),
+      gcUndecodableSeen: state.gcUndecodableSeen,
     })
     await opts.saveState(nextState)
     return gcAndReturn(nextState, {
@@ -858,6 +870,7 @@ async function runVersionedSyncLocked(
     pendingPublish: true,
     legacyImportedHash: effectiveLegacyHash(),
     headApplied: false,
+    gcUndecodableSeen: state.gcUndecodableSeen,
   })
   await opts.saveState(pendingState)
   if (vaultChanged) await opts.applyVaultJson(JSON.stringify(mergeDoc.vault))
@@ -884,9 +897,9 @@ async function runGcSafe(
   ownRefWritten: boolean,
   otherRefHeadIds: ReadonlySet<string>,
   protectedHeadIds: readonly string[],
-): Promise<void> {
+): Promise<VersionedSyncState> {
   try {
-    await runGarbageCollection(
+    return await runGarbageCollection(
       opts,
       state,
       historyWindow,
@@ -899,6 +912,7 @@ async function runGcSafe(
     )
   } catch (err) {
     console.warn(`[versionedSync] 清理跳过：${(err as Error).message}`)
+    return state
   }
 }
 
@@ -925,8 +939,8 @@ async function runGarbageCollection(
   ownRefWritten: boolean,
   otherRefHeadIds: ReadonlySet<string>,
   protectedHeadIds: readonly string[],
-): Promise<void> {
-  if (state.localHead === null) return
+): Promise<VersionedSyncState> {
+  if (state.localHead === null) return state
   const store = opts.store
   const ownKey = refKey(opts.deviceId)
 
@@ -934,7 +948,7 @@ async function runGarbageCollection(
   //    不额外再列一次 refs，避免并发屏障/请求计数干扰与重复读）；保留头为全部有效 ref 头 + 当前头。
   // 首次发布/列表滞后且本轮未写本端 ref 时跳过本轮（协议正常情形）；本轮已写 ref 则当前头确定为 state.localHead
   const ownRefVisible = refKeys.includes(ownKey) && ownRefHead !== null
-  if (!ownRefVisible && !ownRefWritten) return
+  if (!ownRefVisible && !ownRefWritten) return state
   // 当前 ref 头集合 = 其他设备有效 ref 头（预检解码）+ 本端最终头（本轮最新；新发布/补 ref 后已更新）
   // + 被拒绝合并的环 ref 头（M7：恶意/损坏环修订不作为合并输入，但也绝不能被清理当作垃圾删除）
   const freshRefHeads = sortedUniqueStrings([...otherRefHeadIds, state.localHead, ...protectedHeadIds])
@@ -948,7 +962,7 @@ async function runGarbageCollection(
     headDocsAll.push(knownDocs.get(id)!)
   }
   const maxHeadGeneration = Math.max(1, ...headDocsAll.map((doc) => doc.generation))
-  if (maxHeadGeneration <= historyWindow) return
+  if (maxHeadGeneration <= historyWindow) return state
 
   // 2. 列出修订；仅按可达性遍历需要的节点才 GET+解码（头不可达/窗口外的列出 key 直接判垃圾，
   //    不解码，因此坏孤儿不阻断清理；仅可达路径上解码失败时保守中止本轮清理）。
@@ -1000,7 +1014,7 @@ async function runGarbageCollection(
         doc = await ensureGcDoc(id)
       } catch (err) {
         console.warn(`[versionedSync] 清理跳过：可达修订 ${id} 读取或解析失败：${(err as Error).message}`)
-        return
+        return state
       }
       if (doc === null) continue
       for (const parent of doc.parents) {
@@ -1013,13 +1027,17 @@ async function runGarbageCollection(
     frontier = next
   }
 
-  // 4. 头不可达/窗口外列出 key 保守判垃圾：解码校验 generation——不可解/损坏孤儿直接判垃圾；
-  //    可解且 generation ≥ maxHeadGeneration - window（与可达 BFS 深度 ≤ historyWindow 的保留代际一致；
-  //    可能是其他设备刚上传、ref list 滞后的在途头/窗口边界修订）保留并缓存；仅旧 generation 的
-  //    unreferenced 修订删除。仅删本次列表可见 key。
+  // 4. 头不可达/窗口外列出 key 保守判垃圾：解码校验 generation——可解且 generation ≥
+  //    maxHeadGeneration - window（与可达 BFS 深度 ≤ historyWindow 的保留代际一致；可能是其他设备刚
+  //    上传、ref list 滞后的在途头/窗口边界修订）保留并缓存；仅旧 generation 的 unreferenced 修订删除。
+  //    不可解孤儿分阶段处理：首次观察只登记到 state.gcUndecodableSeen（本轮不删，避免误删其他设备
+  //    正在上传的半成品/瞬时损坏修订）；后续 GC 轮再次观察仍不可解才删除，既安全又不让坏孤儿永久
+  //    阻塞清理。仅删本次列表可见 key。
   const minProtectedGeneration = maxHeadGeneration - historyWindow
   const protectedDocs = new Map<string, RevisionDoc>()
   const deletable: Array<[string, string]> = []
+  const prevSeen = new Set(state.gcUndecodableSeen)
+  const nextSeen = new Set<string>()
   for (const [id, key] of listedIds) {
     if (kept.has(id)) continue
     let doc = gcGraph.get(id) ?? prevCache?.get(id)
@@ -1030,8 +1048,8 @@ async function runGarbageCollection(
         doc = await decodeRevisionDoc(bytes, opts.password, id)
         gcGraph.add(doc)
       } catch {
-        // 不可达且无法解析：按垃圾清理，不让坏孤儿永久阻断清理
-        deletable.push([id, key])
+        if (prevSeen.has(id)) deletable.push([id, key])
+        else nextSeen.add(id)
         continue
       }
     }
@@ -1041,6 +1059,16 @@ async function runGarbageCollection(
       deletable.push([id, key])
     }
   }
+  const nextSeenArray = [...nextSeen].sort(compareString)
+  let effectiveState = state
+  if (
+    nextSeenArray.length !== state.gcUndecodableSeen.length
+    || nextSeenArray.some((id, i) => id !== state.gcUndecodableSeen[i])
+  ) {
+    // 先持久化待确认集合再执行删除（保存失败则本轮清理中止，不删除任何对象）
+    effectiveState = { ...state, gcUndecodableSeen: nextSeenArray }
+    await opts.saveState(effectiveState)
+  }
 
   for (const [id, key] of deletable) {
     try {
@@ -1049,7 +1077,7 @@ async function runGarbageCollection(
       const status = (err as { status?: unknown }).status
       if (status === 404) continue
       console.warn(`[versionedSync] 清理删除失败 ${id}：${(err as Error).message}`)
-      return
+      return effectiveState
     }
   }
 
@@ -1061,4 +1089,5 @@ async function runGarbageCollection(
   }
   for (const [id, doc] of protectedDocs) nextCache.set(id, doc)
   gcStoreCache(store).set(opts.sourceId, nextCache)
+  return effectiveState
 }

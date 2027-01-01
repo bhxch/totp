@@ -48,4 +48,7 @@ export interface VersionedSyncState {
   /** headDoc 的快照是否已应用到本地 vault（pull 两步持久化：先保存 pending 状态并置 false，应用成功后再置
    *  true；启动时见 false 先幂等重放应用。旧状态缺省视为 true） */
   headApplied: boolean
+  /** GC 已首次观察到不可解码且不可达的修订 id 集合（首次只登记跳过不删；后续 GC 轮仍不可解才删除，
+   *  避免把其他设备正在上传的半成品/瞬时损坏对象立刻当垃圾删掉。旧状态缺省为空数组） */
+  gcUndecodableSeen: string[]
 }

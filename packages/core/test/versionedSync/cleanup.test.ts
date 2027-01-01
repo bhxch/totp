@@ -147,6 +147,7 @@ describe('P-02 默认 HISTORY_WINDOW=64 清理：多代历史 + 保护当前头/
       legacyImportedHash: null,
       pendingPublish: false,
       headApplied: true,
+      gcUndecodableSeen: [],
     }
     await a.writeState(state)
     env.server.control.protectDeletes(
@@ -205,6 +206,7 @@ describe('provider 差异化历史窗口（Gist 300 文件限制）', () => {
       legacyImportedHash: null,
       pendingPublish: false,
       headApplied: true,
+      gcUndecodableSeen: [],
     }
     await a.writeState(state)
     const res = notBusy(await sync(a, { historyWindow: versionedHistoryWindowFor('gist') }))
@@ -277,7 +279,7 @@ describe('GC list 滞后/隐藏安全', () => {
     expect(deleteCount(env, mark2)).toBe(0)
   })
 
-  it('坏孤儿与窗口外有效垃圾可清：不可达对象不解码阻断，损坏孤儿不保护也不永久阻塞清理', async () => {
+  it('坏孤儿与窗口外有效垃圾可清：坏孤儿首次 GC 只登记不删（防误删半成品），下次 GC 确认仍不可解才删除不永久阻塞', async () => {
     const { env, a, ids } = await makeChainEnv(5)
     const badPath = `${env.root}/revisions/bad-garbage.rev`
     env.server.seedObject(badPath, new Uint8Array([1, 2, 3, 4]))
@@ -301,14 +303,55 @@ describe('GC list 滞后/隐藏安全', () => {
     expect(hasRevision(env, ids[0]!)).toBe(false)
     expect(hasRevision(env, ids[1]!)).toBe(false)
     for (const id of ids.slice(2)) expect(hasRevision(env, id)).toBe(true)
-    expect(env.server.readObject(badPath)).toBeNull()
+    // 首次观察：坏孤儿登记到 gcUndecodableSeen 但本轮不删；有效窗口外旧孤儿正常清理
+    expect(env.server.readObject(badPath)).not.toBeNull()
     expect(env.server.readObject(orphanPath)).toBeNull()
-    // 不可达候选经解码校验 generation：坏孤儿不可解直接判垃圾删除，旧代孤儿清理
+    expect(res.state.gcUndecodableSeen).toEqual(['bad-garbage'])
+    expect((await a.readState()).gcUndecodableSeen).toEqual(['bad-garbage'])
     expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('bad-garbage'))).toBe(true)
+    // 后续 GC 轮再次确认仍不可解 → 删除坏孤儿并清空登记，不让坏孤儿永久阻塞清理
     const mark2 = env.server.mark()
     expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
-    expect(deleteCount(env, mark2)).toBe(0)
+    expect(env.server.readObject(badPath)).toBeNull()
+    expect(deleteCount(env, mark2)).toBe(1)
+    expect((await a.readState()).gcUndecodableSeen).toEqual([])
+    // 再下一轮稳态零 DELETE
+    const mark3 = env.server.mark()
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect(deleteCount(env, mark3)).toBe(0)
     expectNoViolations(env.server)
+  })
+
+  it('在途半成品/瞬时损坏修订：首次 GC 保留并登记；补齐为有效窗口内修订后第二次 GC 保留且清空登记', async () => {
+    const { env, a, ids } = await makeChainEnv(5)
+    const partialPath = `${env.root}/revisions/partial-rev.rev`
+    env.server.seedObject(partialPath, new Uint8Array([7, 7, 7]))
+    const mark = env.server.mark()
+    const res = notBusy(await a.sync({ historyWindow: 2 }))
+    expect(res.action).toBe('in-sync')
+    expect(env.server.readObject(partialPath)).not.toBeNull()
+    expect(res.state.gcUndecodableSeen).toEqual(['partial-rev'])
+    expect(env.server.since(mark).some((e) => e.method === 'DELETE' && e.path.includes('partial-rev'))).toBe(false)
+    // 其他窗口外旧修订 r0/r1 仍正常清理
+    expect(hasRevision(env, ids[0]!)).toBe(false)
+    expect(hasRevision(env, ids[1]!)).toBe(false)
+    // 在途修订补齐为合法窗口边界代际（gen3 == headGen5 - window2）：第二次 GC 可解码 → 受保护保留
+    const completed: RevisionDoc = {
+      format: 1,
+      id: 'partial-rev',
+      parents: [],
+      deviceId: 'dev-other',
+      generation: 3,
+      logicalTime: 3,
+      createdAt: 1,
+      ...snapshotFromVault(mkVault([mkEntry('o')]), { logicalTime: 3, deviceId: 'dev-other' }),
+    }
+    env.server.seedObject(partialPath, await encodeRevisionWithMinimalKdf(completed, env.password))
+    const res2 = notBusy(await a.sync({ historyWindow: 2 }))
+    expect(res2.action).toBe('in-sync')
+    expect(env.server.readObject(partialPath)).not.toBeNull()
+    expect(res2.state.gcUndecodableSeen).toEqual([])
+    expect((await a.readState()).gcUndecodableSeen).toEqual([])
   })
 
   it('可达路径上修订损坏：保守中止本轮清理（零 DELETE、不删坏对象），修复后恢复清理', async () => {
@@ -676,18 +719,21 @@ describe('GC 在途未引用新修订保护（ref list 滞后）', () => {
     env.server.seedObject(inflightPath, await encodeRevisionWithMinimalKdf(inflightDoc, env.password))
     const badPath = `${env.root}/revisions/bad-orphan.rev`
     env.server.seedObject(badPath, new Uint8Array([5, 4, 3, 2]))
-    // headGen=5, window=2 → 保护阈值 3；in-flight gen6 > 3 保留；r0/r1 旧代删除；坏孤儿直接删除
+    // headGen=5, window=2 → 保护阈值 3；in-flight gen6 > 3 保留；r0/r1 旧代删除；坏孤儿首次只登记不删
     const res = notBusy(await a.sync({ historyWindow: 2 }))
     expect(res.action).toBe('in-sync')
     expect(hasRevision(env, 'inflight-new')).toBe(true)
     expect(hasRevision(env, ids[0]!)).toBe(false)
     expect(hasRevision(env, ids[1]!)).toBe(false)
-    expect(env.server.readObject(badPath)).toBeNull()
-    // 缓存保护文档：再次同步不再 GET in-flight 修订、不删除
+    expect(env.server.readObject(badPath)).not.toBeNull()
+    expect(res.state.gcUndecodableSeen).toEqual(['bad-orphan'])
+    // 缓存保护文档：再次同步不再 GET in-flight 修订、不删除；坏孤儿第二次确认仍不可解被删除
     const mark = env.server.mark()
     expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
     expect(env.server.since(mark).some((e) => e.method === 'GET' && e.path.includes('inflight-new'))).toBe(false)
     expect(hasRevision(env, 'inflight-new')).toBe(true)
+    expect(env.server.readObject(badPath)).toBeNull()
+    expect((await a.readState()).gcUndecodableSeen).toEqual([])
     // 延迟 ref 后续可见：对端 ref 出现后 A 快进纳入该在途头，不丢修订
     env.server.seedObject(`${env.root}/refs/dev-other.json`, serializeRef('inflight-new', 1))
     const mark2 = env.server.mark()

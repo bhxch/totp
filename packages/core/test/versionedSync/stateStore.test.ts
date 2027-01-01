@@ -39,6 +39,7 @@ function makeState(overrides: Partial<VersionedSyncState> = {}): VersionedSyncSt
     legacyImportedHash: 'abc123',
     pendingPublish: false,
     headApplied: true,
+    gcUndecodableSeen: [],
     ...overrides,
   }
 }
@@ -72,6 +73,7 @@ describe('emptyVersionedSyncState', () => {
       legacyImportedHash: null,
       pendingPublish: false,
       headApplied: true,
+      gcUndecodableSeen: [],
     })
     expect(a).not.toBe(b)
     expect(a.workingMeta).not.toBe(b.workingMeta)
@@ -136,6 +138,7 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       legacyImportedHash: null,
       pendingPublish: false,
       headApplied: true,
+      gcUndecodableSeen: [],
     })
     // old2：localHead 非空但 headDoc 缺失 → 错配按损坏状态回落空状态
     expect(await loadVersionedSyncState(adapter, 'old2')).toEqual(emptyVersionedSyncState())
@@ -200,6 +203,7 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       legacyImportedHash: null,
       pendingPublish: false,
       headApplied: true,
+      gcUndecodableSeen: [],
     })
   })
 
@@ -253,6 +257,9 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       { ...good, pendingPublish: 'yes' },
       { ...good, headApplied: 'no' },
       { ...good, localHead: null, headDoc: null, headApplied: false },
+      { ...good, gcUndecodableSeen: 'x' },
+      { ...good, gcUndecodableSeen: [''] },
+      { ...good, gcUndecodableSeen: [7] },
     ]
     const bag: Record<string, unknown> = { good }
     badStates.forEach((s, i) => {
@@ -345,6 +352,21 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
     expect(pending.pendingPublish).toBe(true)
     await saveVersionedSyncState(adapter, 'pending', pending)
     expect((await loadVersionedSyncState(adapter, 'pending')).headApplied).toBe(false)
+  })
+
+  it('gcUndecodableSeen：旧状态缺省为空数组；去重排序往返；非法形状拒绝', async () => {
+    const adapter = createMemoryStorage()
+    const legacy = { ...makeState() } as unknown as Record<string, unknown>
+    delete legacy.gcUndecodableSeen
+    await adapter.set(VERSIONED_SYNC_STATE_KEY, JSON.stringify({
+      legacy,
+      seen: makeState({ gcUndecodableSeen: ['b', 'a', 'b'] }),
+    }))
+    expect((await loadVersionedSyncState(adapter, 'legacy')).gcUndecodableSeen).toEqual([])
+    const seen = await loadVersionedSyncState(adapter, 'seen')
+    expect(seen.gcUndecodableSeen).toEqual(['a', 'b'])
+    await saveVersionedSyncState(adapter, 'seen', seen)
+    expect((await loadVersionedSyncState(adapter, 'seen')).gcUndecodableSeen).toEqual(['a', 'b'])
   })
 
   it('save 含 headDoc/workingMeta 深结构往返后保持内容一致', async () => {

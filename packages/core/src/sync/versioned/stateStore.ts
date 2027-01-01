@@ -22,6 +22,7 @@ export function emptyVersionedSyncState(): VersionedSyncState {
     legacyImportedHash: null,
     pendingPublish: false,
     headApplied: true,
+    gcUndecodableSeen: [],
   }
 }
 
@@ -75,6 +76,11 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
   if (typeof headApplied !== 'boolean') return null
   if (headDoc === null && !headApplied) return null
 
+  // GC 待确认不可解码集合：旧状态缺省空数组；排序去重保证持久化确定性
+  const rawGcSeen = x.gcUndecodableSeen === undefined ? [] : x.gcUndecodableSeen
+  if (!Array.isArray(rawGcSeen) || !rawGcSeen.every(isNonEmptyString)) return null
+  const gcUndecodableSeen = [...new Set(rawGcSeen)].sort()
+
   return {
     format: 1,
     localHead,
@@ -83,6 +89,7 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
     legacyImportedHash,
     pendingPublish,
     headApplied,
+    gcUndecodableSeen,
   }
 }
 
