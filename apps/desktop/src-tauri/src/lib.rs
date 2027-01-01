@@ -74,7 +74,8 @@ use settings_io::{
 // ---------- 跨上下文同步租约（版本化同步 Task 9）：进程级 key→owner 登记表 ----------
 /// desktop 多 WebView（main/mini）共享同一进程与本地存储，版本化同步按源互斥由本表保证；
 /// 仅存活于进程内存——进程退出（含崩溃）自动失效，不落盘、不残留死锁。
-static SYNC_LEASES: std::sync::OnceLock<Mutex<HashMap<String, String>>> = std::sync::OnceLock::new();
+static SYNC_LEASES: std::sync::OnceLock<Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
 
 /// 登记表单点（首次访问惰性构造；Mutex 见上）
 fn sync_leases() -> &'static Mutex<HashMap<String, String>> {
