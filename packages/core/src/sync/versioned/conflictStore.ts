@@ -9,13 +9,13 @@
  *    输出按 (sourceId, record.id) 确定性排序，同一集合不同输入顺序落盘一致。 */
 import type { Seal } from '../../cloud/syncState'
 import type { StorageAdapter } from '../../storage/adapter'
-import { compareStamp } from './stamps'
+import { RESOLVED_CONFLICT_CAP, compareStamp } from './stamps'
 import type { ConflictRecord, ConflictSide, Stamp } from './types'
 
 export const VERSIONED_CONFLICTS_KEY = 'versionedMergeConflicts'
 
-/** 已裁决记录保留上限（与 core mergeState 的 RESOLVED_CONFLICT_CAP 同口径） */
-export const VERSIONED_CONFLICTS_RESOLVED_MAX = 100
+/** 已裁决记录保留上限（与 core mergeState / localCommit / resolveConflict 的 RESOLVED_CONFLICT_CAP 同口径） */
+export const VERSIONED_CONFLICTS_RESOLVED_MAX = RESOLVED_CONFLICT_CAP
 
 export interface VersionedConflictEntry {
   sourceId: string

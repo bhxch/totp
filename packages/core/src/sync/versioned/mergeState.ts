@@ -14,6 +14,7 @@ import {
   type Tombstone,
 } from './types'
 import {
+  capResolvedConflicts,
   compareStamp,
   makeConflictIdSync,
   maxStamp,
@@ -33,7 +34,6 @@ type EntryStampRecord = StampTable['entries'][string]
 type TagStampRecord = StampTable['tags'][string]
 
 const ZERO_STAMP: Stamp = { logicalTime: 0, deviceId: '' }
-const RESOLVED_CONFLICT_CAP = 100
 
 function compareString(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
@@ -716,15 +716,6 @@ function mergeTags(
   return { tags, stamps, tombstones, conflicts }
 }
 
-function compareConflictForCap(a: ConflictRecord, b: ConflictRecord): number {
-  let cmp: number
-  if (a.resolvedStamp && b.resolvedStamp) cmp = compareStamp(a.resolvedStamp, b.resolvedStamp)
-  else if (a.resolvedStamp) cmp = 1
-  else if (b.resolvedStamp) cmp = -1
-  else cmp = 0
-  return cmp || compareString(a.id, b.id)
-}
-
 function compareConflictOutput(a: ConflictRecord, b: ConflictRecord): number {
   return compareString(a.id, b.id)
 }
@@ -760,14 +751,7 @@ function mergeConflicts(
     merged.push(out)
   }
 
-  const unresolved = merged.filter((c) => !c.resolved)
-  const resolvedList = merged.filter((c) => c.resolved)
-  resolvedList.sort(compareConflictForCap)
-  const keptResolved =
-    resolvedList.length > RESOLVED_CONFLICT_CAP
-      ? resolvedList.slice(resolvedList.length - RESOLVED_CONFLICT_CAP)
-      : resolvedList
-  const conflicts = [...unresolved, ...keptResolved].sort(compareConflictOutput)
+  const conflicts = capResolvedConflicts(merged).sort(compareConflictOutput)
 
   const generatedIds = new Set(generated.map((c) => c.id))
   const newlyCreated = new Set([...generatedIds].filter((id) => !inputIds.has(id)))

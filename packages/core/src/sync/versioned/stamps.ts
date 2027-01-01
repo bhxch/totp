@@ -74,6 +74,32 @@ export function sortTombstones(list: readonly Tombstone[]): Tombstone[] {
     .sort((a, b) => compareString(a.kind, b.kind) || compareString(a.id, b.id) || compareStamp(a.stamp, b.stamp))
 }
 
+/** 已解决冲突记录保留上限（未解决记录不裁剪）：mergeState / localCommit / resolveConflict 共用同一口径。 */
+export const RESOLVED_CONFLICT_CAP = 100
+
+/** 已解决冲突裁剪排序：resolvedStamp 升序（null 视为最旧），同戳按 id 字典序升序。 */
+export function compareConflictForCap(a: ConflictRecord, b: ConflictRecord): number {
+  let cmp: number
+  if (a.resolvedStamp && b.resolvedStamp) cmp = compareStamp(a.resolvedStamp, b.resolvedStamp)
+  else if (a.resolvedStamp) cmp = 1
+  else if (b.resolvedStamp) cmp = -1
+  else cmp = 0
+  return cmp || compareString(a.id, b.id)
+}
+
+/**
+ * 统一已解决冲突裁剪：未解决记录全部保留；已解决按 (resolvedStamp, id) 保留最新 RESOLVED_CONFLICT_CAP 条。
+ * 未超限时返回原顺序副本（不修改入参）；超限时返回 [未解决(原顺序), 保留的已解决(裁剪序)]，
+ * 调用方可再按各自输出顺序排序。mergeState / localCommit collectConflicts / resolveConflict 复用。
+ */
+export function capResolvedConflicts<T extends ConflictRecord>(list: readonly T[]): T[] {
+  const resolved = list.filter((c) => c.resolved)
+  if (resolved.length <= RESOLVED_CONFLICT_CAP) return [...list]
+  const unresolved = list.filter((c) => !c.resolved)
+  resolved.sort(compareConflictForCap)
+  return [...unresolved, ...resolved.slice(resolved.length - RESOLVED_CONFLICT_CAP)]
+}
+
 function canonicalStampTable(stamps: StampTable | undefined): StampTable {
   return { entries: stamps?.entries ?? {}, tags: stamps?.tags ?? {} }
 }

@@ -14,7 +14,7 @@ import {
   type Tombstone,
 } from '../../src/sync/versioned/types'
 import { canonicalMeta, emptyMeta, stripVaultRev } from '../../src/sync/versioned/stamps'
-import { docToSnapshot } from '../../src/sync/versioned/mergeState'
+import { docToSnapshot, mergeState } from '../../src/sync/versioned/mergeState'
 import { buildLocalDoc, docMeta, isDirty } from '../../src/sync/versioned/localCommit'
 
 const ENTRY_STAMP_FIELDS: EntryStampField[] = [...ENTRY_SEMANTIC_FIELDS, 'order', 'createdAt', 'updatedAt']
@@ -969,5 +969,65 @@ describe('buildLocalDoc：以 headDoc 为父的增量提交（B-03 / B-06 / I-02
     expect(doc.parents).toEqual([head.id])
     // 字段值未变，字段戳沿用父戳（仅元数据变更被提交）
     expect(doc.stamps.entries['e1']!.fields.note).toEqual(st(1, 'dev-a'))
+  })
+})
+
+describe('collectConflicts 已解决冲突 100 条裁剪（与 mergeState 同口径）', () => {
+  it('workingMeta 与 headDoc 继承冲突合并：未解决全保留，已解决按 (resolvedStamp,id) 保留最新 100 且与 mergeState 一致', () => {
+    const resolvedWorking = Array.from({ length: 70 }, (_, i) => conflict({
+      id: `r${String(i + 1).padStart(3, '0')}`,
+      resolved: true,
+      resolvedStamp: st(i + 1, 'dev-a'),
+    }))
+    const resolvedHead = Array.from({ length: 60 }, (_, i) => conflict({
+      id: `h${String(i + 1).padStart(3, '0')}`,
+      resolved: true,
+      resolvedStamp: st(i + 1, 'dev-b'),
+    }))
+    const openWorking = conflict({ id: 'open-w' })
+    const openHead = conflict({ id: 'open-h' })
+    const headDoc: RevisionDoc = {
+      format: 1,
+      id: 'head',
+      parents: [],
+      deviceId: 'dev-a',
+      generation: 1,
+      logicalTime: 200,
+      createdAt: 1,
+      vault: vault([], []),
+      tombstones: [],
+      conflicts: [...resolvedHead, openHead],
+      stamps: { entries: {}, tags: {} },
+    }
+    const workingMeta: SyncMetaState = {
+      tombstones: [],
+      conflicts: [...resolvedWorking, openWorking],
+      stamps: { entries: {}, tags: {} },
+    }
+    const doc = buildLocalDoc({
+      id: 'next',
+      createdAt: 2,
+      deviceId: 'dev-a',
+      headDoc,
+      workingMeta,
+      vault: vault([], []),
+    })
+    expect(doc.conflicts.filter((c) => !c.resolved).map((c) => c.id).sort()).toEqual(['open-h', 'open-w'])
+    const keptResolved = doc.conflicts.filter((c) => c.resolved)
+    expect(keptResolved).toHaveLength(100)
+    const keptIds = new Set(keptResolved.map((c) => c.id))
+    // 全序 (logicalTime, deviceId)：lt1..lt15 各有 dev-a(r) 与 dev-b(h) 共 30 条最旧被裁
+    for (const dropped of ['r001', 'h001', 'r015', 'h015']) expect(keptIds.has(dropped)).toBe(false)
+    for (const kept of ['r016', 'h016', 'r070', 'h060']) expect(keptIds.has(kept)).toBe(true)
+    // 与 mergeState 的裁剪集合完全一致
+    const snapB = {
+      vault: vault([], []),
+      tombstones: [],
+      conflicts: [...resolvedWorking, openWorking],
+      stamps: { entries: {}, tags: {} },
+    }
+    const merged = mergeState(null, docToSnapshot(headDoc), snapB).snapshot
+    const mergedResolvedIds = new Set(merged.conflicts.filter((c) => c.resolved).map((c) => c.id))
+    expect(mergedResolvedIds).toEqual(new Set([...keptIds]))
   })
 })

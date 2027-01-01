@@ -14,6 +14,7 @@ import {
 } from './types'
 import {
   canonicalMeta,
+  capResolvedConflicts,
   emptyMeta,
   maxStamp,
   normalizeSnapshot,
@@ -239,7 +240,8 @@ function collectConflicts(headDoc: RevisionDoc | null, workingMeta: SyncMetaStat
         .map(cloneConflict)
         .filter((c) => !workingIds.has(c.id))
     : []
-  return [...working, ...inherited].sort(compareConflicts)
+  // 与 mergeState 同一裁剪口径：未解决全保留，已解决按 (resolvedStamp, id) 保留最新 100 条
+  return capResolvedConflicts([...working, ...inherited]).sort(compareConflicts)
 }
 
 /** RevisionDoc 的元数据投影（深拷贝，不共享引用；不再包含 vault 与修订字段） */

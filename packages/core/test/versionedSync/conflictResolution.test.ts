@@ -565,3 +565,31 @@ describe('resolveConflict：present 冲突与字段删除', () => {
     expect(res.meta.conflicts[0]!.resolved).toBe(true)
   })
 })
+
+describe('resolveConflict 已解决冲突 100 条裁剪（与 mergeState 同口径）', () => {
+  it('解决新冲突后已解决超 100：按 (resolvedStamp,id) 保留最新 100，未解决全部保留', () => {
+    const resolved = Array.from({ length: 110 }, (_, i) => conflict({
+      id: `r${String(i + 1).padStart(3, '0')}`,
+      resolved: true,
+      resolvedStamp: st(i + 1, 'dev-a'),
+    }))
+    const openA = conflict({ id: 'open-a', field: 'note' })
+    const openB = conflict({ id: 'open-b', field: 'note' })
+    const meta: SyncMetaState = {
+      tombstones: [],
+      conflicts: [...resolved, openA, openB],
+      stamps: { entries: {}, tags: {} },
+    }
+    const res = resolveConflict(vault([entry()]), meta, 'open-a', 0, st(300, 'resolver'), 5000)
+    expect(res.meta.conflicts.filter((c) => !c.resolved).map((c) => c.id)).toEqual(['open-b'])
+    const keptResolved = res.meta.conflicts.filter((c) => c.resolved)
+    expect(keptResolved).toHaveLength(100)
+    const keptIds = new Set(keptResolved.map((c) => c.id))
+    expect(keptIds.has('open-a')).toBe(true)
+    expect(keptIds.has('r012')).toBe(true)
+    expect(keptIds.has('r110')).toBe(true)
+    expect(keptIds.has('r011')).toBe(false)
+    // 不修改入参
+    expect(meta.conflicts).toHaveLength(112)
+  })
+})

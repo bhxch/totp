@@ -1,6 +1,7 @@
 // packages/core/src/sync/versioned/conflictResolution.ts
 // Task 3：冲突解决纯函数（spec §6.2 解决动作 / §7.1）
 import type { OtpEntry, Tag, Vault } from '../../model'
+import { capResolvedConflicts } from './stamps'
 import {
   ENTRY_SEMANTIC_FIELDS,
   type ConflictRecord,
@@ -209,6 +210,8 @@ export function resolveConflict(
     }
   }
 
+  // 与 mergeState / localCommit 同一裁剪口径：未解决全保留，已解决按 (resolvedStamp, id) 保留最新 100 条
+  nextMeta.conflicts = capResolvedConflicts(nextMeta.conflicts)
   nextVault.updatedAt = now
   return { vault: nextVault, meta: nextMeta }
 }
