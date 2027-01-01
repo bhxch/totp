@@ -21,6 +21,9 @@ export interface ConflictLedgerDeps {
   /** 自写抑制窗口（毫秒，createVueStore selfWriteSuppressMs 透传；缺省 500）：v2 账本自身写盘后
    *  窗口内的 versionedConflicts/vault 变更通知视为自身回声跳过重载（防旧盘面覆盖刚裁决/镜像条目） */
   selfWriteSuppressMs?: number
+  /** 窗口锁定代数（createVueStore 传 encryption.generation）：递增即发生过 lock()。入队写盘任务捕获
+   *  入队时代数，执行时/锁定再解锁后不匹配即丢弃（防把锁定前 ref 写盘）；缺省恒 0（无加密测试替身） */
+  lockGeneration?: () => number
 }
 
 /** v2 冲突实际解决器（宿主 runner 工厂注入）：在源租约内以 core resolveConflict 持久化
@@ -63,6 +66,9 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
   /** v2 账本最近一次本地写盘/变更时间（自写回声抑制窗口） */
   let lastSelfWriteVersioned = 0
   const selfWriteSuppressMs = deps.selfWriteSuppressMs ?? 500
+  const lockGen = (): number => deps.lockGeneration?.() ?? 0
+  /** 任务是否已因锁定/锁定再解锁而过期（过期任务丢弃：不写盘、不回滚、不碰已清空/重载的 ref） */
+  const isStaleGen = (gen: number): boolean => deps.isLocked() || lockGen() !== gen
 
   function entryKey(e: VersionedConflictEntry): string {
     return `${e.sourceId}\u0000${e.record.id}`
@@ -116,6 +122,7 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
   function reloadVersionedInternal(bypassSuppression: boolean): Promise<void> {
     if (!bypassSuppression && Date.now() - lastSelfWriteVersioned < selfWriteSuppressMs) return Promise.resolve()
     const requestEpoch = versionedEpoch
+    const requestGen = lockGen()
     return enqueueVersioned(async () => {
       if (deps.isLocked()) {
         versionedConflicts.value = []
@@ -126,7 +133,8 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
         versionedConflicts.value = []
         return
       }
-      if (versionedEpoch !== requestEpoch) return // 请求后已有本地变更：拒绝陈旧盘面覆盖
+      // 请求后已有本地变更（epoch）或锁定代数前进（lock→unlock）→ 拒绝陈旧盘面覆盖
+      if (versionedEpoch !== requestEpoch || lockGen() !== requestGen) return
       versionedConflicts.value = loaded
     })
   }
@@ -180,11 +188,17 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
    *  已是本轮最新值（宿主账本即计数源）；写盘经串行链读最新 ref。落盘失败保留内存最新镜像
    *  （真实同步结果不回滚），下次写盘/解锁重载自愈。 */
   function addVersioned(sourceId: string, records: ConflictRecord[]): Promise<void> {
+    // 锁定检查先于任何 ref 修改（锁定清空不变量：不得把含秘密记录写回内存/回写锁定前 ref）
+    if (deps.isLocked()) return Promise.reject(new Error('库已锁定'))
+    const gen = lockGen()
     const others = versionedConflicts.value.filter((e) => e.sourceId !== sourceId)
     const incoming: VersionedConflictEntry[] = records.map((record) => ({ sourceId, record }))
     bumpVersioned()
     versionedConflicts.value = normalizeVersionedConflictEntries([...others, ...incoming])
-    return enqueueVersioned(() => writeVersionedNow())
+    return enqueueVersioned(async () => {
+      if (isStaleGen(gen)) return // 入队后锁定（含锁定再解锁）：陈旧写盘任务丢弃
+      await writeVersionedNow()
+    })
   }
 
   /** v2 冲突镜像回收（Important 1）：仅保留当前活跃 v2 primary 源（activeSourceId=null 清空全部）；
@@ -192,6 +206,8 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
    *  无变化跳过；落盘失败在当前 ref 上做逆操作（恢复本次移除条目，保留等待写盘期间的并发 add/reload，
    *  不恢复旧引用覆盖新状态）后上抛。 */
   function pruneVersioned(activeSourceId: string | null): Promise<void> {
+    if (deps.isLocked()) return Promise.reject(new Error('库已锁定'))
+    const gen = lockGen()
     const prev = versionedConflicts.value
     const kept = activeSourceId === null ? [] : prev.filter((e) => e.sourceId === activeSourceId)
     if (kept.length === prev.length) return Promise.resolve()
@@ -199,15 +215,15 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
     bumpVersioned()
     versionedConflicts.value = kept
     return enqueueVersioned(async () => {
+      if (isStaleGen(gen)) return // 入队后锁定：陈旧写盘任务丢弃
       try {
         await writeVersionedNow()
       } catch (err) {
-        if (!deps.isLocked()) {
-          const present = new Set(versionedConflicts.value.map(entryKey))
-          const restore = removed.filter((e) => !present.has(entryKey(e)))
-          bumpVersioned()
-          versionedConflicts.value = normalizeVersionedConflictEntries([...versionedConflicts.value, ...restore])
-        }
+        if (isStaleGen(gen)) return // 写盘期间锁定：不回滚（ref 已被锁定清空），静默丢弃
+        const present = new Set(versionedConflicts.value.map(entryKey))
+        const restore = removed.filter((e) => !present.has(entryKey(e)))
+        bumpVersioned()
+        versionedConflicts.value = normalizeVersionedConflictEntries([...versionedConflicts.value, ...restore])
         throw err
       }
     })
@@ -215,7 +231,12 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
 
   /** v2 冲突镜像落盘（seal 语义同 legacy conflictStore；调用方须自行处理失败回滚） */
   function saveVersioned(): Promise<void> {
-    return enqueueVersioned(() => writeVersionedNow())
+    if (deps.isLocked()) return Promise.reject(new Error('库已锁定'))
+    const gen = lockGen()
+    return enqueueVersioned(async () => {
+      if (isStaleGen(gen)) return
+      await writeVersionedNow()
+    })
   }
 
   /** 注册 v2 冲突解决器（宿主 runner 工厂装配时调用；传 null 注销） */
@@ -225,16 +246,24 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
 
   /** 移除镜像条目并落盘+对账（sourceId+id 精确定位，Minor 1）；落盘失败仅告警（幽灵清理最佳努力） */
   async function dropVersionedEntry(sourceId: string, conflictId: string): Promise<void> {
+    if (deps.isLocked()) return
+    const gen = lockGen()
     const idx = versionedConflicts.value.findIndex(
       (e) => e.sourceId === sourceId && e.record.id === conflictId,
     )
-    if (idx === -1) return
+    if (idx === -1) {
+      deps.onConflictCountChanged?.(totalCount.value) // 早退路径计数回调一致
+      return
+    }
     bumpVersioned()
     versionedConflicts.value = normalizeVersionedConflictEntries(
       versionedConflicts.value.filter((_, i) => i !== idx),
     )
     try {
-      await enqueueVersioned(() => writeVersionedNow())
+      await enqueueVersioned(async () => {
+        if (isStaleGen(gen)) return
+        await writeVersionedNow()
+      })
     } catch (err) {
       console.warn('[conflictLedger] 版本化冲突账本落盘失败', err)
     }
@@ -249,6 +278,7 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
    *  - 落盘失败 → 在当前 ref 上做逆操作（若该条目仍缺则补回；保留等待写盘期间并发 add/reload
    *    的新增）并上抛；真实 state 已解决时下次同步镜像或再次裁决（幽灵清理）自愈。 */
   async function resolveVersioned(conflictId: string, pick: 0 | 1, sourceId?: string): Promise<void> {
+    if (deps.isLocked()) throw new Error('库已锁定') // 锁定检查先于查/改 ref
     const entry = versionedConflicts.value.find(
       (e) => e.record.id === conflictId && (sourceId === undefined || e.sourceId === sourceId),
     )
@@ -257,16 +287,21 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
     try {
       await versionedResolver(conflictId, pick, entry.sourceId)
     } catch (err) {
-      if (err instanceof Error && err.message === '版本化冲突不存在') {
+      if (err instanceof Error && err.message === '版本化冲突不存在' && !deps.isLocked()) {
         await dropVersionedEntry(entry.sourceId, conflictId)
       }
       throw err
     }
+    if (deps.isLocked()) throw new Error('库已锁定') // resolver 等待期间锁定：不把秘密/旧 ref 写回
     // resolver 等待期间账本可能已被并发 add/reload 更新：在 current ref 上重新定位目标条目
     const currentEntry = versionedConflicts.value.find(
       (e) => e.sourceId === entry.sourceId && e.record.id === conflictId,
     )
-    if (currentEntry === undefined) return
+    if (currentEntry === undefined) {
+      deps.onConflictCountChanged?.(totalCount.value) // 早退路径计数回调一致
+      return
+    }
+    const gen = lockGen()
     bumpVersioned()
     versionedConflicts.value = normalizeVersionedConflictEntries(
       versionedConflicts.value.filter(
@@ -274,18 +309,18 @@ export function createConflictLedger(deps: ConflictLedgerDeps) {
       ),
     )
     return enqueueVersioned(async () => {
+      if (isStaleGen(gen)) return // 入队后锁定：陈旧写盘任务丢弃
       try {
         await writeVersionedNow()
       } catch (err) {
-        if (!deps.isLocked()) {
-          const present = new Set(versionedConflicts.value.map(entryKey))
-          if (!present.has(entryKey(currentEntry))) {
-            bumpVersioned()
-            versionedConflicts.value = normalizeVersionedConflictEntries([
-              ...versionedConflicts.value,
-              currentEntry,
-            ])
-          }
+        if (isStaleGen(gen)) return // 写盘期间锁定：不回滚（ref 已清空），静默丢弃
+        const present = new Set(versionedConflicts.value.map(entryKey))
+        if (!present.has(entryKey(currentEntry))) {
+          bumpVersioned()
+          versionedConflicts.value = normalizeVersionedConflictEntries([
+            ...versionedConflicts.value,
+            currentEntry,
+          ])
         }
         throw err
       }

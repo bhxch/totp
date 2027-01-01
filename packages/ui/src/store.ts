@@ -146,6 +146,7 @@ export function createVueStore(
     commit,
     onConflictCountChanged: opts.onConflictCountChanged,
     selfWriteSuppressMs: suppressMs,
+    lockGeneration: () => encryption.generation,
   })
   /** 保管区：会话侧（锁定态/DEK/会话口令）经 getter 延迟回指 encryption */
   const bagStore = createSecretBagStore({

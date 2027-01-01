@@ -313,6 +313,9 @@ export function createCloudSyncRunnerForStore(
     if (s === null || s.locked.value || typeof s.pruneVersionedConflictsOp !== 'function') return
     if ((s.versionedConflicts?.value.length ?? 0) === 0) return // 账本为空无需探测租约
     const active = await activeVersionedPrimaryId(pairs)
+    // 草稿 pairs 无可用 v2 primary（空/全禁用/非候选/租约不可用）：本轮 manual 不产生 v2 镜像，
+    // 跳过 prune 而非清空持久化 primary 账本（Low 2）；持久化源路径（pairs undefined）active=null 仍清空
+    if (pairs !== undefined && active === null) return
     try {
       await s.pruneVersionedConflictsOp(active)
     } catch (err) {

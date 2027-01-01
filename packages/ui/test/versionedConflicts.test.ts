@@ -214,11 +214,93 @@ describe('store v2 冲突账本（conflictLedger 扩展）', () => {
     expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1', 'c2'])
   })
 
+  it('epoch 陈旧 reload 丢弃：reload 读盘期间 addVersioned 更新（epoch 变化）→ 旧盘面不覆盖且后续写盘保留新镜像（Low 4）', async () => {
+    const adapter = createMemoryStorage()
+    let notify: (p: { vault?: boolean; settings?: boolean; secretBag?: boolean; versionedConflicts?: boolean }) => void = () => {}
+    const s = createVueStore(adapter, { registerSync: (cb) => { notify = cb }, selfWriteSuppressMs: 0 })
+    await s.initStore()
+    s.registerStorageSync()
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    const origGet = adapter.get.bind(adapter)
+    let started!: () => void
+    const startedP = new Promise<void>((r) => { started = r })
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    adapter.get = vi.fn(async (key) => {
+      if (key === VERSIONED_CONFLICTS_KEY && armed) {
+        armed = false
+        started()
+        await gate
+      }
+      return origGet(key)
+    })
+    notify({ versionedConflicts: true }) // 触发 reload，读盘阻塞在旧盘面 c1 上
+    await startedP
+    const addP = s.addVersionedConflictsOp('s1', [vRecord('c2')]) // reload 读盘期间本地 mutation（epoch++）
+    release()
+    await addP
+    await new Promise((r) => setTimeout(r, 0))
+    // 无 epoch 校验时 reload 会用旧 c1 覆盖 ref，随后 add 的写盘任务把 c1 写回盘面；正确结果保持 c2
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c2'])
+    expect((await loadVersionedConflictEntries(adapter)).map((e) => e.record.id)).toEqual(['c2'])
+  })
+
+  it('锁定清空不变量 + 锁定代数丢弃陈旧写盘：锁定态 add 不改 ref；锁定再解锁后陈旧入队 save 丢弃（Low 1）', async () => {
+    const { adapter, s } = await unlockedStore()
+    await s.addVersionedConflictsOp('s1', [vRecord('c1')])
+    const dek = s.getCurrentDek()!
+    // ① 锁定态 addVersioned：锁定检查先于 ref 修改 → 拒绝且不把秘密写回内存、不触达写盘
+    s.lock()
+    const setSpy = vi.spyOn(adapter, 'set')
+    await expect(s.addVersionedConflictsOp('s1', [vRecord('c2')])).rejects.toThrow('库已锁定')
+    expect(s.versionedConflicts.value).toEqual([])
+    expect(s.versionedConflictCount.value).toBe(0)
+    expect(setSpy).not.toHaveBeenCalled()
+    setSpy.mockRestore()
+    await s.unlockWithDek(dek)
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1'])
+    // ② 入队后锁定再解锁：陈旧写盘任务捕获锁定代数，执行时已不匹配 → 丢弃（不把锁定前 ref/清空态写盘）
+    const dek2 = s.getCurrentDek()!
+    const origSet = adapter.set.bind(adapter)
+    let started!: () => void
+    const startedP = new Promise<void>((r) => { started = r })
+    let release!: () => void
+    const gate = new Promise<void>((r) => { release = r })
+    let armed = true
+    let ledgerSetCalls = 0
+    adapter.set = vi.fn(async (key, val) => {
+      if (key === VERSIONED_CONFLICTS_KEY) {
+        ledgerSetCalls++
+        if (armed) {
+          armed = false
+          started()
+          await gate
+          throw new Error('gated-write')
+        }
+      }
+      return origSet(key, val)
+    })
+    const p1 = s.addVersionedConflictsOp('s1', [vRecord('c2')]).catch(() => {}) // 写盘在途阻塞
+    await startedP
+    const p2 = s.addVersionedConflictsOp('s1', [vRecord('c3')]) // 入队等待（捕获锁定前代数）
+    s.lock()
+    expect(s.versionedConflicts.value).toEqual([])
+    const unlockP = s.unlockWithDek(dek2) // 解锁翻转 unlocked 后 reload 排在陈旧任务之后
+    await vi.waitFor(() => expect(s.locked.value).toBe(false))
+    release()
+    await Promise.allSettled([p1, p2])
+    await unlockP
+    expect(ledgerSetCalls).toBe(1) // 陈旧任务 p2 已丢弃：未写盘
+    expect(s.versionedConflicts.value.map((e) => e.record.id)).toEqual(['c1']) // 盘面保持锁定前持久化 c1
+  })
+
   it('回声竞态：自写账本在途时 vault 回声触发 reload，串行排在 save 之后不覆盖新镜像（Issue 1）', async () => {
     const adapter = createMemoryStorage()
     let notify: (p: { vault?: boolean; settings?: boolean; secretBag?: boolean; versionedConflicts?: boolean }) => void = () => {}
     const s = createVueStore(adapter, { registerSync: (cb) => { notify = cb }, selfWriteSuppressMs: 0 })
     await s.initStore()
+    s.registerStorageSync()
     await s.addVersionedConflictsOp('s1', [vRecord('c1')])
     const origSet = adapter.set.bind(adapter)
     let started!: () => void
@@ -250,6 +332,7 @@ describe('store v2 冲突账本（conflictLedger 扩展）', () => {
     let notify: (p: { versionedConflicts?: boolean }) => void = () => {}
     const s = createVueStore(adapter, { registerSync: (cb) => { notify = cb }, selfWriteSuppressMs: 60_000 })
     await s.initStore()
+    s.registerStorageSync()
     await s.addVersionedConflictsOp('s1', [vRecord('c1')])
     // 模拟盘面为旧快照 + 自写窗口内回声通知
     await adapter.set(VERSIONED_CONFLICTS_KEY, JSON.stringify([{ sourceId: 's1', record: vRecord('old') }]))
@@ -626,6 +709,13 @@ describe('host runner v2 冲突镜像与解决器', () => {
     await a.store.resolveVersionedConflictOp(conflict.id, pick, 's1')
     expect(a.store.versionedConflictCount.value).toBe(0)
     expect(a.store.vault.entries.find((e) => e.uuid === 'a')!.label).toBe(expected)
+  })
+
+  it('runVersionedManual 草稿无可用 primary：跳过前置 prune，不清持久化 primary 账本（Low 2）', async () => {
+    const { a, conflict } = await seedConflict()
+    await expect(a.runner.runVersionedManual([])).resolves.toBeNull()
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    expect(a.store.versionedConflicts.value[0]!.record.id).toBe(conflict.id)
   })
 
   it('两段持久化失败定向补偿：state 落盘失败期间其它条目并发 commit 保留，仅目标字段回退（Issue 2）', async () => {
