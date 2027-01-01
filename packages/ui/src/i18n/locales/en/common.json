@@ -929,7 +929,8 @@
       "downloaded": "Downloaded",
       "merged": "Merged",
       "mergedDegraded": "Merged (degraded)",
-      "inSync": "Up to date"
+      "inSync": "Up to date",
+      "pending": "Pending upload"
     },
     "manualSkipped": "Manual merge skipped"
   },

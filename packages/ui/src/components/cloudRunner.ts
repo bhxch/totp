@@ -514,12 +514,20 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
       if (!x.outcome) console.error('[cloudRunner]', displayName(x.key), 'failed:', x.error, x.errorStatus)
     }
     // summary 逐源拼接（primary 前、replica 后；文案沿用 cloudRunner.action.*；pull 通道 uploaded/in-sync
-    // 统一记「已是最新」——pull-only 通道不推送，与 legacy pullAll 同口径）
+    // 统一记「已是最新」——pull-only 通道不推送，与 legacy pullAll 同口径；pull 新生成本地待发布修订
+    // 用显式 action=pending 记「待上传」，不误报「已上传」）
     const labels: string[] = []
     if (primaryResult === null) {
       labels.push(`${displayName(primary.source.id)}: ${failedLabel(deps.t, r.primaryError)}`)
     } else {
-      const key = CLOUD_ACTION_STATUS_KEYS[mode === 'pull' && primaryResult.action === 'uploaded' ? 'in-sync' : primaryResult.action]
+      // pull-only 通道不推送：pull 下的 uploaded（云端无对象/本地领先）记「已是最新」；pending
+      // （本地生成待发布修订、零云写）用专用动作文案，避免误报「已上传」
+      const action = primaryResult.action
+      const key = action === 'pending'
+        ? 'cloudRunner.action.pending'
+        : action === 'uploaded'
+          ? CLOUD_ACTION_STATUS_KEYS[mode === 'pull' ? 'in-sync' : 'uploaded']
+          : CLOUD_ACTION_STATUS_KEYS[action]
       labels.push(`${displayName(primary.source.id)}: ${deps.t(key)}`)
     }
     for (const x of replicaResults) {

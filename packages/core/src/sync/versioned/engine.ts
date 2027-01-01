@@ -50,7 +50,9 @@ export interface VersionedSyncSourceOpts {
 export type VersionedSyncResult =
   | { action: 'busy' }
   | {
-      action: 'in-sync' | 'uploaded' | 'downloaded' | 'merged'
+      /** pending：pull 模式仅本地生成待发布修订（无远端变化，零云写；apply 轮再上传），区别于旧路径
+       *  真正已上传云端的 uploaded */
+      action: 'in-sync' | 'uploaded' | 'downloaded' | 'merged' | 'pending'
       state: VersionedSyncState
       conflicts: ConflictRecord[]
       applied: boolean
@@ -658,7 +660,7 @@ async function runVersionedSyncLocked(
       nextState = { ...pendingState, headApplied: true }
       await opts.saveState(nextState)
       return {
-        action: 'uploaded',
+        action: 'pending',
         state: nextState,
         conflicts: unresolvedConflicts(nextState.workingMeta),
         applied: vaultChanged,

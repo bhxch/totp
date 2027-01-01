@@ -613,7 +613,7 @@ describe('pull 模式下的旧格式导入：零云写、pending 发布', () => 
     const oldBytes = host.bytes()!
     const mark = env.server.mark()
     const pulled = notBusy(await legacySync(a, host, { mode: 'pull' }))
-    expect(pulled.action).toBe('uploaded')
+    expect(pulled.action).toBe('pending')
     expect(pulled.state.pendingPublish).toBe(true)
     expect(pulled.applied).toBe(true)
     expect(pulled.state.legacyImportedHash).toBe(hash)

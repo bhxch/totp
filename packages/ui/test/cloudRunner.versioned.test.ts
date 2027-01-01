@@ -493,14 +493,14 @@ describe('版本化 primary 路由（Task 14）', () => {
 })
 
 describe('版本化 pull 通道与 auto 内容门（R-01/R-04）', () => {
-  it('pull v2：本地领先零云写（pending 状态落盘、记已是最新）', async () => {
+  it('pull v2：本地领先零云写（pending 状态落盘、记待上传而非已上传/已是最新）', async () => {
     const h = makeVersionedDeps()
     await createCloudSyncRunner(h.deps).run('pull')
     expect(h.store.puts).toBe(0)
     expect(h.store.deletes).toBe(0)
     expect(h.persistAdopted).not.toHaveBeenCalled()
     expect(h.states.save).toHaveBeenCalledWith('s1', expect.objectContaining({ pendingPublish: true }))
-    expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已是最新')
+    expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 待上传')
     expect(h.saveContentHash).not.toHaveBeenCalled() // pull 轮不推内容门基线
   })
 
@@ -660,7 +660,7 @@ describe('版本化 pull 通道与 auto 内容门（R-01/R-04）', () => {
     expect(adopted.entries.map((e) => e.uuid).sort()).toEqual(['a', 'r'])
     const call = vi.mocked(h.recordStatus).mock.calls.at(-1)!
     expect(call[0]).toBe(true)
-    expect(call[1]).toContain('s1: 已是最新')
+    expect(call[1]).toContain('s1: 待上传') // pull 本地生成待发布修订 → 显式 pending 动作，不误报已是最新/已上传
     expect(call[1]).toContain('s2: ')
   })
 })
