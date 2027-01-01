@@ -145,6 +145,7 @@ describe('P-02 默认 HISTORY_WINDOW=64 清理：多代历史 + 保护当前头/
       workingMeta: docMeta(head),
       legacyImportedHash: null,
       pendingPublish: false,
+      headApplied: true,
     }
     await a.writeState(state)
     env.server.control.protectDeletes(

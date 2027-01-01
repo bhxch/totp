@@ -105,7 +105,7 @@ function unresolvedConflicts(meta: SyncMetaState): ConflictRecord[] {
 
 function makeState(
   doc: RevisionDoc,
-  opts: { pendingPublish: boolean; legacyImportedHash: string | null },
+  opts: { pendingPublish: boolean; legacyImportedHash: string | null; headApplied?: boolean },
 ): VersionedSyncState {
   return {
     format: 1,
@@ -114,6 +114,7 @@ function makeState(
     workingMeta: docMeta(doc),
     legacyImportedHash: opts.legacyImportedHash,
     pendingPublish: opts.pendingPublish,
+    headApplied: opts.headApplied ?? true,
   }
 }
 
@@ -321,6 +322,14 @@ async function runVersionedSyncLocked(
   const expectedLocalHead = state.headDoc ? state.headDoc.id : null
   if (state.localHead !== expectedLocalHead) {
     throw new Error('版本化同步状态损坏：localHead 与 headDoc 不一致')
+  }
+  // pull 两步持久化恢复（早于脏判定/任何云端访问）：若上次 pull 已保存 pending 头但尚未确认应用完成
+  // （应用前崩溃/失败、或应用后最终状态保存失败），先幂等重放应用 headDoc.vault，成功后再置 headApplied=true。
+  // 应用/保存失败均保留原状态（headApplied 仍为 false），下次重试继续恢复，不丢本地改动与冲突记录。
+  if (state.headDoc !== null && !state.headApplied) {
+    await opts.applyVaultJson(JSON.stringify(state.headDoc.vault))
+    state = { ...state, headApplied: true }
+    await opts.saveState(state)
   }
   const vault = JSON.parse(await opts.loadVaultJson()) as Vault
   const dirty = isDirty(state.headDoc, state.workingMeta, vault)
@@ -620,11 +629,16 @@ async function runVersionedSyncLocked(
     let nextState = state
     if (mode === 'pull' && pendingLocalDoc !== null) {
       const vaultChanged = pendingVaultApply || !sameVaultContent(pendingLocalDoc.vault, vault)
-      if (vaultChanged) await opts.applyVaultJson(JSON.stringify(pendingLocalDoc.vault))
-      nextState = makeState(pendingLocalDoc, {
+      // 两步持久化：先落 pending 状态（headApplied=false），再应用 vault，成功后确认 headApplied=true。
+      // 应用前崩溃/保存失败：状态与 vault 均不动；应用后最终保存失败：启动恢复按 headApplied=false 幂等重放。
+      const pendingState = makeState(pendingLocalDoc, {
         pendingPublish: true,
         legacyImportedHash: effectiveLegacyHash(),
+        headApplied: false,
       })
+      await opts.saveState(pendingState)
+      if (vaultChanged) await opts.applyVaultJson(JSON.stringify(pendingLocalDoc.vault))
+      nextState = { ...pendingState, headApplied: true }
       await opts.saveState(nextState)
       return {
         action: 'uploaded',
@@ -831,11 +845,15 @@ async function runVersionedSyncLocked(
     })
   }
   const vaultChanged = !sameVaultContent(mergeDoc.vault, vault)
-  if (vaultChanged) await opts.applyVaultJson(JSON.stringify(mergeDoc.vault))
-  const nextState = makeState(mergeDoc, {
+  // pull 合并同样两步持久化（先保存 pending 头与冲突记录，再应用 vault，最后确认 headApplied=true）
+  const pendingState = makeState(mergeDoc, {
     pendingPublish: true,
     legacyImportedHash: effectiveLegacyHash(),
+    headApplied: false,
   })
+  await opts.saveState(pendingState)
+  if (vaultChanged) await opts.applyVaultJson(JSON.stringify(mergeDoc.vault))
+  const nextState = { ...pendingState, headApplied: true }
   await opts.saveState(nextState)
   return {
     action: 'merged',

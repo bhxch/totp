@@ -45,4 +45,7 @@ export interface RevisionDoc extends SyncSnapshot {
 export interface VersionedSyncState {
   format: 1; localHead: string | null; headDoc: RevisionDoc | null
   workingMeta: SyncMetaState; legacyImportedHash: string | null; pendingPublish: boolean
+  /** headDoc 的快照是否已应用到本地 vault（pull 两步持久化：先保存 pending 状态并置 false，应用成功后再置
+   *  true；启动时见 false 先幂等重放应用。旧状态缺省视为 true） */
+  headApplied: boolean
 }

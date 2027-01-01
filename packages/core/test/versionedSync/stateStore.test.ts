@@ -38,6 +38,7 @@ function makeState(overrides: Partial<VersionedSyncState> = {}): VersionedSyncSt
     workingMeta: emptyMeta(),
     legacyImportedHash: 'abc123',
     pendingPublish: false,
+    headApplied: true,
     ...overrides,
   }
 }
@@ -70,6 +71,7 @@ describe('emptyVersionedSyncState', () => {
       workingMeta: { tombstones: [], conflicts: [], stamps: { entries: {}, tags: {} } },
       legacyImportedHash: null,
       pendingPublish: false,
+      headApplied: true,
     })
     expect(a).not.toBe(b)
     expect(a.workingMeta).not.toBe(b.workingMeta)
@@ -133,6 +135,7 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       workingMeta: emptyMeta(),
       legacyImportedHash: null,
       pendingPublish: false,
+      headApplied: true,
     })
     // old2：localHead 非空但 headDoc 缺失 → 错配按损坏状态回落空状态
     expect(await loadVersionedSyncState(adapter, 'old2')).toEqual(emptyVersionedSyncState())
@@ -196,6 +199,7 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       workingMeta: emptyMeta(),
       legacyImportedHash: null,
       pendingPublish: false,
+      headApplied: true,
     })
   })
 
@@ -247,6 +251,8 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       { ...good, workingMeta: { tombstones: [], conflicts: [], stamps: null } },
       { ...good, legacyImportedHash: 7 },
       { ...good, pendingPublish: 'yes' },
+      { ...good, headApplied: 'no' },
+      { ...good, localHead: null, headDoc: null, headApplied: false },
     ]
     const bag: Record<string, unknown> = { good }
     badStates.forEach((s, i) => {
@@ -322,6 +328,23 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
     }
     await saveVersionedSyncState(io, 's4', s4)
     expect(JSON.parse(stored as unknown as string)).toEqual({ s4 })
+  })
+
+  it('headApplied：旧状态缺省视为 true；false 随 pending 状态往返保留；非法类型拒绝', async () => {
+    const adapter = createMemoryStorage()
+    const doc = makeDoc()
+    const legacy = { ...makeState(), headApplied: undefined } as unknown as Record<string, unknown>
+    delete legacy.headApplied
+    await adapter.set(VERSIONED_SYNC_STATE_KEY, JSON.stringify({
+      legacy: { ...legacy, localHead: 'r1', headDoc: doc },
+      pending: makeState({ pendingPublish: true, headApplied: false }),
+    }))
+    expect((await loadVersionedSyncState(adapter, 'legacy')).headApplied).toBe(true)
+    const pending = await loadVersionedSyncState(adapter, 'pending')
+    expect(pending.headApplied).toBe(false)
+    expect(pending.pendingPublish).toBe(true)
+    await saveVersionedSyncState(adapter, 'pending', pending)
+    expect((await loadVersionedSyncState(adapter, 'pending')).headApplied).toBe(false)
   })
 
   it('save 含 headDoc/workingMeta 深结构往返后保持内容一致', async () => {

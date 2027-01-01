@@ -21,6 +21,7 @@ export function emptyVersionedSyncState(): VersionedSyncState {
     workingMeta: emptyMeta(),
     legacyImportedHash: null,
     pendingPublish: false,
+    headApplied: true,
   }
 }
 
@@ -69,6 +70,11 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
   const pendingPublish = x.pendingPublish === undefined ? false : x.pendingPublish
   if (typeof pendingPublish !== 'boolean') return null
 
+  // headApplied 为后续新增字段：旧状态缺省视为 true（历史状态均已完成落地）；false 仅对非空 headDoc 有意义
+  const headApplied = x.headApplied === undefined ? true : x.headApplied
+  if (typeof headApplied !== 'boolean') return null
+  if (headDoc === null && !headApplied) return null
+
   return {
     format: 1,
     localHead,
@@ -76,6 +82,7 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
     workingMeta,
     legacyImportedHash,
     pendingPublish,
+    headApplied,
   }
 }
 
