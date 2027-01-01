@@ -10,8 +10,11 @@ import { canonicalJson, sha256HexSync } from '../../src/cloud/canonical'
 import { encodeBasicAuth } from '../../src/cloud/basicAuth'
 import { stripVaultRev } from '../../src/sync/versioned/stamps'
 import { parseRef } from '../../src/sync/versioned/revisionDoc'
+import { SYNC_STATE_KEY, loadSyncState, saveSyncState } from '../../src/cloud/syncState'
+import { VERSIONED_SYNC_STATE_KEY } from '../../src/sync/versioned/stateStore'
 import { createSyncEnv, edit, sync, converged, drain, type SyncEnv, type SyncPeer, type SyncCallOverrides } from './helpers/syncFixture'
 import { expectNoViolations, expectZeroWrite } from './helpers/webdavAssertions'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -23,6 +26,20 @@ async function makeEnv(opts?: Parameters<typeof createSyncEnv>[0]): Promise<Sync
   const env = await createSyncEnv(opts)
   envs.push(env)
   return env
+}
+
+/** 迁移场景含 syncRoot 之外旧对象只读请求：日志路径前缀默认放开（仍校验根内对象命名空间/引用/加密等不变量）。 */
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({
+    instances: peers,
+    server: env.server,
+    routing: { allowedPathPrefixes: [''] },
+    ...opts,
+  })
 }
 
 function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
@@ -147,7 +164,7 @@ async function listNamespacedKeys(env: SyncEnv): Promise<string[]> {
 }
 
 describe('M-01 首次迁移：旧对象解出并作为无父首修订发布，旧对象不动', () => {
-  it('v3 旧对象被采纳为 parents=[] 首修订；旧对象字节不变、零删除；下轮零写；旧格式 stamps 为 legacy-import', async () => {
+  it('v3 旧对象被采纳为 parents=[] 首修订；旧对象字节不变、零删除；下轮零写；旧格式 stamps 为 legacy-import', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const host = createLegacyHost(env, a)
@@ -186,12 +203,13 @@ describe('M-01 首次迁移：旧对象解出并作为无父首修订发布，�
     expect(again.action).toBe('in-sync')
     expectZeroWrite(env.server, mark2)
     expect(again.state.legacyImportedHash).toBe(host.hash)
+    await inv(env, [a])
     expectNoViolations(env.server)
   })
 })
 
 describe('M-02 首次迁移 + 本地已有未同步改动：本地与旧对象两方合并为首个根修订', () => {
-  it('本地 vault 非空且旧对象存在：两个独立根 mergeState(null) 为首根，双方内容不丢、冲突保留', async () => {
+  it('本地 vault 非空且旧对象存在：两个独立根 mergeState(null) 为首根，双方内容不丢、冲突保留', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const host = createLegacyHost(env, a)
@@ -222,6 +240,7 @@ describe('M-02 首次迁移 + 本地已有未同步改动：本地与旧对象�
     expect(findEntry(vault, 'x1').note).toBe(xConflict!.sides[xConflict!.winner]!.value)
     expect(res.state.legacyImportedHash).toBe(host.hash)
     expect(host.bytes()).toEqual(oldBytes)
+    await inv(env, [a])
     const mark = env.server.mark()
     expect(notBusy(await legacySync(a, host)).action).toBe('in-sync')
     expectZeroWrite(env.server, mark)
@@ -269,7 +288,7 @@ describe('M-02 首次迁移 + 本地已有未同步改动：本地与旧对象�
 })
 
 describe('M-03 旧客户端继续写旧对象：hash 变化时作为无父来源合并，不改旧对象', () => {
-  it('迁移后旧对象新增条目/删除项：新 hash 触发合成根合并（缺失不推断删除），更新 legacyImportedHash 且不重复导入', async () => {
+  it('迁移后旧对象新增条目/删除项：新 hash 触发合成根合并（缺失不推断删除），更新 legacyImportedHash 且不重复导入', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const host = createLegacyHost(env, a)
@@ -301,9 +320,10 @@ describe('M-03 旧客户端继续写旧对象：hash 变化时作为无父来源
     expect(again.action).toBe('in-sync')
     expectZeroWrite(env.server, mark)
     expect(again.state.legacyImportedHash).toBe(h2)
+    await inv(env, [a])
     expectNoViolations(env.server)
   })
-  it('合成旧来源与合并修订 id 碰撞时避让：newId 持续碰撞仍生成唯一合法 id', async () => {
+  it('合成旧来源与合并修订 id 碰撞时避让：newId 持续碰撞仍生成唯一合法 id', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const host = createLegacyHost(env, a)
@@ -320,11 +340,12 @@ describe('M-03 旧客户端继续写旧对象：hash 变化时作为无父来源
     const graph = await env.loadGraph()
     expect(graph.nodes.has(res.newRevisionId!)).toBe(true)
     expect(graph.refs.get(a.deviceId)!.head).toBe(res.newRevisionId)
+    await inv(env, [a])
   })
 })
 
 describe('M-04 旧对象不再变化：仅每轮一次旧对象读取，不重复导入', () => {
-  it('连续多轮同步旧 hash 不变：load 每轮调用一次、修订数不增、零写；其他端更新正常纳入', async () => {
+  it('连续多轮同步旧 hash 不变：load 每轮调用一次、修订数不增、零写；其他端更新正常纳入', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const host = createLegacyHost(env, a)
@@ -357,6 +378,7 @@ describe('M-04 旧对象不再变化：仅每轮一次旧对象读取，不重�
     expect(findEntry(await a.readVault(), 'b1').order).toBe(1)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
   })
 })
 
@@ -395,7 +417,7 @@ describe('M-05 顺序：租约获取 → 旧对象读取 → refs/revisions', ()
 })
 
 describe('M-06 旧对象损坏/口令不匹配：本轮失败、零云端写、旧对象保留，修复后可继续', () => {
-  it('口令错误与损坏信封均在云端写前失败；本地不变、旧对象字节不变；修复后成功迁移', async () => {
+  it('口令错误与损坏信封均在云端写前失败；本地不变、旧对象字节不变；修复后成功迁移', { timeout: 30_000 }, async () => {
     // (a) 旧对象口令与当前同步口令不匹配
     {
       const env = await makeEnv({ password: '旧口令' })
@@ -436,9 +458,10 @@ describe('M-06 旧对象损坏/口令不匹配：本轮失败、零云端写、�
       const ok = notBusy(await legacySync(a, host))
       expect(ok.action).toBe('uploaded')
       expect(findEntry(await a.readVault(), 'y1').uuid).toBe('y1')
+      await inv(env, [a])
     }
   })
-  it('旧对象信封可解密但 vault JSON 非法/结构非法：写前失败、本地不变，修复后继续', async () => {
+  it('旧对象信封可解密但 vault JSON 非法/结构非法：写前失败、本地不变，修复后继续', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const host = createLegacyHost(env, a)
@@ -459,6 +482,7 @@ describe('M-06 旧对象损坏/口令不匹配：本轮失败、零云端写、�
     }
     await host.setVault(mkVault([mkEntry('ok1')]))
     expect(notBusy(await legacySync(a, host)).action).toBe('uploaded')
+    await inv(env, [a])
   })
 })
 
@@ -609,5 +633,42 @@ describe('pull 模式下的旧格式导入：零云写、pending 发布', () => 
     expect(applied.state.pendingPublish).toBe(false)
     expect(applied.state.legacyImportedHash).toBe(hash2)
     expect(findEntry(await a.readVault(), 'oldNew').order).toBe(3)
+  })
+})
+
+describe('J-06 旧 SourceSyncState 记录保留与 v2 状态分键共存', () => {
+  it('首次启用 v2：旧状态键原样保留、新状态独立读写；回退旧路径仍读旧状态；再启用 v2 续用 localHead', { timeout: 30_000 }, async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(mkVault([mkEntry('x1', { note: 'new-v2' })]))
+    const oldState = {
+      lastKnownRemoteRev: 7,
+      baseSnapshot: JSON.stringify(mkVault([mkEntry('legacy-old', { note: 'old' })])),
+    }
+    await saveSyncState(a.storage, a.sourceId, oldState)
+    const rawOldBefore = await a.storage.get(SYNC_STATE_KEY)
+    expect(rawOldBefore).not.toBeNull()
+
+    const r1 = notBusy(await sync(a))
+    expect(r1.action).toBe('uploaded')
+    const head1 = (await a.readState()).localHead!
+    // 旧 SourceSyncState 原样保留（分键、不被覆盖）
+    expect(await a.storage.get(SYNC_STATE_KEY)).toBe(rawOldBefore)
+    expect(await loadSyncState(a.storage, a.sourceId)).toEqual(oldState)
+    // 新 v2 状态独立写入另一个键
+    const rawV2 = await a.storage.get(VERSIONED_SYNC_STATE_KEY)
+    expect(rawV2).not.toBeNull()
+    expect(rawV2).not.toBe(rawOldBefore)
+    expect(rawV2).toContain(head1)
+
+    // 旧路径（读取旧状态）不受影响：模拟回退开关仅读写旧键，v2 命名空间保持原样
+    await saveSyncState(a.storage, a.sourceId, { ...oldState, lastKnownRemoteRev: 8 })
+    expect(await a.storage.get(VERSIONED_SYNC_STATE_KEY)).toBe(rawV2)
+    // 再次启用 v2：续用既有 localHead，不重复导入、不新增修订
+    const mark = env.server.mark()
+    expect(notBusy(await sync(a)).action).toBe('in-sync')
+    expect((await a.readState()).localHead).toBe(head1)
+    expectZeroWrite(env.server, mark)
+    expect(await a.storage.get(VERSIONED_SYNC_STATE_KEY)).toBe(rawV2)
   })
 })

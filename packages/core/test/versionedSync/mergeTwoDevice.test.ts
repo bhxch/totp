@@ -13,6 +13,7 @@ import {
   type SyncPeer,
 } from './helpers/syncFixture'
 import { expectNoConditionalHeaders, expectZeroWrite } from './helpers/webdavAssertions'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -86,8 +87,16 @@ async function canonicalOf(peer: SyncPeer): Promise<{ vault: string; meta: strin
   return { vault: snap.vault, meta: snap.meta }
 }
 
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({ instances: peers, server: env.server, ...opts })
+}
+
 describe('C-01 两端各自新增不同条目', () => {
-  it('两种同步顺序均收敛且规范化结果一致，无冲突无墓碑', async () => {
+  it('两种同步顺序均收敛且规范化结果一致，无冲突无墓碑', { timeout: 30_000 }, async () => {
     const results: Array<{ vault: string; meta: string }> = []
     for (const order of ['ab', 'ba'] as const) {
       const base = mkVault([mkEntry('base', { note: 'b' })])
@@ -96,6 +105,7 @@ describe('C-01 两端各自新增不同条目', () => {
       await edit(b, (v) => { v.entries.push(mkEntry('x2', { note: 'from-b' })); v.updatedAt = 2002 })
       await syncInOrder(a, b, order)
       expect(await converged([a, b])).toBe(true)
+      await inv(env, [a, b])
       const va = await a.readVault()
       expect(va.entries.map((e) => e.uuid).sort()).toEqual(['base', 'x1', 'x2'])
       expect((await a.readState()).workingMeta.conflicts).toEqual([])
@@ -108,11 +118,11 @@ describe('C-01 两端各自新增不同条目', () => {
 })
 
 describe('C-02 同一条目不同字段细粒度合并', () => {
-  it('A 改 note、B 改 tagIds/issuer：两改动都在、无冲突、stamp 各自记录，双序一致', async () => {
+  it('A 改 note、B 改 tagIds/issuer：两改动都在、无冲突、stamp 各自记录，双序一致', { timeout: 30_000 }, async () => {
     const results: Array<{ vault: string; meta: string }> = []
     for (const order of ['ab', 'ba'] as const) {
       const base = mkVault([mkEntry('x1', { note: 'old', issuer: 'Old', tagIds: [] })], [mkTag('t0', 'Base')])
-      const { a, b } = await setupBase(base)
+      const { env, a, b } = await setupBase(base)
       await edit(a, (v) => { findEntry(v, 'x1').note = 'A-note'; v.updatedAt = 2001 })
       await edit(b, (v) => {
         v.tags.push(mkTag('t1', 'New'))
@@ -123,6 +133,7 @@ describe('C-02 同一条目不同字段细粒度合并', () => {
       })
       await syncInOrder(a, b, order)
       expect(await converged([a, b])).toBe(true)
+      await inv(env, [a, b])
       const va = await a.readVault()
       const x = findEntry(va, 'x1')
       expect(x.note).toBe('A-note')
@@ -145,7 +156,7 @@ describe('C-02 同一条目不同字段细粒度合并', () => {
 })
 
 describe('C-03 同字段冲突确定性裁决', () => {
-  it('logicalTime 更高者胜（即使 deviceId 更小），败者内容保存在 RC 中', async () => {
+  it('logicalTime 更高者胜（即使 deviceId 更小），败者内容保存在 RC 中', { timeout: 30_000 }, async () => {
     const base = mkVault([mkEntry('x1', { label: 'base', note: 'base-note' }), mkEntry('u1', { note: 'u1-base' })])
     const env = await makeEnv()
     const a = env.addPeer('a')
@@ -188,6 +199,7 @@ describe('C-03 同字段冲突确定性裁决', () => {
     await sync(b)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     const vb = await b.readVault()
     expect(findEntry(vb, 'x1').label).toBe('from-a')
     expect(findEntry(vb, 'u1').note).toBe('a2')
@@ -224,15 +236,16 @@ describe('C-03 同字段冲突确定性裁决', () => {
 })
 
 describe('C-04 删改对撞保留修改并记录冲突', () => {
-  it('A 修改 X、B 删除 X：X 保留 A 修改 + present 冲突，后续同步稳定', async () => {
+  it('A 修改 X、B 删除 X：X 保留 A 修改 + present 冲突，后续同步稳定', { timeout: 30_000 }, async () => {
     const results: Array<{ vault: string; meta: string }> = []
     for (const order of ['ab', 'ba'] as const) {
       const base = mkVault([mkEntry('x1', { note: 'base' })])
-      const { a, b } = await setupBase(base)
+      const { env, a, b } = await setupBase(base)
       await edit(a, (v) => { findEntry(v, 'x1').note = 'modified'; v.updatedAt = 2001 })
       await edit(b, (v) => { v.entries = []; v.updatedAt = 2002 })
       await syncInOrder(a, b, order)
       expect(await converged([a, b])).toBe(true)
+      await inv(env, [a, b])
       for (let i = 0; i < 2; i++) {
         await sync(a)
         await sync(b)
@@ -259,7 +272,7 @@ describe('C-04 删改对撞保留修改并记录冲突', () => {
 })
 
 describe('C-05 删除传播与离线新增', () => {
-  it('A 删除 X → B 收到删除；B 再离线新增 Y 并同步，删除仍生效且 Y 保留', async () => {
+  it('A 删除 X → B 收到删除；B 再离线新增 Y 并同步，删除仍生效且 Y 保留', { timeout: 30_000 }, async () => {
     const base = mkVault([mkEntry('x1'), mkEntry('z1', { order: 1 })])
     const { env, a, b } = await setupBase(base)
     await edit(a, (v) => { v.entries = v.entries.filter((e) => e.uuid !== 'x1'); v.updatedAt = 2001 })
@@ -279,6 +292,7 @@ describe('C-05 删除传播与离线新增', () => {
     await sync(a)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     for (const p of [a, b]) {
       const v = await p.readVault()
       expect(v.entries.map((e) => e.uuid).sort()).toEqual(['y1', 'z1'])
@@ -347,14 +361,14 @@ describe('C-06 标签合并与冲突', () => {
 })
 
 describe('C-07 系统字段合并（不产生冲突）', () => {
-  it('note/secret 自动合并；order/updatedAt/vault.updatedAt 确定性收敛且无 RC', async () => {
+  it('note/secret 自动合并；order/updatedAt/vault.updatedAt 确定性收敛且无 RC', { timeout: 30_000 }, async () => {
     const results: Array<{ vault: string; meta: string }> = []
     for (const order of ['ab', 'ba'] as const) {
       const base = mkVault([
         mkEntry('x1', { note: 'old-note', secret: 'SECRET1', order: 5, updatedAt: 100 }),
         mkEntry('z1', { label: 'orig', order: 6 }),
       ])
-      const { a, b } = await setupBase(base)
+      const { env, a, b } = await setupBase(base)
       await edit(a, (v) => {
         const x = findEntry(v, 'x1')
         x.note = 'A-note'
@@ -371,6 +385,7 @@ describe('C-07 系统字段合并（不产生冲突）', () => {
       })
       await syncInOrder(a, b, order)
       expect(await converged([a, b])).toBe(true)
+      await inv(env, [a, b])
       const va = await a.readVault()
       const x = findEntry(va, 'x1')
       expect(x.note).toBe('A-note')
@@ -599,7 +614,7 @@ describe('C-12 同 order 重排与增删并发', () => {
 })
 
 describe('C-13 20 条目批量修改：快照完整、请求数与条目数无关', () => {
-  it('各改 10 条、各新增/删除：全部改动收敛无 RC，请求数有界', async () => {
+  it('各改 10 条、各新增/删除：全部改动收敛无 RC，请求数有界', { timeout: 30_000 }, async () => {
     const entries: OtpEntry[] = []
     for (let i = 0; i < 22; i++) entries.push(mkEntry(`e${String(i).padStart(2, '0')}`, { order: i }))
     const base = mkVault(entries)
@@ -624,6 +639,7 @@ describe('C-13 20 条目批量修改：快照完整、请求数与条目数无�
     expect(requests.length).toBeLessThan(50)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     const va = await a.readVault()
     expect(va.entries).toHaveLength(24)
     for (let i = 0; i < 10; i++) expect(findEntry(va, `e${String(i).padStart(2, '0')}`).note).toBe(`A-${i}`)

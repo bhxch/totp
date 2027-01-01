@@ -3,7 +3,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { OtpEntry, Tag, Vault } from '../../src/model'
 import type { SyncStore, VersionedSyncState } from '../../src/sync/versioned/types'
-import { saveVersionedSyncState } from '../../src/sync/versioned/stateStore'
+import { VERSIONED_SYNC_STATE_KEY, saveVersionedSyncState } from '../../src/sync/versioned/stateStore'
+import { VAULT_KEY } from '../../src/storage/vaultStore'
 import { createBackupEnvelope } from '../../src/backup/envelope'
 import { encodeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
 import { snapshotFromVault } from '../../src/sync/versioned/stamps'
@@ -22,6 +23,7 @@ import {
   expectZeroWrite,
   putCounts,
 } from './helpers/webdavAssertions'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -79,6 +81,14 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({ instances: peers, server: env.server, ...opts })
+}
+
 async function setupBase(base: Vault): Promise<{ env: SyncEnv; a: SyncPeer; b: SyncPeer }> {
   const env = await makeEnv()
   const a = env.addPeer('a')
@@ -102,7 +112,7 @@ function assertNoRefToMissing(env: SyncEnv): void {
 }
 
 describe('F-01..F-05 发布阶段失败与重试', () => {
-  it('F-01 修订 PUT 500（未提交）：无 ref 写入、localHead 不前移、本地改动保留，重试收敛', async () => {
+  it('F-01 修订 PUT 500（未提交）：无 ref 写入、localHead 不前移、本地改动保留，重试收敛', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     const headBefore = (await a.readState()).localHead
     await edit(a, (v) => { findEntry(v, 'x1').note = 'local-edit'; v.updatedAt = 2001 })
@@ -121,12 +131,13 @@ describe('F-01..F-05 发布阶段失败与重试', () => {
     expect(retry.action).toBe('uploaded')
     await sync(b)
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     expect(findEntry(await b.readVault(), 'x1').note).toBe('local-edit')
     expectNoViolations(env.server)
     expectRevisionImmutable(env.server.log)
   })
 
-  it('F-02 修订 PUT 提交后返回 500（响应丢失）：重试收敛、不覆盖同键字节、无 ref→missing', async () => {
+  it('F-02 修订 PUT 提交后返回 500（响应丢失）：重试收敛、不覆盖同键字节、无 ref→missing', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     await edit(a, (v) => { findEntry(v, 'x1').note = 'after-commit'; v.updatedAt = 2001 })
     const rule = env.server.control.inject({
@@ -142,12 +153,13 @@ describe('F-01..F-05 发布阶段失败与重试', () => {
     expect(retry.action).toBe('uploaded')
     await sync(b)
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     expect(findEntry(await b.readVault(), 'x1').note).toBe('after-commit')
     expectRevisionImmutable(env.server.log)
     expectNoViolations(env.server)
   })
 
-  it('F-03 修订 PUT 成功后、ref PUT 前崩溃并重启：未发布改动仍在，重试收敛', async () => {
+  it('F-03 修订 PUT 成功后、ref PUT 前崩溃并重启：未发布改动仍在，重试收敛', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     const headBefore = (await a.readState()).localHead
     await edit(a, (v) => { findEntry(v, 'x1').note = 'crash-edit'; v.updatedAt = 2001 })
@@ -171,11 +183,12 @@ describe('F-01..F-05 发布阶段失败与重试', () => {
     assertNoRefToMissing(env)
     await sync(b)
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     expect(findEntry(await b.readVault(), 'x1').note).toBe('crash-edit')
     expectNoViolations(env.server)
   })
 
-  it('F-04 ref PUT 500（未提交）：修订已在上传但 localHead 不前进，重试收敛', async () => {
+  it('F-04 ref PUT 500（未提交）：修订已在上传但 localHead 不前进，重试收敛', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     const headBefore = (await a.readState()).localHead
     await edit(a, (v) => { findEntry(v, 'x1').note = 'ref-fail'; v.updatedAt = 2001 })
@@ -193,10 +206,11 @@ describe('F-01..F-05 发布阶段失败与重试', () => {
     expect(retry.action).toBe('uploaded')
     await sync(b)
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     expectRevisionImmutable(env.server.log)
   })
 
-  it('F-05 ref PUT 提交后响应丢失：重试修复 own ref，不覆盖他人 ref，最终收敛', async () => {
+  it('F-05 ref PUT 提交后响应丢失：重试修复 own ref，不覆盖他人 ref，最终收敛', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     await edit(a, (v) => { findEntry(v, 'x1').note = 'a-edit'; v.updatedAt = 2001 })
     await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2002 })
@@ -214,6 +228,7 @@ describe('F-01..F-05 发布阶段失败与重试', () => {
     expect(['uploaded', 'merged']).toContain(retry.action)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     const graph = await env.loadGraph()
     expect(graph.refs.get(a.deviceId)!.head).toBe((await a.readState()).localHead)
     expect(graph.refs.get(b.deviceId)!.head).toBe(headB)
@@ -225,7 +240,7 @@ describe('F-01..F-05 发布阶段失败与重试', () => {
 })
 
 describe('F-06..F-09 读取/损坏/口令失败零写', () => {
-  it('F-06 list refs 500：脏 A 与干净 C 均停止本端，零云写、不改本地；解除后收敛', async () => {
+  it('F-06 list refs 500：脏 A 与干净 C 均停止本端，零云写、不改本地；解除后收敛', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     await edit(a, (v) => { findEntry(v, 'x1').note = 'dirty-a'; v.updatedAt = 2001 })
     await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2002 })
@@ -253,6 +268,7 @@ describe('F-06..F-09 读取/损坏/口令失败零写', () => {
     await sync(b)
     expect(notBusy(await sync(c)).action).toBe('downloaded')
     expect(await converged([a, b, c])).toBe(true)
+    await inv(env, [a, b, c])
   })
 
   it('F-07 GET 远端修订 500 / 断连：不改 vault/state、零云写，恢复后收敛', async () => {
@@ -279,7 +295,7 @@ describe('F-06..F-09 读取/损坏/口令失败零写', () => {
     }
   })
 
-  it('F-08 损坏修订（截断/翻转/非 JSON/坏 base64/缺字段/id 不符/未知 format）：零写且不删除坏对象，修复后恢复', async () => {
+  it('F-08 损坏修订（截断/翻转/非 JSON/坏 base64/缺字段/id 不符/未知 format）：零写且不删除坏对象，修复后恢复', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
     const rb = notBusy(await sync(b))
@@ -324,6 +340,7 @@ describe('F-06..F-09 读取/损坏/口令失败零写', () => {
     const ok = notBusy(await sync(a))
     expect(ok.action).toBe('downloaded')
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
   })
 
   it('F-09 错误口令（本地干净/脏）：零 PUT/DELETE，本地不变，坏对象不删；正确口令恢复', async () => {
@@ -521,7 +538,7 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
     }
   })
 
-  it('F-15 本地状态保存失败：vault/云端结果不丢，重启重试收敛且不产生分支爆炸/重复 RC', async () => {
+  it('F-15 本地状态保存失败：vault/云端结果不丢，重启重试收敛且不产生分支爆炸/重复 RC', { timeout: 30_000 }, async () => {
     // (a) 本地提交状态保存失败
     {
       const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
@@ -542,6 +559,7 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
       expect(['uploaded', 'merged']).toContain(retry.action)
       await sync(b)
       expect(await converged([a, b])).toBe(true)
+      await inv(env, [a, b])
       expect(findEntry(await b.readVault(), 'x1').note).toBe('local-saved-fail')
       const sizeBefore = (await env.loadGraph()).nodes.size
       const mark = env.server.mark()
@@ -1116,5 +1134,165 @@ describe("mode:'pull' 模式与 pending 发布", () => {
     expect(putCounts(env.server.since(markLag), /\/refs\//)).toEqual({})
     expectZeroWrite(env.server, markLag)
     expect(parseRef(env.server.readObject(`${env.root}/refs/${a.deviceId}.json`)!)!.head).toBe(bHead)
+  })
+})
+
+describe('J-04 本地同步状态损坏/换 DEK：保守恢复不丢本地改动、不误覆盖云端', () => {
+  it('状态 JSON 损坏（明文）→ loadState 回落空状态；本轮不抛错、本地 vault 不丢，重同步收敛并保留双方内容', { timeout: 30_000 }, async () => {
+    const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' }), mkEntry('y1', { order: 1 })]))
+    await edit(a, (v) => { findEntry(v, 'x1').note = 'A-local'; v.updatedAt = 2001 })
+    await edit(b, (v) => { findEntry(v, 'y1').note = 'B-local'; v.updatedAt = 2002 })
+    expect(notBusy(await sync(b)).action).toBe('uploaded')
+    // 损坏 A 的版本化状态持久化键（非法 JSON → stateStore 回落空状态）
+    await a.storage.set(VERSIONED_SYNC_STATE_KEY, '{bad-state-json')
+    const res = await sync(a)
+    expect(res.action).not.toBe('busy')
+    await drain([a, b])
+    expect(await converged([a, b])).toBe(true)
+    const va = await a.readVault()
+    const metaJson = JSON.stringify((await a.readState()).workingMeta)
+    // 本地改动不丢：在最终 vault 或冲突记录（ours/theirs/base）中可追溯；远端内容未被覆盖
+    expect(findEntry(va, 'x1').note === 'A-local' || metaJson.includes('A-local'), 'A 本地改动丢失').toBe(true)
+    expect(findEntry(va, 'y1').note).toBe('B-local')
+    // 重新收敛后状态恢复有效且 ref 完整
+    expect((await a.readState()).localHead).not.toBeNull()
+    assertNoRefToMissing(env)
+  })
+
+  it('密封状态换 DEK/unseal 失败 → 回落空状态；本地 vault 不丢、不把本地误判干净覆盖云端，重同步收敛', { timeout: 30_000 }, async () => {
+    const env = await makeEnv()
+    let prefix = 'dek1:'
+    const reverse = (text: string): string => [...text].reverse().join('')
+    const seal = {
+      async seal(plain: string): Promise<string> {
+        return prefix + reverse(plain)
+      },
+      async unseal(sealed: string): Promise<string> {
+        if (!sealed.startsWith(prefix)) throw new Error('wrong dek')
+        return reverse(sealed.slice(prefix.length))
+      },
+    }
+    const a = env.addPeer('a', { stateSeal: seal })
+    await a.writeVault(mkVault([mkEntry('x1', { note: 'base' })]))
+    expect(notBusy(await sync(a)).action).toBe('uploaded')
+    await edit(a, (v) => { findEntry(v, 'x1').note = 'A-after-dek'; v.updatedAt = 2001 })
+    // 模拟换 DEK：旧密文无法被新 seal 解开
+    prefix = 'dek2:'
+    const res = await sync(a)
+    expect(res.action).not.toBe('busy')
+    await drain([a])
+    const va = await a.readVault()
+    const metaJson = JSON.stringify((await a.readState()).workingMeta)
+    // 换 DEK 导致状态不可读：本地 vault 改动不丢（最终 vault 或冲突记录可追溯），不静默丢失
+    expect(findEntry(va, 'x1').note === 'A-after-dek' || metaJson.includes('A-after-dek')).toBe(true)
+    expect(va.entries.some((e) => e.uuid === 'x1')).toBe(true)
+    expect((await a.readState()).localHead).not.toBeNull()
+    assertNoRefToMissing(env)
+  })
+})
+
+describe('J-05 四个崩溃点冻结重启：本地改动不丢、无 ref→missing、最终收敛', () => {
+  it('本地提交写前 / 修订PUT后refPUT前 / 合并结果应用前 / 应用后状态保存前 四点冻结 restart 后均收敛', { timeout: 60_000 }, async () => {
+    const base = (): Vault => mkVault([mkEntry('x1', { note: 'base' }), mkEntry('y1', { note: 'y0', order: 1 })])
+
+    // (1) 本地提交写入前崩溃（修订 PUT 500 未提交）
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const b = env.addPeer('b')
+      await a.writeVault(base()); await sync(a); await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'j5-p1'; v.updatedAt = 2001 })
+      const rule = env.server.control.inject({ match: { method: 'PUT', path: /\/revisions\// }, action: { type: 'status', status: 500 } })
+      await expect(sync(a)).rejects.toThrow()
+      rule.dispose()
+      await a.restart()
+      expect((await sync(a)).action).not.toBe('busy')
+      await drain([a, b])
+      expect(await converged([a, b])).toBe(true)
+      expect(findEntry(await a.readVault(), 'x1').note).toBe('j5-p1')
+      assertNoRefToMissing(env)
+    }
+
+    // (2) 修订 PUT 成功后、ref PUT 前崩溃（ref PUT 500 未提交）+ restart
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const b = env.addPeer('b')
+      await a.writeVault(base()); await sync(a); await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'j5-p2'; v.updatedAt = 2002 })
+      const rule = env.server.control.inject({
+        match: { method: 'PUT', path: new RegExp(`/refs/${a.deviceId}\\.json$`) },
+        action: { type: 'status', status: 500 },
+      })
+      await expect(sync(a)).rejects.toThrow()
+      rule.dispose()
+      await a.restart()
+      expect((await sync(a)).action).not.toBe('busy')
+      await drain([a, b])
+      expect(await converged([a, b])).toBe(true)
+      expect(findEntry(await a.readVault(), 'x1').note).toBe('j5-p2')
+      assertNoRefToMissing(env)
+    }
+
+    // (3) 合并结果应用前崩溃（applyVaultJson 抛错）+ restart
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const b = env.addPeer('b')
+      await a.writeVault(base()); await sync(a); await sync(b)
+      await edit(b, (v) => { findEntry(v, 'y1').note = 'j5-p3-remote'; v.updatedAt = 2003 })
+      expect(notBusy(await sync(b)).action).toBe('uploaded')
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'j5-p3-local'; v.updatedAt = 2004 })
+      let failApply = true
+      await expect(
+        sync(a, {
+          applyVaultJson: async (json: string) => {
+            if (failApply) {
+              failApply = false
+              throw new Error('crash before apply')
+            }
+            await a.storage.set(VAULT_KEY, json)
+          },
+        }),
+      ).rejects.toThrow('crash before apply')
+      await a.restart()
+      expect((await sync(a)).action).not.toBe('busy')
+      await drain([a, b])
+      expect(await converged([a, b])).toBe(true)
+      const va = await a.readVault()
+      expect(findEntry(va, 'x1').note).toBe('j5-p3-local')
+      expect(findEntry(va, 'y1').note).toBe('j5-p3-remote')
+      assertNoRefToMissing(env)
+    }
+
+    // (4) 合并结果已应用、状态保存前崩溃（第二次 saveState 抛错）+ restart
+    {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const b = env.addPeer('b')
+      await a.writeVault(base()); await sync(a); await sync(b)
+      await edit(b, (v) => { findEntry(v, 'y1').note = 'j5-p4-remote'; v.updatedAt = 2005 })
+      expect(notBusy(await sync(b)).action).toBe('uploaded')
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'j5-p4-local'; v.updatedAt = 2006 })
+      let saveCalls = 0
+      await expect(
+        sync(a, {
+          saveState: async (state) => {
+            saveCalls += 1
+            if (saveCalls === 2) throw new Error('crash before state save')
+            await saveVersionedSyncState(a.storage, a.sourceId, state)
+          },
+        }),
+      ).rejects.toThrow('crash before state save')
+      expect(saveCalls).toBeGreaterThanOrEqual(2)
+      await a.restart()
+      expect((await sync(a)).action).not.toBe('busy')
+      await drain([a, b])
+      expect(await converged([a, b])).toBe(true)
+      const va = await a.readVault()
+      expect(findEntry(va, 'x1').note).toBe('j5-p4-local')
+      expect(findEntry(va, 'y1').note).toBe('j5-p4-remote')
+      assertNoRefToMissing(env)
+    }
   })
 })

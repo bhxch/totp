@@ -30,6 +30,7 @@ import {
   expectRevisionImmutable,
   expectZeroWrite,
 } from './helpers/webdavAssertions'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -42,6 +43,14 @@ async function makeEnv(opts?: Parameters<typeof createSyncEnv>[0]): Promise<Sync
   const env = await createSyncEnv(opts)
   envs.push(env)
   return env
+}
+
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({ instances: peers, server: env.server, ...opts })
 }
 
 function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
@@ -245,7 +254,7 @@ describe('N-02 KDF 档位与篡改参数钳制', () => {
 })
 
 describe('N-03 云端修订篡改：零云端写、本地不变、坏对象不删', () => {
-  it('bitflip/截断/替换信封字段/删字段/未知 format/文件内 id 不符：全部拒绝且零写', async () => {
+  it('bitflip/截断/替换信封字段/删字段/未知 format/文件内 id 不符：全部拒绝且零写', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const b = env.addPeer('b')
@@ -283,11 +292,12 @@ describe('N-03 云端修订篡改：零云端写、本地不变、坏对象不�
     env.server.seedObject(revPath, original)
     expect(notBusy(await sync(a)).action).toBe('downloaded')
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
   })
 })
 
 describe('N-04 错误口令：干净/脏本地均零云端写且状态不变，修正后无冲突副本', () => {
-  it('错误口令零 PUT/DELETE、状态与 vault 不变、远端密文不删；正确口令同步恢复且无冲突', async () => {
+  it('错误口令零 PUT/DELETE、状态与 vault 不变、远端密文不删；正确口令同步恢复且无冲突', { timeout: 30_000 }, async () => {
     for (const dirty of [false, true]) {
       const env = await makeEnv()
       const a = env.addPeer('a')
@@ -311,6 +321,7 @@ describe('N-04 错误口令：干净/脏本地均零云端写且状态不变，�
       expect(ok.conflicts).toEqual([])
       await sync(b)
       expect(await converged([a, b])).toBe(true)
+      await inv(env, [a, b])
       expect((await a.readVault()).entries.some((e) => e.uuid === 'y1')).toBe(true)
       if (dirty) expect(findEntry(await a.readVault(), 'x1').note).toBe('local')
     }
@@ -372,7 +383,7 @@ describe('N-05 恶意 ref key / 头值：忽略且不发越界请求、不影响
 })
 
 describe('N-06 修订不可变：每修订 key 最多一次 PUT 且字节不变；pending 重试不重复 PUT', () => {
-  it('多轮合并/冲突 + pull pending 发布失败重试：修订 PUT 均唯一且无 mock 违例', async () => {
+  it('多轮合并/冲突 + pull pending 发布失败重试：修订 PUT 均唯一且无 mock 违例', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     const b = env.addPeer('b')
@@ -395,6 +406,7 @@ describe('N-06 修订不可变：每修订 key 最多一次 PUT 且字节不变�
     expect(notBusy(await sync(a)).action).toBe('uploaded')
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     expectRevisionImmutable(env.server.log)
     expectNoViolations(env.server)
   })

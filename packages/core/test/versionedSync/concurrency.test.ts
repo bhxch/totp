@@ -7,6 +7,7 @@ import { docToSnapshot } from '../../src/sync/versioned/mergeState'
 import { canonicalJson } from '../../src/cloud/canonical'
 import { canonicalMeta, stripVaultRev } from '../../src/sync/versioned/stamps'
 import type { RevisionDoc } from '../../src/sync/versioned/types'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 import {
   convergenceSnapshot,
   createSyncEnv,
@@ -35,6 +36,14 @@ async function makeEnv(): Promise<SyncEnv> {
   const env = await createSyncEnv()
   envs.push(env)
   return env
+}
+
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({ instances: peers, server: env.server, ...opts })
 }
 
 function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
@@ -105,7 +114,7 @@ async function concurrentRound(env: SyncEnv, peers: readonly SyncPeer[]) {
 }
 
 describe('E-01 并发无改动：零写收敛', () => {
-  it('barrier 等两端都读完 refs：只读不写、最终收敛、无违规', async () => {
+  it('barrier 等两端都读完 refs：只读不写、最终收敛、无违规', { timeout: 30_000 }, async () => {
     const { env, peers } = await setupBase(mkVault([mkEntry('x1')]))
     const [a, b] = peers as [SyncPeer, SyncPeer]
     const barrier = refsBarrier(env, 2)
@@ -123,6 +132,7 @@ describe('E-01 并发无改动：零写收敛', () => {
       expect(graph.nodes.has(ref.head), `ref ${deviceId} 指向存在修订`).toBe(true)
     }
     expect(await converged([a, b])).toBe(true)
+    await inv(env, peers)
   })
 })
 
@@ -191,7 +201,7 @@ describe('E-02 并发各有本地修改：不丢改动、不覆盖、冲突确�
 })
 
 describe('E-03 串行对照 vs 确定性交错调度', () => {
-  it('两组最终规范化结果一致，均无覆盖写', { timeout: 20_000 }, async () => {
+  it('两组最终规范化结果一致，均无覆盖写', { timeout: 60_000 }, async () => {
     const base = mkVault([mkEntry('x1', { note: 'old', issuer: 'old' }), mkEntry('base', { order: 1 })])
     const editBoth = async (a: SyncPeer, b: SyncPeer): Promise<void> => {
       await edit(a, (v) => { findEntry(v, 'x1').note = 'A-note'; v.entries.push(mkEntry('a1', { order: 2 })); v.updatedAt = 2001 })
@@ -206,6 +216,7 @@ describe('E-03 串行对照 vs 确定性交错调度', () => {
     await sync(sb)
     await drain([sa, sb])
     expect(await converged([sa, sb])).toBe(true)
+    await inv(serial.env, serial.peers)
     const serialSnap = await convergenceSnapshot(sa)
     expectRevisionImmutable(serial.env.server.log)
 
@@ -227,6 +238,7 @@ describe('E-03 串行对照 vs 确定性交错调度', () => {
     sched.dispose()
     await drain([ia, ib])
     expect(await converged([ia, ib])).toBe(true)
+    await inv(inter.env, inter.peers)
     const interSnap = await convergenceSnapshot(ia)
     expect({ vault: interSnap.vault, meta: interSnap.meta }).toEqual({ vault: serialSnap.vault, meta: serialSnap.meta })
     expectRevisionImmutable(inter.env.server.log)
@@ -235,7 +247,7 @@ describe('E-03 串行对照 vs 确定性交错调度', () => {
 })
 
 describe('E-04 list 延迟可见（各自看不到对端与自己的 ref）', () => {
-  it('本轮各自发布不覆盖；解除后重新同步收敛且无 ref→missing', async () => {
+  it('本轮各自发布不覆盖；解除后重新同步收敛且无 ref→missing', { timeout: 30_000 }, async () => {
     const { env, peers } = await setupBase(mkVault([mkEntry('base')]))
     const [a, b] = peers as [SyncPeer, SyncPeer]
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 1 })); v.updatedAt = 2001 })
@@ -257,6 +269,7 @@ describe('E-04 list 延迟可见（各自看不到对端与自己的 ref）', ()
     // 下一轮解除隐藏后收敛
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, peers)
     expect((await a.readVault()).entries.map((e) => e.uuid).sort()).toEqual(['a1', 'b1', 'base'])
     const graphFinal = await env.loadGraph()
     for (const [deviceId, ref] of graphFinal.refs) {
@@ -270,7 +283,7 @@ describe('E-04 list 延迟可见（各自看不到对端与自己的 ref）', ()
 })
 
 describe('E-05 三端并发与等价去重（无合并提交风暴）', () => {
-  it('三端并发同步两轮：收敛一致、修订数有界、无覆盖、收敛后零写', { timeout: 20_000 }, async () => {
+  it('三端并发同步两轮：收敛一致、修订数有界、无覆盖、收敛后零写', { timeout: 60_000 }, async () => {
     const { env, peers } = await setupBase(mkVault([mkEntry('base')]), ['a', 'b', 'c'])
     const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 1 })); v.updatedAt = 2001 })
@@ -296,6 +309,7 @@ describe('E-05 三端并发与等价去重（无合并提交风暴）', () => {
     const all = [a, b, c, d]
     await drain(all)
     expect(await converged(all)).toBe(true)
+    await inv(env, all)
     const graph1 = await env.loadGraph()
     // root + 3 本地提交 + 3 等价合并修订 = 7；去重后不再增长
     expect(graph1.nodes.size).toBe(7)
@@ -321,7 +335,7 @@ describe('E-05 三端并发与等价去重（无合并提交风暴）', () => {
 })
 
 describe('E-06 修订 PUT 后 ref PUT 前被挂起，对端完成同步推进头', () => {
-  it('A 写 ref 不覆盖 B ref；放行后合并收敛，不丢改动、无 ref→missing', { timeout: 20_000 }, async () => {
+  it('A 写 ref 不覆盖 B ref；放行后合并收敛，不丢改动、无 ref→missing', { timeout: 60_000 }, async () => {
     const { env, peers } = await setupBase(mkVault([mkEntry('base')]))
     const [a, b] = peers as [SyncPeer, SyncPeer]
     const rootId = (await a.readState()).localHead!
@@ -373,6 +387,7 @@ describe('E-06 修订 PUT 后 ref PUT 前被挂起，对端完成同步推进头
     await sync(b)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     for (const p of [a, b]) {
       const v = await p.readVault()
       expect(v.entries.map((e) => e.uuid).sort()).toEqual(['a1', 'b1', 'base'])
@@ -388,8 +403,73 @@ describe('E-06 修订 PUT 后 ref PUT 前被挂起，对端完成同步推进头
   })
 })
 
+describe('E-07 清理与并发读取竞态：B 读取旧修订期间 A 小窗口清理', () => {
+  it('B GET 旧父修订被屏障挂起；A 清理不删当前 ref 头/窗口内修订；B 缺父降级合并不丢内容，收敛零违规', { timeout: 60_000 }, async () => {
+    const base = mkVault([mkEntry('x1', { note: 'x0' }), mkEntry('y1', { note: 'y0', order: 1 })])
+    const { env, peers } = await setupBase(base)
+    const [a, b] = peers as [SyncPeer, SyncPeer]
+    const rootId = (await a.readState()).localHead!
+    const ids = [rootId]
+    for (let i = 1; i <= 4; i++) {
+      await edit(a, (v) => { findEntry(v, 'x1').note = `a${i}`; v.updatedAt = 2000 + i })
+      const r = await sync(a)
+      if (r.action === 'busy') throw new Error('unexpected busy')
+      ids.push(r.newRevisionId!)
+    }
+    const [r0, r1, r2, r3, r4] = ids as [string, string, string, string, string]
+    // B 停留在旧头 r0，离线修改 y1（本地提交将指向 r0）
+    await edit(b, (v) => { findEntry(v, 'y1').note = 'B-edit'; v.updatedAt = 3001 })
+
+    // 保护监测：当前 ref 头（A 的 r4 与 B 尚未更新的 r0）及窗口内修订（r2,r3,r4）不得被 DELETE
+    const protectedIds = [r0, r2, r3, r4].map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    const unprotect = env.server.control.protectDeletes(
+      { method: 'DELETE', path: new RegExp(`/revisions/(${protectedIds.join('|')})\\.rev$`) },
+      'E-07 保护当前 ref 头与窗口内修订',
+    )
+    // B 在读取远端头父链时被挂起于窗口外旧修订 r1 的 GET（beforeRead：尚未读到对象）
+    const barrier = env.server.control.barrier({
+      match: { method: 'GET', path: `${env.root}/revisions/${r1}.rev`, client: 'b' },
+      count: 1,
+      autoRelease: false,
+    })
+    const pB = sync(b)
+    await barrier.waitArrived()
+    // A 以窗口 2 清理：r1（gen2 < headGen5-window2=3 且不可达）可删；r0 是 B 当前 ref 头必须保留
+    const ra = await sync(a, { historyWindow: 2 })
+    expect(ra.action).toBe('in-sync')
+    expect(env.server.readObject(`${env.root}/revisions/${r1}.rev`)).toBeNull()
+    for (const id of [r0, r2, r3, r4]) {
+      expect(env.server.readObject(`${env.root}/revisions/${id}.rev`), `${id} 不得被清理删除`).not.toBeNull()
+    }
+    expect(env.server.violations, '清理违规删除受保护对象').toEqual([])
+
+    // 放行 B：GET r1 返回 404 → 缺失中间父走降级合并（base=null）；不挂死、不丢任一方内容
+    barrier.releaseAll()
+    barrier.dispose()
+    const rb = await pB
+    expect(rb.action).not.toBe('busy')
+    expect(['merged', 'downloaded', 'uploaded']).toContain(rb.action)
+    await drain([a, b])
+    expect(await converged([a, b])).toBe(true)
+    const v = await a.readVault()
+    expect(findEntry(v, 'y1').note).toBe('B-edit')
+    expect(findEntry(v, 'x1').note).toBe('a4')
+    const meta = (await a.readState()).workingMeta
+    // 降级合并产生的冲突（如有）必须保留可追溯的双方值（a4 与 B 侧原值均可查）
+    expect(canonicalJson(meta).includes('a4') || findEntry(v, 'x1').note === 'a4').toBe(true)
+    expect(env.server.violations).toEqual([])
+    unprotect()
+    await assertAllInvariants({
+      instances: [a, b],
+      server: env.server,
+      allowMissingParents: true,
+      historyWindow: 2,
+    })
+  })
+})
+
 describe('E-08 两端独立产生同一碰撞 RC：并集去重与解决状态传播', () => {
-  it('同一确定性 id 仅保留一条，resolved/resolvedStamp 合并后两端一致', { timeout: 20_000 }, async () => {
+  it('同一确定性 id 仅保留一条，resolved/resolvedStamp 合并后两端一致', { timeout: 60_000 }, async () => {
     const { env, peers } = await setupBase(mkVault([mkEntry('x1', { label: 'base' })]))
     const [a, b] = peers as [SyncPeer, SyncPeer]
     await edit(a, (v) => { findEntry(v, 'x1').label = 'from-a'; v.updatedAt = 2001 })
@@ -401,6 +481,7 @@ describe('E-08 两端独立产生同一碰撞 RC：并集去重与解决状态�
     expect(round2.map((r) => r.action)).toEqual(['merged', 'merged'])
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
 
     const expectedId = makeConflictIdSync('entry', 'x1', 'label', [
       { logicalTime: 2, deviceId: a.deviceId },

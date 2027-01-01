@@ -5,6 +5,7 @@ import type { OtpEntry, Tag, Vault } from '../../src/model'
 import type { SyncPeer } from './helpers/syncFixture'
 import { createSyncEnv, edit, sync, converged, drain, type SyncEnv } from './helpers/syncFixture'
 import { expectZeroWrite } from './helpers/webdavAssertions'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -16,6 +17,14 @@ async function makeEnv(): Promise<SyncEnv> {
   const env = await createSyncEnv()
   envs.push(env)
   return env
+}
+
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({ instances: peers, server: env.server, ...opts })
 }
 
 function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
@@ -70,7 +79,7 @@ function entryIds(vault: Vault): string[] {
 }
 
 describe('H-01 新实例仅凭当前头快照/墓碑同步，不复活已删条目', () => {
-  it('C 从零同步不含已删 X；C 新增后再同步仍不复活 X，墓碑一致', async () => {
+  it('C 从零同步不含已删 X；C 新增后再同步仍不复活 X，墓碑一致', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x'), mkEntry('o', { order: 1 })], [mkTag('t1', 'Work')]))
     await edit(a, (v) => { v.entries = v.entries.filter((e) => e.uuid !== 'x') })
     const deleted = notBusy(await sync(a))
@@ -90,6 +99,7 @@ describe('H-01 新实例仅凭当前头快照/墓碑同步，不复活已删条�
     expect(rc2.state.headDoc!.tombstones).toContainEqual(tombstone)
     await drain([a, b, c])
     expect(await converged([a, b, c])).toBe(true)
+    await inv(env, [a, b, c])
     const states = await Promise.all([a, b, c].map((p) => p.readState()))
     for (const s of states) expect(s.workingMeta.tombstones).toContainEqual(tombstone)
     expect(entryIds(await a.readVault())).toEqual(['n1', 'o'])
@@ -98,7 +108,7 @@ describe('H-01 新实例仅凭当前头快照/墓碑同步，不复活已删条�
 })
 
 describe('H-02 祖先缺失降级 + 墓碑：删/改碰撞不静默复活也不静默丢失', () => {
-  it('B 不知删除而修改 X，base 不可得走降级：X 被删除且 B 的修改保留在冲突记录中', async () => {
+  it('B 不知删除而修改 X，base 不可得走降级：X 被删除且 B 的修改保留在冲突记录中', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x', { note: 'base-note' })]))
     // A: R -> A1（改 issuer）-> D（删 X）；随后删除 A1 使 B 的所需祖先不可得
     await edit(a, (v) => { findEntry(v, 'x').issuer = 'a1'; v.updatedAt = 2001 })
@@ -122,6 +132,7 @@ describe('H-02 祖先缺失降级 + 墓碑：删/改碰撞不静默复活也不�
     // A 同步收敛，两端墓碑与冲突一致，后续稳定
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b], { allowMissingParents: true, historyWindow: 0 })
     const sa = await a.readState()
     const sb = await b.readState()
     expect(sb.workingMeta.tombstones).toContainEqual(tomb)
@@ -135,8 +146,8 @@ describe('H-02 祖先缺失降级 + 墓碑：删/改碰撞不静默复活也不�
 })
 
 describe('H-03 双方都删与重建同 uuid', () => {
-  it('双方都删 X/T 后墓碑一致；A 同 uuid 重建 X 移除墓碑并保留新内容', async () => {
-    const { a, b } = await setupBase(mkVault([mkEntry('x'), mkEntry('o', { order: 1 })], [mkTag('t1', 'Work')]))
+  it('双方都删 X/T 后墓碑一致；A 同 uuid 重建 X 移除墓碑并保留新内容', { timeout: 30_000 }, async () => {
+    const { env, a, b } = await setupBase(mkVault([mkEntry('x'), mkEntry('o', { order: 1 })], [mkTag('t1', 'Work')]))
     await edit(a, (v) => {
       v.entries = v.entries.filter((e) => e.uuid !== 'x')
       v.tags = []
@@ -149,6 +160,7 @@ describe('H-03 双方都删与重建同 uuid', () => {
     })
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     const sa = await a.readState()
     const tombX = sa.workingMeta.tombstones.find((t) => t.kind === 'entry' && t.id === 'x')
     const tombT = sa.workingMeta.tombstones.find((t) => t.kind === 'tag' && t.id === 't1')
@@ -166,6 +178,7 @@ describe('H-03 双方都删与重建同 uuid', () => {
     expect(r.state.headDoc!.tombstones.some((t) => t.kind === 'tag' && t.id === 't1')).toBe(true)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     const vb = await b.readVault()
     expect(findEntry(vb, 'x').note).toBe('reborn')
     expect(findEntry(vb, 'x').order).toBe(9)
@@ -175,7 +188,7 @@ describe('H-03 双方都删与重建同 uuid', () => {
 })
 
 describe('H-04 墓碑随快照复制且清理不丢墓碑', () => {
-  it('连续多轮修订 + 历史清理删除旧修订后，最新头仍保留墓碑且新实例不复活', async () => {
+  it('连续多轮修订 + 历史清理删除旧修订后，最新头仍保留墓碑且新实例不复活', { timeout: 30_000 }, async () => {
     const env = await makeEnv()
     const a = env.addPeer('a')
     await a.writeVault(mkVault([mkEntry('x'), mkEntry('o', { order: 1 })]))
@@ -208,14 +221,15 @@ describe('H-04 墓碑随快照复制且清理不丢墓碑', () => {
     await edit(b, (v) => { v.entries.push(mkEntry('n1', { order: 2 })) })
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b], { allowMissingParents: true, historyWindow: 2 })
     expect((await a.readVault()).entries.some((e) => e.uuid === 'x')).toBe(false)
     expect((await a.readState()).workingMeta.tombstones).toContainEqual(tomb)
   })
 })
 
 describe('H-05 标签墓碑生命周期', () => {
-  it('删除/重建标签墓碑与条目一致；引用该标签的条目 tagIds 不损坏', async () => {
-    const { a, b } = await setupBase(mkVault([mkEntry('e1', { tagIds: ['t1'] })], [mkTag('t1', 'Work')]))
+  it('删除/重建标签墓碑与条目一致；引用该标签的条目 tagIds 不损坏', { timeout: 30_000 }, async () => {
+    const { env, a, b } = await setupBase(mkVault([mkEntry('e1', { tagIds: ['t1'] })], [mkTag('t1', 'Work')]))
     await edit(a, (v) => { v.tags = []; v.updatedAt = 2001 })
     const del = notBusy(await sync(a))
     const tomb = del.state.headDoc!.tombstones.find((t) => t.kind === 'tag' && t.id === 't1')!
@@ -223,6 +237,7 @@ describe('H-05 标签墓碑生命周期', () => {
     expect(findEntry(del.state.headDoc!.vault, 'e1').tagIds).toEqual(['t1'])
     notBusy(await sync(b))
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b])
     expect((await b.readVault()).tags).toEqual([])
     expect((await b.readState()).workingMeta.tombstones).toContainEqual(tomb)
     expect(findEntry(await b.readVault(), 'e1').tagIds).toEqual(['t1'])
@@ -247,7 +262,7 @@ describe('H-05 标签墓碑生命周期', () => {
 })
 
 describe('H-06 降级 base 不可得：逐字段比较、冲突与胜者全序', () => {
-  it('同 id 双方不同字段/同字段不同值：相同字段直用、不同字段记 RC、胜者按 stamp 全序', async () => {
+  it('同 id 双方不同字段/同字段不同值：相同字段直用、不同字段记 RC、胜者按 stamp 全序', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(
       mkVault([mkEntry('x', { issuer: 'I', label: 'L', note: 'N' })]),
     )
@@ -293,6 +308,7 @@ describe('H-06 降级 base 不可得：逐字段比较、冲突与胜者全序',
     // 两端收敛一致（冲突与值）
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b], { allowMissingParents: true, historyWindow: 0 })
     expect(findEntry(await a.readVault(), 'x').issuer).toBe('B-issuer')
     expect(findEntry(await a.readVault(), 'x').note).toBe('A-note')
     expect(findEntry(await a.readVault(), 'x').label).toBe('B-label')
@@ -313,7 +329,7 @@ describe('H-06 降级 base 不可得：逐字段比较、冲突与胜者全序',
 })
 
 describe('H-07 降级 base 不可得：缺失不推断删除（并集），与墓碑删除对照', () => {
-  it('仅一侧有 X/Y 均保留、双方都没有的 Z 不产生；有墓碑的 D 被删除并记 RC', async () => {
+  it('仅一侧有 X/Y 均保留、双方都没有的 Z 不产生；有墓碑的 D 被删除并记 RC', { timeout: 30_000 }, async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('d', { note: 'root-d' })]))
     // A: R -> A1(加 tmp) -> AX(加 X + 删 D)；删除 A1 造成降级
     await edit(a, (v) => { v.entries.push(mkEntry('tmp', { order: 1 })); v.updatedAt = 2001 })
@@ -346,6 +362,7 @@ describe('H-07 降级 base 不可得：缺失不推断删除（并集），与�
     // A 收敛且内容不丢
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, [a, b], { allowMissingParents: true, historyWindow: 0 })
     const va = await a.readVault()
     expect(va.entries.map((e) => e.uuid).sort()).toEqual(ids)
     expect([(await a.readState()).localHead, (await b.readState()).localHead].every(Boolean)).toBe(true)

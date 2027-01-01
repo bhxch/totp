@@ -295,7 +295,7 @@ describe('G-04 快进反例：本地脏 / 两个远端头 / 分叉头必须合�
   })
 
   it('(c) 分叉头（本地脏 + 远端不相关分支）：产生 MR，不丢任一方改动', async () => {
-    const { env, peers } = await setupPeers(mkVault([mkEntry('e1')]), ['a', 'b'])
+    const { peers } = await setupPeers(mkVault([mkEntry('e1')]), ['a', 'b'])
     const [a, b] = peers as [SyncPeer, SyncPeer]
     await edit(a, (v) => { v.entries.push(mkEntry('a1', { order: 1 })); v.updatedAt = 2001 })
     await edit(b, (v) => { v.entries.push(mkEntry('b1', { order: 2 })); v.updatedAt = 2002 })
@@ -575,8 +575,6 @@ describe('G-11 恶意/损坏图：自父、互指环、重复父、缺失父、�
       new TextEncoder().encode(JSON.stringify({ format: 1, head: 'bad-self', updatedAt: 1 })),
     )
     const p = env.addPeer('p')
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    void warn
     const mark = env.server.mark()
     await expect(sync(p)).rejects.toThrow(/修订/)
     expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
@@ -677,5 +675,44 @@ describe('G-11 恶意/损坏图：自父、互指环、重复父、缺失父、�
     expect((await p.readState()).localHead).toBe(prev)
     expect((await p.readVault()).entries.map((e) => e.uuid)).toEqual(['deep-entry'])
     expectNoViolations(env.server)
+  })
+})
+
+describe('G-11/M7 环 ref 头纳入 GC 保护（小窗口暴露）', () => {
+  it('环 ref 头不作为合并输入但引擎清理不将其当垃圾删除；窗口外旧历史仍正常回收', { timeout: 30_000 }, async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(mkVault([mkEntry('base', { note: '0' })]))
+    const rootId = notBusy(await sync(a)).newRevisionId!
+    for (let i = 1; i <= 5; i++) {
+      await edit(a, (v) => { findEntry(v, 'base').note = `r${i}`; v.updatedAt = 2000 + i })
+      notBusy(await sync(a))
+    }
+    // 恶意/损坏的互指环修订（generation=1，远低于 headGen-window 保护阈值，若无保护会被当垃圾删除）
+    const cycA = makeDoc('m7-cyc-a', ['m7-cyc-b'], 1, 1, 'dev-cycle', mkVault([mkEntry('cycle-a')]))
+    const cycB = makeDoc('m7-cyc-b', ['m7-cyc-a'], 1, 1, 'dev-cycle', mkVault([mkEntry('cycle-b')]))
+    env.server.seedObject(`${env.root}/revisions/m7-cyc-a.rev`, await encodeRawDoc(cycA, env.password))
+    env.server.seedObject(`${env.root}/revisions/m7-cyc-b.rev`, await encodeRawDoc(cycB, env.password))
+    env.server.seedObject(
+      `${env.root}/refs/dev-cycle.json`,
+      new TextEncoder().encode(JSON.stringify({ format: 1, head: 'm7-cyc-a', updatedAt: 1 })),
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    // 小窗口 2 触发真实 GC（headGen=6，保护阈值 4）：根修订 gen1 回收，证明清理已运行
+    const res = notBusy(await sync(a, { historyWindow: 2 }))
+    expect(res.action).toBe('in-sync')
+    expect(env.server.readObject(`${env.root}/revisions/${rootId}.rev`)).toBeNull()
+    expect(warn.mock.calls.map((c) => c.map(String).join(' ')).some((m) => m.includes('环'))).toBe(true)
+    // 环 ref 头及其环内祖先被 GC 保护，不被删除
+    expect(env.server.readObject(`${env.root}/revisions/m7-cyc-a.rev`)).not.toBeNull()
+    expect(env.server.readObject(`${env.root}/revisions/m7-cyc-b.rev`)).not.toBeNull()
+    // 环内容未进入本地 vault；再次同步仍保留且零写
+    const vault = await a.readVault()
+    expect(vault.entries.some((e) => e.uuid === 'cycle-a' || e.uuid === 'cycle-b')).toBe(false)
+    const mark = env.server.mark()
+    expect(notBusy(await sync(a, { historyWindow: 2 })).action).toBe('in-sync')
+    expectZeroWrite(env.server, mark)
+    expect(env.server.readObject(`${env.root}/revisions/m7-cyc-a.rev`)).not.toBeNull()
+    expect(env.server.readObject(`${env.root}/revisions/m7-cyc-b.rev`)).not.toBeNull()
   })
 })

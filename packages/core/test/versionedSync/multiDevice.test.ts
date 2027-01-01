@@ -13,6 +13,7 @@ import {
   type SyncPeer,
 } from './helpers/syncFixture'
 import { expectZeroWrite } from './helpers/webdavAssertions'
+import { assertAllInvariants, type InvariantOptions } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -24,6 +25,14 @@ async function makeEnv(): Promise<SyncEnv> {
   const env = await createSyncEnv()
   envs.push(env)
   return env
+}
+
+async function inv(
+  env: SyncEnv,
+  peers: readonly SyncPeer[],
+  opts: Omit<InvariantOptions, 'instances' | 'server'> = {},
+): Promise<void> {
+  await assertAllInvariants({ instances: peers, server: env.server, ...opts })
 }
 
 function mkEntry(uuid: string, overrides: Partial<OtpEntry> = {}): OtpEntry {
@@ -92,7 +101,7 @@ async function syncIsolated(
 }
 
 describe('D-01 三方离线改不同条目/字段', () => {
-  it('A→B→C 同步并排空：三方收敛、全部改动存在、无 RC、墓碑一致', async () => {
+  it('A→B→C 同步并排空：三方收敛、全部改动存在、无 RC、墓碑一致', { timeout: 30_000 }, async () => {
     const base = mkVault([
       mkEntry('e1', { note: '1' }),
       mkEntry('e2', { note: '2', order: 1 }),
@@ -108,6 +117,7 @@ describe('D-01 三方离线改不同条目/字段', () => {
     await sync(c)
     await drain([a, b, c])
     expect(await converged([a, b, c])).toBe(true)
+    await inv(env, peers)
     for (const p of peers) {
       const v = await p.readVault()
       expect(findEntry(v, 'e1').note).toBe('A')
@@ -127,7 +137,7 @@ describe('D-01 三方离线改不同条目/字段', () => {
 })
 
 describe('D-02 三方含冲突/删改/标签：同步顺序无关且三方收敛', () => {
-  it('顺序 A→B→C、C→B→A、三端并发 barrier：规范化 vault/meta/冲突完全一致', { timeout: 30_000 }, async () => {
+  it('顺序 A→B→C、C→B→A、三端并发 barrier：规范化 vault/meta/冲突完全一致', { timeout: 90_000 }, async () => {
     const base = mkVault(
       [mkEntry('x1', { note: 'x-base' }), mkEntry('y1', { label: 'y-base', order: 1 }), mkEntry('z1', { order: 2 })],
       [mkTag('t0', 'Zero')],
@@ -219,6 +229,7 @@ describe('D-02 三方含冲突/删改/标签：同步顺序无关且三方收敛
       expect(round2.every((r) => r.action === 'merged')).toBe(true)
       await drain([a, b, c])
       expect(await converged([a, b, c])).toBe(true)
+      await inv(env, peers)
       const snap = await convergenceSnapshot(a)
       snapshots.push({ vault: snap.vault, meta: snap.meta })
     }
@@ -380,7 +391,7 @@ describe('D-04 长离线双端多轮编辑 + 冲突解决传播', () => {
 })
 
 describe('D-05 离线批量编辑以单修订发布且不丢对端改动', () => {
-  it('A 离线增 3/改 2/删 2 一次同步发布单修订与墓碑；B 的本地未发布改动保留', async () => {
+  it('A 离线增 3/改 2/删 2 一次同步发布单修订与墓碑；B 的本地未发布改动保留', { timeout: 30_000 }, async () => {
     const entries: OtpEntry[] = []
     for (let i = 1; i <= 7; i++) entries.push(mkEntry(`e${i}`, { order: i }))
     const base = mkVault(entries)
@@ -417,6 +428,7 @@ describe('D-05 离线批量编辑以单修订发布且不丢对端改动', () =>
     await sync(b)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, peers)
     for (const p of [a, b]) {
       const v = await p.readVault()
       expect(findEntry(v, 'e1').note).toBe('A-e1')
@@ -433,7 +445,7 @@ describe('D-05 离线批量编辑以单修订发布且不丢对端改动', () =>
 })
 
 describe('D-06 三端各自新头时仅同步 A：合并修订父集与代数正确', () => {
-  it('A 生成 parents=[A旧头,B头,C头] 的 MR；generation/logicalTime 正确，随后排空收敛', async () => {
+  it('A 生成 parents=[A旧头,B头,C头] 的 MR；generation/logicalTime 正确，随后排空收敛', { timeout: 30_000 }, async () => {
     const base = mkVault([mkEntry('base')])
     const { env, peers } = await setupPeers(base, ['a', 'b', 'c'])
     const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
@@ -469,6 +481,7 @@ describe('D-06 三端各自新头时仅同步 A：合并修订父集与代数正
 
     await drain([a, b, c])
     expect(await converged([a, b, c])).toBe(true)
+    await inv(env, peers)
     for (const p of peers) {
       const v = await p.readVault()
       expect(v.entries.map((e) => e.uuid).sort()).toEqual(['a1', 'b1', 'base', 'c1'])
@@ -478,7 +491,7 @@ describe('D-06 三端各自新头时仅同步 A：合并修订父集与代数正
 })
 
 describe('D-07 历史清理后缺失祖先：降级合并不失败、墓碑生效、内容不丢', () => {
-  it('A 落后且共享父链被删：base 降级为 null 的合并仍保留改动并传播删除，重复同步稳定', async () => {
+  it('A 落后且共享父链被删：base 降级为 null 的合并仍保留改动并传播删除，重复同步稳定', { timeout: 30_000 }, async () => {
     const base = mkVault([
       mkEntry('x1', { label: 'x' }),
       mkEntry('y1', { note: 'y' }),
@@ -538,6 +551,7 @@ describe('D-07 历史清理后缺失祖先：降级合并不失败、墓碑生�
     await sync(b)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
+    await inv(env, peers, { allowMissingParents: true, historyWindow: 0 })
     for (const p of [a, b]) {
       const v = await p.readVault()
       expect(v.entries.map((e) => e.uuid).sort()).toEqual(['w1', 'x1', 'y1'])
@@ -550,7 +564,7 @@ describe('D-07 历史清理后缺失祖先：降级合并不失败、墓碑生�
 })
 
 describe('补充：新空实例首次同步并入多个独立远端头（无本地头）', () => {
-  it('localHead=null 三方分支合并：临时节点 id 避让已存在修订，创建合并修订并可排空收敛', { timeout: 20_000 }, async () => {
+  it('localHead=null 三方分支合并：临时节点 id 避让已存在修订，创建合并修订并可排空收敛', { timeout: 30_000 }, async () => {
     const base = mkVault([mkEntry('base')])
     const { env, peers } = await setupPeers(base, ['a', 'b', 'c'])
     const [a, b, c] = peers as [SyncPeer, SyncPeer, SyncPeer]
@@ -586,6 +600,7 @@ describe('补充：新空实例首次同步并入多个独立远端头（无本�
 
     await drain([a, b, c, e])
     expect(await converged([a, b, c, e])).toBe(true)
+    await inv(env, peers)
     for (const p of [a, b, c, e]) {
       expect((await p.readState()).localHead).toBe(mrId)
       expect((await p.readVault()).entries.map((en) => en.uuid).sort()).toEqual(['base', 'x1', 'x2', 'x3'])

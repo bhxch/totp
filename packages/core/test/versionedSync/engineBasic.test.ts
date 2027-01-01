@@ -25,6 +25,7 @@ import {
   type SyncEnv,
 } from './helpers/syncFixture'
 import { expectZeroWrite, putCounts } from './helpers/webdavAssertions'
+import { assertAllInvariants } from './helpers/invariants'
 
 const envs: SyncEnv[] = []
 
@@ -465,6 +466,45 @@ describe('B-08 同上下文并发调用', () => {
     expect(graph.ids()).toHaveLength(1)
     const res = await sync(a)
     expect(res.action).toBe('in-sync')
+  })
+})
+
+describe('B-09 连续 5 次本地编辑后单次同步', () => {
+  it('只产生一个含最终快照的本地提交，字段 stamps 反映最后变更；重复同步零写', async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    await a.writeVault(mkVault([mkEntry('x1', { note: 'n0', issuer: 'i0' }), mkEntry('d1', { order: 1 })]))
+    await sync(a)
+    const before = (await a.readState()).headDoc!
+    await edit(a, (v) => { findEntry(v, 'x1').note = 'n1'; v.updatedAt = 2001 })
+    await edit(a, (v) => { findEntry(v, 'x1').note = 'n2'; v.updatedAt = 2002 })
+    await edit(a, (v) => { findEntry(v, 'x1').issuer = 'i1'; v.updatedAt = 2003 })
+    await edit(a, (v) => { v.entries.push(mkEntry('n1', { order: 2 })); v.updatedAt = 2004 })
+    await edit(a, (v) => { v.entries = v.entries.filter((e) => e.uuid !== 'd1'); v.updatedAt = 2005 })
+    const mark = env.server.mark()
+    const res = await sync(a)
+    expect(res.action).toBe('uploaded')
+    if (res.action === 'busy') throw new Error('unexpected busy')
+    const newId = res.newRevisionId!
+    expect(putCounts(env.server.since(mark), /\/revisions\//)).toEqual({
+      [`${env.root}/revisions/${newId}.rev`]: 1,
+    })
+    const doc = (await a.readState()).headDoc!
+    expect(doc.parents).toEqual([before.id])
+    expect(doc.vault.entries.map((e) => e.uuid).sort()).toEqual(['n1', 'x1'])
+    expect(findEntry(doc.vault, 'x1').note).toBe('n2')
+    expect(findEntry(doc.vault, 'x1').issuer).toBe('i1')
+    const commit = { logicalTime: before.logicalTime + 1, deviceId: a.deviceId }
+    expect(doc.stamps.entries['x1']!.fields.note).toEqual(commit)
+    expect(doc.stamps.entries['x1']!.fields.issuer).toEqual(commit)
+    expect(doc.stamps.entries['n1']!.present).toEqual(commit)
+    expect(doc.tombstones).toContainEqual({ kind: 'entry', id: 'd1', stamp: commit })
+    // 只新增一个修订（root + 1）
+    expect((await env.loadGraph()).nodes.size).toBe(2)
+    const mark2 = env.server.mark()
+    expect((await sync(a)).action).toBe('in-sync')
+    expectZeroWrite(env.server, mark2)
+    await assertAllInvariants({ instances: [a], server: env.server })
   })
 })
 

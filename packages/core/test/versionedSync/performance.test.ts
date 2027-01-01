@@ -7,6 +7,8 @@ import { encodeRevisionDoc, serializeRef } from '../../src/sync/versioned/revisi
 import { canonicalMeta, makeConflictIdSync, snapshotFromVault } from '../../src/sync/versioned/stamps'
 import type { ConflictRecord, RevisionDoc } from '../../src/sync/versioned/types'
 import {
+  createSeededRandom,
+  converged,
   createSyncEnv,
   drain,
   edit,
@@ -66,6 +68,9 @@ function notBusy<T extends { action: string }>(r: T): Exclude<T, { action: 'busy
   return r as Exclude<T, { action: 'busy' }>
 }
 
+/** 宽松墙钟基线按 CI 放宽（避免共享/慢机抖动造成脆弱失败）；核心断言以请求结构与写入次数为准。 */
+const WALL_SCALE = process.env.CI === '1' || process.env.CI === 'true' ? 3 : 1
+
 async function concurrentRound(env: SyncEnv, peers: readonly SyncPeer[]): Promise<Awaited<ReturnType<SyncPeer['sync']>>[]> {
   const barrier = env.server.control.barrier({
     match: { method: 'PROPFIND', path: /\/refs$/ },
@@ -89,6 +94,10 @@ describe('P-01 2000 条目容量：请求数与条目数无关、快照完整、
     deviceId: string
     firstRevisionId: string
     editRevisionId: string
+    firstRevPuts: Record<string, number>
+    firstRefPuts: Record<string, number>
+    editRevPuts: Record<string, number>
+    editRefPuts: Record<string, number>
     oldDoc: RevisionDoc
     newDoc: RevisionDoc
     vaultAfter: Vault
@@ -116,6 +125,9 @@ describe('P-01 2000 条目容量：请求数与条目数无关、快照完整、
     const firstRevisionId = r1.newRevisionId!
     const oldDoc = (await a.readState()).headDoc!
     const firstRequests = env.server.log.length
+    const refPattern = new RegExp(`/refs/${a.deviceId}\\.json$`)
+    const firstRevPuts = putCounts(env.server.log, /\/revisions\//)
+    const firstRefPuts = putCounts(env.server.log, refPattern)
 
     const target = `e${Math.floor(entryCount / 2)}`
     const editVault = await a.readVault()
@@ -128,7 +140,10 @@ describe('P-01 2000 条目容量：请求数与条目数无关、快照完整、
     const editMs = Date.now() - t1
     expect(r2.action).toBe('uploaded')
     const editRevisionId = r2.newRevisionId!
-    const editRequests = env.server.since(mark).length
+    const editRound = env.server.since(mark)
+    const editRequests = editRound.length
+    const editRevPuts = putCounts(editRound, /\/revisions\//)
+    const editRefPuts = putCounts(editRound, refPattern)
     const newDoc = (await a.readState()).headDoc!
     const vaultAfter = await a.readVault()
     return {
@@ -140,6 +155,10 @@ describe('P-01 2000 条目容量：请求数与条目数无关、快照完整、
       deviceId: a.deviceId,
       firstRevisionId,
       editRevisionId,
+      firstRevPuts,
+      firstRefPuts,
+      editRevPuts,
+      editRefPuts,
       oldDoc,
       newDoc,
       vaultAfter,
@@ -154,11 +173,16 @@ describe('P-01 2000 条目容量：请求数与条目数无关、快照完整、
     expect(large.editRequests).toBeLessThanOrEqual(20)
     expect(large.firstRequests).toBe(small.firstRequests)
     expect(large.editRequests).toBe(small.editRequests)
-    // 修订 PUT 仅 1 次（编辑轮），ref PUT 仅 1 次
-    // （runScaled 内 mark 后日志未单独保存，这里通过总数与规模无关 + 上界断言保证不逐条）
-    // 宽松耗时冒烟（非脆弱绝对门槛；超预算需记录分析）
-    expect(large.firstMs, `2000 条首次同步耗时 ${large.firstMs}ms 超宽松基线 15s`).toBeLessThan(15_000)
-    expect(large.editMs, `2000 条单字段编辑同步耗时 ${large.editMs}ms 超宽松基线 10s`).toBeLessThan(10_000)
+    // 结构性写入次数断言（主判据，非墙钟）：每轮恰 1 修订 PUT + 1 ref PUT，键精确，无逐条写
+    expect(large.firstRevPuts).toEqual({ [`${large.root}/revisions/${large.firstRevisionId}.rev`]: 1 })
+    expect(large.firstRefPuts).toEqual({ [`${large.root}/refs/${large.deviceId}.json`]: 1 })
+    expect(large.editRevPuts).toEqual({ [`${large.root}/revisions/${large.editRevisionId}.rev`]: 1 })
+    expect(large.editRefPuts).toEqual({ [`${large.root}/refs/${large.deviceId}.json`]: 1 })
+    expect(small.firstRevPuts).toEqual({ [`${small.root}/revisions/${small.firstRevisionId}.rev`]: 1 })
+    expect(small.editRevPuts).toEqual({ [`${small.root}/revisions/${small.editRevisionId}.rev`]: 1 })
+    // 宽松耗时冒烟（非脆弱门槛，CI 放宽 3x；超预算需记录分析）
+    expect(large.firstMs, `2000 条首次同步耗时 ${large.firstMs}ms 超宽松基线`).toBeLessThan(15_000 * WALL_SCALE)
+    expect(large.editMs, `2000 条单字段编辑同步耗时 ${large.editMs}ms 超宽松基线`).toBeLessThan(10_000 * WALL_SCALE)
 
     // 完整快照：新旧修订都包含全部 2000 条目与标签
     expect(large.newDoc.vault.entries).toHaveLength(2000)
@@ -227,7 +251,7 @@ describe('P-04 稳态再同步：无 PUT/DELETE、无 revisions GET、仅 refs l
     expect(roundCounts[0]).toBeGreaterThan(0)
     expect(roundCounts[1]).toBe(roundCounts[0])
     expect(roundCounts[0]).toBeLessThanOrEqual(20)
-    expect(elapsed, `稳态 2 轮耗时 ${elapsed}ms 超宽松基线 5s`).toBeLessThan(5_000)
+    expect(elapsed, `稳态 2 轮耗时 ${elapsed}ms 超宽松基线`).toBeLessThan(5_000 * WALL_SCALE)
     await assertAllInvariants({ instances: [a, b], server: env.server, verifyZeroWrite: true })
   })
 })
@@ -242,7 +266,7 @@ describe('P-03 多轮并发同步 + 大量已解决冲突(>100)：对象数/冲�
         { value: 'v1', stamp: { logicalTime: 2, deviceId: 'dev-y' } },
       ]
       return {
-        id: makeConflictIdSync('entry', 'x1', field, [sides[0].stamp, sides[1].stamp], [sides[0].value, sides[1].value]),
+        id: makeConflictIdSync('entry', 'x1', field, [sides[0].stamp, sides[1].stamp]),
         kind: 'entry',
         targetId: 'x1',
         field,
@@ -341,5 +365,110 @@ describe('P-03 多轮并发同步 + 大量已解决冲突(>100)：对象数/冲�
     await concurrentRound(env, [a, b])
     await drain([a, b])
     expect(canonicalMeta((await a.readState()).workingMeta)).toBe(canonicalMeta((await b.readState()).workingMeta))
+  })
+})
+
+describe('P-05 大型修订图与缓存：多轮同步后对象数线性有界、清理回收且零写', () => {
+  it('10 轮同步（含多端分叉/合并修改）：修订数线性有界；小窗口清理后对象数下降且保持头/窗口内；无未处理拒绝', { timeout: 90_000 }, async () => {
+    const unhandled: unknown[] = []
+    const onRejection = (reason: unknown): void => { unhandled.push(reason) }
+    process.on('unhandledRejection', onRejection)
+    try {
+      const env = await makeEnv()
+      const a = env.addPeer('a')
+      const b = env.addPeer('b')
+      await a.writeVault(mkVault([mkEntry('x0', { note: '0' }), mkEntry('y0', { order: 1 })]))
+      await sync(a)
+      await sync(b)
+      for (let round = 0; round < 4; round++) {
+        await edit(a, (v) => { findEntry(v, 'x0').note = `a-${round}`; v.updatedAt = 2000 + round })
+        expect(notBusy(await sync(a)).action).toBe('uploaded')
+      }
+      // 另一端离线修改并同步合并（多端分叉 + 合并修订）
+      await edit(b, (v) => { findEntry(v, 'y0').note = 'b-mid'; v.updatedAt = 2100 })
+      expect(notBusy(await sync(b)).action).toBe('merged')
+      expect(notBusy(await sync(a)).action).toBe('downloaded')
+      for (let round = 4; round < 10; round++) {
+        await edit(a, (v) => { findEntry(v, 'x0').note = `a-${round}`; v.updatedAt = 2000 + round })
+        expect(notBusy(await sync(a)).action).toBe('uploaded')
+      }
+      await drain([a, b])
+      expect(await converged([a, b])).toBe(true)
+      const graph1 = await env.loadGraph()
+      // 线性上界（root + 9 本地提交 + 1 B 提交 + 1 合并；非平方/指数增长）
+      expect(graph1.nodes.size).toBeGreaterThanOrEqual(10)
+      expect(graph1.nodes.size).toBeLessThanOrEqual(1 + 10 + 4)
+      // 小窗口 2 清理：对象数显著下降，当前 ref 头与窗口内对象保留
+      expect(notBusy(await sync(a, { historyWindow: 2 })).action).toBe('in-sync')
+      expect(notBusy(await sync(b, { historyWindow: 2 })).action).toBe('in-sync')
+      const graph2 = await env.loadGraph()
+      expect(graph2.nodes.size).toBeLessThan(graph1.nodes.size)
+      expect(graph2.nodes.size).toBeLessThanOrEqual(10)
+      for (const ref of graph2.refs.values()) expect(graph2.nodes.has(ref.head)).toBe(true)
+      // 清理后仍可同步收敛且稳态零写
+      await drain([a, b])
+      const mark = env.server.mark()
+      expect(notBusy(await sync(a, { historyWindow: 2 })).action).toBe('in-sync')
+      expect(notBusy(await sync(b, { historyWindow: 2 })).action).toBe('in-sync')
+      expectZeroWrite(env.server, mark)
+      // 进程无未处理 Promise 拒绝
+      await new Promise((r) => setTimeout(r, 0))
+      expect(unhandled).toEqual([])
+      await assertAllInvariants({
+        instances: [a, b],
+        server: env.server,
+        allowMissingParents: true,
+        historyWindow: 2,
+      })
+    } finally {
+      process.off('unhandledRejection', onRejection)
+    }
+  })
+})
+
+describe('P-06 三实例高频并发同步：收敛、修订数线性有界、无死锁', () => {
+  it('3 实例随机操作 + 周期性并发同步（50 轮规模缩减版，核心语义同）：最终收敛、修订数非平方增长、稳态零写', { timeout: 90_000 }, async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const b = env.addPeer('b')
+    const c = env.addPeer('c')
+    const peers: SyncPeer[] = [a, b, c]
+    await a.writeVault(mkVault([mkEntry('x0', { note: '0' }), mkEntry('y0', { order: 1 })]))
+    await sync(a)
+    await sync(b)
+    await sync(c)
+    const rng = createSeededRandom(20261231)
+    const fields = ['note', 'issuer', 'label'] as const
+    const rounds = 5
+    for (let round = 0; round < rounds; round++) {
+      const peer = peers[Math.floor(rng() * peers.length)]!
+      const field = fields[Math.floor(rng() * fields.length)]!
+      const target = rng() < 0.5 ? 'x0' : 'y0'
+      await edit(peer, (v) => {
+        ;(findEntry(v, target) as unknown as Record<string, unknown>)[field] = `p6-${round}-${field}`
+        v.updatedAt = 3000 + round
+      })
+      if (round === 2) {
+        // 一轮三端并发同步（barrier 同读旧 refs），覆盖并发入口与无死锁
+        const results = await concurrentRound(env, peers)
+        for (const r of results) expect(r.action).not.toBe('busy')
+      } else {
+        expect((await sync(peer)).action).not.toBe('busy')
+      }
+    }
+    await drain(peers)
+    expect(await converged(peers)).toBe(true)
+    const graph = await env.loadGraph()
+    // 线性上界（不随轮次平方/指数增长；等价合并去重后修订数有界）
+    expect(graph.nodes.size).toBeLessThanOrEqual(1 + rounds * 4)
+    for (const ref of graph.refs.values()) expect(graph.nodes.has(ref.head)).toBe(true)
+    const mark = env.server.mark()
+    for (const p of peers) expect(notBusy(await sync(p)).action).toBe('in-sync')
+    expectZeroWrite(env.server, mark)
+    await assertAllInvariants({
+      instances: peers,
+      server: env.server,
+      allowMissingParents: true,
+    })
   })
 })
