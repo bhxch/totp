@@ -108,11 +108,24 @@ export async function loadVersionedSyncState(
   let parsed: unknown
   try {
     parsed = JSON.parse(seal ? await seal.unseal(raw) : raw)
-  } catch {
-    return emptyVersionedSyncState() // 换 DEK/损坏：按源回落缺省，不抛错阻断同步
+  } catch (err) {
+    // 换 DEK/损坏：按源回落缺省，不抛错阻断同步；显式告警便于排查（仅 sourceId + 错误类别，不含密文/明文/原始错误消息）
+    console.warn(
+      `[versionedSync] 版本化同步状态解密或解析失败，按源回落空状态（sourceId=${sourceId}, error=${err instanceof Error ? err.name : typeof err}）`,
+    )
+    return emptyVersionedSyncState()
   }
-  if (!isRecord(parsed)) return emptyVersionedSyncState()
-  return parseStoredState(parsed[sourceId]) ?? emptyVersionedSyncState()
+  if (!isRecord(parsed)) {
+    console.warn(`[versionedSync] 版本化同步状态包非对象，按源回落空状态（sourceId=${sourceId}）`)
+    return emptyVersionedSyncState()
+  }
+  if (parsed[sourceId] === undefined) return emptyVersionedSyncState()
+  const state = parseStoredState(parsed[sourceId])
+  if (state === null) {
+    console.warn(`[versionedSync] 版本化同步状态形状非法，按源回落空状态（sourceId=${sourceId}）`)
+    return emptyVersionedSyncState()
+  }
+  return state
 }
 
 export async function saveVersionedSyncState(
@@ -129,7 +142,11 @@ export async function saveVersionedSyncState(
       const parsed: unknown = JSON.parse(decoded)
       if (isRecord(parsed)) bag = parsed
     }
-  } catch {
+  } catch (err) {
+    // 旧包读取/解密失败将从空包重建（其它源状态随之丢失）：显式告警便于排查，不记录任何密文/明文
+    console.warn(
+      `[versionedSync] 版本化同步状态旧包读取失败，将从空包重建（sourceId=${sourceId}, error=${err instanceof Error ? err.name : typeof err}）`,
+    )
     bag = {}
   }
   bag[sourceId] = state

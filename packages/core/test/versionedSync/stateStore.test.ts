@@ -1,6 +1,6 @@
 // packages/core/test/versionedSync/stateStore.test.ts
 // Task 4：本地版本化同步状态密封存储
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createMemoryStorage } from '../../src/storage/memory'
 import { emptyMeta, snapshotFromVault } from '../../src/sync/versioned/stamps'
 import type { RevisionDoc, VersionedSyncState } from '../../src/sync/versioned/types'
@@ -230,6 +230,37 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
     for (const raw of ['{corrupted', '[]', '"str"', '42', 'null']) {
       await a.set(VERSIONED_SYNC_STATE_KEY, raw)
       expect(await loadVersionedSyncState(a, 's1')).toEqual(emptyVersionedSyncState())
+    }
+  })
+
+  it('unseal 失败/形状非法/旧包读取失败输出可观测告警（含 sourceId，不含密文或原始错误消息）', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const a = createMemoryStorage()
+      const { seal } = makeSeal()
+      await a.set(VERSIONED_SYNC_STATE_KEY, 'ENC[c2VjcmV0LWNpcGhlcg==]')
+      const badSeal = { ...seal, unseal: async () => { throw new Error('secret-unseal-detail-XYZ') } }
+      expect(await loadVersionedSyncState(a, 'src-1', badSeal)).toEqual(emptyVersionedSyncState())
+      expect(warn).toHaveBeenCalledTimes(1)
+      const msg = warn.mock.calls.map((c) => c.map(String).join(' ')).join('\n')
+      expect(msg).toContain('src-1')
+      expect(msg).toContain('Error')
+      expect(msg).not.toContain('c2VjcmV0LWNpcGhlcg')
+      expect(msg).not.toContain('secret-unseal-detail-XYZ')
+      warn.mockClear()
+      await a.set(VERSIONED_SYNC_STATE_KEY, JSON.stringify({ 'src-2': null }))
+      expect(await loadVersionedSyncState(a, 'src-2')).toEqual(emptyVersionedSyncState())
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(String(warn.mock.calls[0]![0])).toContain('src-2')
+      // save 读取旧包 unseal 失败同样告警（不泄漏原始错误消息）
+      warn.mockClear()
+      await saveVersionedSyncState(a, 'src-3', makeState(), badSeal)
+      expect(warn).toHaveBeenCalledTimes(1)
+      const saveMsg = String(warn.mock.calls[0]![0])
+      expect(saveMsg).toContain('src-3')
+      expect(saveMsg).not.toContain('secret-unseal-detail-XYZ')
+    } finally {
+      warn.mockRestore()
     }
   })
 
