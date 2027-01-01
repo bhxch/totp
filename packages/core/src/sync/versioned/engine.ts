@@ -23,7 +23,9 @@ import type {
 } from './types'
 
 export interface VersionedLegacyReader {
-  load(): Promise<{ vaultJson: string; hash: string } | null>
+  /** 旧单对象读取结果；baseSnapshot 仅在首次迁移（v2 尚无 headDoc）时由宿主提供旧
+   *  SourceSyncState.baseSnapshot，用于本地非空场景的三方合并（缺省/无效降级两方合并）。 */
+  load(): Promise<{ vaultJson: string; hash: string; baseSnapshot?: string | null } | null>
 }
 
 export interface VersionedSyncSourceOpts {
@@ -61,6 +63,8 @@ interface LoadedLegacy {
   vault: Vault
   hash: string
   snapshot: SyncSnapshot
+  /** 旧状态 baseSnapshot 解析出的共同祖先快照；缺省/损坏/结构非法时为 null（降级两方合并） */
+  base: SyncSnapshot | null
 }
 
 function compareString(a: string, b: string): number {
@@ -197,6 +201,19 @@ function isEmptyLocal(vault: Vault, meta: SyncMetaState): boolean {
   )
 }
 
+/** 解析旧 SourceSyncState.baseSnapshot 为三方合并共同祖先快照；缺省/非法 JSON/结构校验失败
+ *  一律降级为 null（两方合并），不阻断迁移。 */
+function parseLegacyBaseSnapshot(raw: string | null | undefined): SyncSnapshot | null {
+  if (typeof raw !== 'string' || raw === '') return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    validateVaultObject(parsed)
+    return snapshotFromVault(parsed, { logicalTime: 1, deviceId: LEGACY_STAMP_DEVICE })
+  } catch {
+    return null
+  }
+}
+
 async function loadLegacyForImport(
   opts: VersionedSyncSourceOpts,
   knownHash: string | null,
@@ -220,6 +237,7 @@ async function loadLegacyForImport(
     vault: parsed,
     hash: loaded.hash,
     snapshot: snapshotFromVault(parsed, { logicalTime: 1, deviceId: LEGACY_STAMP_DEVICE }),
+    base: parseLegacyBaseSnapshot(loaded.baseSnapshot),
   }
 }
 
@@ -346,7 +364,9 @@ async function runVersionedSyncLocked(
           },
           { logicalTime: 1, deviceId: opts.deviceId },
         )
-        const merged = mergeState(null, localSnap, legacySnap).snapshot
+        // M-02：首次迁移且旧 SourceSyncState.baseSnapshot 可用/有效时以共同祖先三方合并；
+        // 缺省或损坏降级为两方合并（base=null）
+        const merged = mergeState(loadedLegacy.base, localSnap, legacySnap).snapshot
         pendingLocalDoc = docFromSnapshot({
           id: newId(),
           parents: [],

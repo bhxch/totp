@@ -6,7 +6,7 @@
  *   syncMultipleTargets/pullAll 旧路径原样；
  * - v2 无 manual 预览确认门；pull 模式零云写；busy 记跳过态零写零状态；auto 内容门命中不阻断 v2 拉取；
  *   本地落盘仅经编排 applyVaultJson（不二次 persist）；旧单对象只读导入（v2/v3 信封）；
- *   旧 SourceSyncState 不动；401/403 凭据失效映射；replica 失败隔离；v2 冲突回调与 onConflicts 汇总。
+ *   旧 SourceSyncState 仅首次迁移只读 baseSnapshot（不写回）；401/403 凭据失效映射；replica 失败隔离；v2 冲突回调与 onConflicts 汇总。
  */
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -195,7 +195,7 @@ function makeVersionedDeps(over: VersionedDepsOverrides = {}) {
 }
 
 describe('版本化 primary 路由（Task 14）', () => {
-  it('eligible primary 走 v2：写 SyncStore 命名空间、旧单对象/旧 SourceSyncState 不动、状态/内容门/进度/摘要接线', async () => {
+  it('eligible primary 走 v2：写 SyncStore 命名空间、旧单对象零写、旧 SourceSyncState 不读不写（无旧对象）、状态/内容门/进度/摘要接线', async () => {
     const h = makeVersionedDeps()
     await createCloudSyncRunner(h.deps).run()
     // v2 写 refs/revisions 命名空间（首推：修订 + 本端 ref）
@@ -206,7 +206,7 @@ describe('版本化 primary 路由（Task 14）', () => {
     const primaryBackend = h.makeBackend.mock.results[0]!.value as ReturnType<typeof fakeBackend>
     expect(primaryBackend.getCount).toBe(1)
     expect(primaryBackend.putCount).toBe(0)
-    // 旧 SourceSyncState 不读不写（旧键保留供回退）
+    // 无旧单对象 → 不读取旧 SourceSyncState（旧键保留供回退）
     expect(h.loadSyncState).not.toHaveBeenCalled()
     expect(h.saveSyncState).not.toHaveBeenCalled()
     // v2 状态经宿主回调持久化（本地提交 pendingPublish=false）
@@ -639,10 +639,48 @@ describe('版本化旧格式迁移与旧路径回归（R-05）', () => {
     expect(saved.legacyImportedHash).toBe(await contentHashVault(oldVault))
     expect(saved.localHead).not.toBeNull()
     expect(h.store.puts).toBeGreaterThanOrEqual(2)
-    // 旧 SourceSyncState 键不读不写
-    expect(h.loadSyncState).not.toHaveBeenCalled()
+    // 首次迁移只读旧 SourceSyncState.baseSnapshot（只读不写回）
+    expect(h.loadSyncState).toHaveBeenCalledTimes(1)
+    expect(h.loadSyncState).toHaveBeenCalledWith('s1')
     expect(h.saveSyncState).not.toHaveBeenCalled()
     expect(h.recordStatus).toHaveBeenLastCalledWith(true, 's1: 已上传')
+  })
+
+  it('首次迁移 host legacy reader 提供旧 baseSnapshot：单侧改不同字段自动三方合并无冲突；后续轮不再读旧状态', async () => {
+    const baseVault = vault([entry('a', { issuer: 'BaseIssuer', note: 'base-note' })])
+    const oldVault = vault([entry('a', { issuer: 'LegacyIssuer', note: 'base-note' })])
+    const localVault = vault([entry('a', { issuer: 'BaseIssuer', note: 'LocalNote' })])
+    const oldBytes = bytesOf(JSON.stringify(await createBackupEnvelope(oldVault, PW, 'fast')))
+    const legacy = fakeBackend(oldBytes)
+    let currentVault = localVault
+    const persistAdopted = vi.fn(async (json: string) => {
+      currentVault = json
+    })
+    const loadSyncState = vi.fn(async (_id: string) => ({ lastKnownRemoteRev: 1, baseSnapshot: baseVault }))
+    const h = makeVersionedDeps({
+      getVaultJson: () => currentVault,
+      makeBackend: () => legacy,
+      persistAdopted,
+      loadSyncState,
+    })
+    await createCloudSyncRunner(h.deps).run()
+    expect(loadSyncState).toHaveBeenCalledTimes(1)
+    expect(loadSyncState).toHaveBeenCalledWith('s1')
+    expect(h.saveSyncState).not.toHaveBeenCalled()
+    const saved = h.states.map.get('s1')!
+    expect(saved.workingMeta.conflicts).toEqual([])
+    expect(saved.headDoc!.conflicts).toEqual([])
+    expect(saved.headDoc!.vault.entries[0]).toMatchObject({ issuer: 'LegacyIssuer', note: 'LocalNote' })
+    expect(persistAdopted).toHaveBeenCalled()
+    expect(h.onVersionedConflicts).toHaveBeenLastCalledWith([], 's1')
+    expect(legacy.putCount).toBe(0)
+    expect(legacy.store.get(PATH)).toEqual(oldBytes)
+    // 第二轮：headDoc 已存在，host 不再读取旧 SourceSyncState（旧对象 hash 未变直接跳过导入）
+    const mark = h.store.snapshot()
+    await createCloudSyncRunner(h.deps).run()
+    expect(loadSyncState).toHaveBeenCalledTimes(1)
+    expect(h.store.puts).toBe(mark.puts)
+    expect(legacy.putCount).toBe(0)
   })
 
   it('旧对象错口令（英文底层错误）映射为既有中文「云端备份口令不匹配，无法合并——请确认口令或手动下载处理」', async () => {

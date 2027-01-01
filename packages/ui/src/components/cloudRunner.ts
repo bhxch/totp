@@ -34,7 +34,7 @@
  *   （v2 引擎 + 旧 replica 收敛，二选一互斥）；其余源（keep/replica/非白名单/无租约/deps 缺失）沿用
  *   既有 syncMultipleTargets/pullAll 旧路径不变。v2 无 manual 预览/确认门；本地落盘全部经编排
  *   applyVaultJson（=persistAdopted）完成，返回后不按 adopted 二次 persist；primary 旧 SourceSyncState
- *   不读不写（旧键保留供回退），replica 仍走旧 SourceSyncState；旧单对象只读经 legacy reader 导入。
+ *   仅首次迁移只读 baseSnapshot（不写，旧键保留供回退），replica 仍走旧 SourceSyncState；旧单对象只读经 legacy reader 导入。
  *   auto 内容门命中时若 primary 可走 v2 → 以 pull 模式执行（零写云、仍能拉到对端新头，R-01）。
  */
 import {
@@ -325,7 +325,7 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
    * 版本化 primary 同步（v2 引擎 + 旧 replica 收敛，core syncVersionedPrimaryAndReplicas 编排）。
    * - apply=推拉落盘；pull=只读云（零云写，本地合并/pending 照常落地），replica 走 preview 零写；
    * - 本地落盘全部经编排 applyVaultJson（=persistAdopted）完成，返回后不得按 adopted 二次 persist；
-   * - primary 旧 SourceSyncState 不读不写（旧键保留供回退）；replica 仍走旧 loadSyncState/saveSyncState；
+   * - primary 旧 SourceSyncState 仅首次迁移只读 baseSnapshot（不写，旧键保留供回退）；replica 仍走旧 loadSyncState/saveSyncState；
    * - 旧单对象只读经 legacy reader（后端 GET resolveObjectPath → openBackupEnvelope 解 v2/v3 →
    *   contentHashVault）在租约内、访问 refs/revisions 前导入；写侧只走 SyncStore 命名空间。
    * - 先在本层取得租约再构造 backend/store/replica targets（keep 源 latestKeepPath 延迟至租约后）：
@@ -402,7 +402,14 @@ export function createCloudSyncRunner(deps: CloudRunnerDeps): CloudSyncRunner {
             }
             throw err
           }
-          return { vaultJson: oldJson, hash: await contentHashVault(oldJson) }
+          // M-02：仅首次迁移（v2 尚无 headDoc）时提供旧 SourceSyncState.baseSnapshot 供
+          // 本地非空场景三方合并；后续轮旧对象变更走无父来源降级合并，不再读旧状态。
+          let baseSnapshot: string | null = null
+          const v2State = await deps.loadVersionedState!(primary.source.id)
+          if (v2State.headDoc === null) {
+            baseSnapshot = (await deps.loadSyncState(primary.source.id)).baseSnapshot
+          }
+          return { vaultJson: oldJson, hash: await contentHashVault(oldJson), baseSnapshot }
         },
       }
       // engine 内仍需 acquire：交已获租约的适配句柄（不再真实 acquire，避免同 key 二次抢占被拒）

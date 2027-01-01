@@ -96,6 +96,8 @@ interface LegacyHost {
   password: string
   setPassword(password: string): void
   hash: string | null
+  /** 模拟升级前旧 SourceSyncState.baseSnapshot（仅首次迁移 headDoc 为空时引擎使用） */
+  baseSnapshot: string | null
   setVault(vault: Vault, opts?: { password?: string; v3?: boolean }): Promise<string>
   setRaw(bytes: Uint8Array | null): void
   bytes(): Uint8Array | null
@@ -109,6 +111,7 @@ function createLegacyHost(env: SyncEnv, peer: SyncPeer, events: string[] = []): 
     events,
     password: peer.password,
     hash: null,
+    baseSnapshot: null,
     setPassword(password) { host.password = password },
     async setVault(vault, opts = {}) {
       const password = opts.password ?? host.password
@@ -148,7 +151,7 @@ function createLegacyHost(env: SyncEnv, peer: SyncPeer, events: string[] = []): 
           throw new Error('旧格式对象无效：信封 JSON 无法解析')
         }
         const vaultJson = await openBackupEnvelope(envelope, host.password)
-        return { vaultJson, hash: canonicalVaultHash(vaultJson) }
+        return { vaultJson, hash: canonicalVaultHash(vaultJson), baseSnapshot: host.baseSnapshot }
       },
     },
   }
@@ -284,6 +287,62 @@ describe('M-02 首次迁移 + 本地已有未同步改动：本地与旧对象�
     })
     expect(res.state.workingMeta.conflicts.map((c) => c.id)).toContain('local-conflict')
     expect(findEntry(await a.readVault(), 'x1').note).toBe('legacy')
+  })
+})
+
+describe('M-02b 旧 SourceSyncState.baseSnapshot 三方迁移：单侧改不同字段自动合并 vs 无 base 记冲突', () => {
+  const baseVault = () => mkVault([mkEntry('x1', { note: 'base-note', issuer: 'BaseIssuer', order: 1 })])
+  const legacyVault = () => mkVault([mkEntry('x1', { note: 'base-note', issuer: 'LegacyIssuer', order: 1 })])
+  const localVault = () => mkVault([mkEntry('x1', { note: 'LocalNote', issuer: 'BaseIssuer', order: 1 })])
+
+  it('before-upgrade baseSnapshot 可用：本地改 note、旧对象改 issuer 自动三方合并无冲突', { timeout: 30_000 }, async () => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    await host.setVault(legacyVault())
+    host.baseSnapshot = JSON.stringify(baseVault())
+    await a.writeVault(localVault())
+    const oldBytes = host.bytes()!
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('uploaded')
+    expect(res.state.headDoc!.parents).toEqual([])
+    expect(res.state.workingMeta.conflicts).toEqual([])
+    expect(res.state.headDoc!.conflicts).toEqual([])
+    const x1 = findEntry(await a.readVault(), 'x1')
+    expect(x1.note).toBe('LocalNote')
+    expect(x1.issuer).toBe('LegacyIssuer')
+    expect(res.state.legacyImportedHash).toBe(host.hash)
+    expect(host.bytes()).toEqual(oldBytes)
+    await inv(env, [a])
+  })
+
+  it.each([
+    ['base 缺省', null],
+    ['base JSON 损坏', '{bad-base'],
+    ['base 结构非法', JSON.stringify({ version: 2, entries: 'bad' })],
+  ])('%s：降级两方合并，同场景产生 note/issuer 冲突并保留双方值', async (_label, rawBase) => {
+    const env = await makeEnv()
+    const a = env.addPeer('a')
+    const host = createLegacyHost(env, a)
+    await host.setVault(legacyVault())
+    host.baseSnapshot = rawBase
+    await a.writeVault(localVault())
+    const oldBytes = host.bytes()!
+    const res = notBusy(await legacySync(a, host))
+    expect(res.action).toBe('uploaded')
+    expect(res.state.headDoc!.parents).toEqual([])
+    const conflicts = res.state.workingMeta.conflicts
+    const note = conflicts.find((c) => c.kind === 'entry' && c.targetId === 'x1' && c.field === 'note')
+    const issuer = conflicts.find((c) => c.kind === 'entry' && c.targetId === 'x1' && c.field === 'issuer')
+    expect(note).toBeDefined()
+    expect(issuer).toBeDefined()
+    expect(note!.base).toBeNull()
+    expect(issuer!.base).toBeNull()
+    expect(note!.sides.map((side) => side.value).sort()).toEqual(['LocalNote', 'base-note'])
+    expect(issuer!.sides.map((side) => side.value).sort()).toEqual(['BaseIssuer', 'LegacyIssuer'])
+    expect(res.state.legacyImportedHash).toBe(host.hash)
+    expect(host.bytes()).toEqual(oldBytes)
+    await inv(env, [a])
   })
 })
 
