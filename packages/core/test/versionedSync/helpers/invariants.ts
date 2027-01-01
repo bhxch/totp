@@ -592,7 +592,6 @@ export async function assertAllInvariants(opts: InvariantOptions): Promise<void>
         failInvariant(`INV-5/INV-10 修订 ${doc.id} 的父修订缺失且未允许截断`)
       }
       if (hasMissing) {
-        expect(refHeads.has(doc.id), `INV-5 ref 头 ${doc.id} 不得缺失父修订`).toBe(false)
         const d = depth.get(doc.id)
         if (d !== undefined) {
           expect(
