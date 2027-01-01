@@ -1,7 +1,7 @@
 import {
   canonicalJson, createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
   isVersionedPrimaryCandidate, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState,
-  resolveConflict, saveSyncState, saveVersionedSyncState, withSyncLease,
+  resolveConflict, saveSyncState, saveVersionedSyncState,
   type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease,
   type SyncLeaseHandle, type SyncMetaState, type SyncStore, type Vault,
 } from '@totp/core'
@@ -252,60 +252,86 @@ export function createCloudSyncRunnerForStore(
       return false
     }
   }
-  /** 统一租约不可用回退判定（观察项）：镜像 runner runVersioned 的探测顺序——acquire 抛错 / acquire
-   *  null 且 isAvailable=false / 拿到 handle 但 isAvailable=false → 不可用（回退 legacy，不视 primary
-   *  活跃）；acquire null 且 isAvailable=true 为 busy（仍活跃，保留冲突条目）。 */
-  async function probeLeaseActive(lease: SyncLease, sourceId: string): Promise<boolean> {
-    let handle: SyncLeaseHandle | null = null
+  /** 租约可用性三态（区分明确不可用与瞬时 IPC/异常，供镜像回收与冲突解决器判定）：
+   *  available=可用/被占用（仍活跃）；unavailable=明确返回 false（回退 legacy，可判失活）；
+   *  unknown=isAvailable 抛错等瞬时故障（不确定，不得当作失活清理/丢冲突条目）。 */
+  type LeaseAvailability = 'available' | 'unavailable' | 'unknown'
+  async function leaseAvailability(lease: SyncLease): Promise<LeaseAvailability> {
+    if (typeof lease.isAvailable !== 'function') return 'available'
+    try {
+      return (await lease.isAvailable()) ? 'available' : 'unavailable'
+    } catch {
+      return 'unknown'
+    }
+  }
+  /** 租约活跃性三态探测：active=健康或 busy（另一上下文正在同步，primary 仍活跃）；inactive=明确回退
+   *  legacy（isAvailable=false）；unknown=acquire 抛错/isAvailable 抛错等瞬时 IPC 错误（不确定）。 */
+  async function probeLeaseActivity(lease: SyncLease, sourceId: string): Promise<'active' | 'inactive' | 'unknown'> {
+    let handle: SyncLeaseHandle | null
     try {
       handle = await lease.acquire(sourceId)
     } catch {
-      return false
+      return 'unknown'
     }
-    if (handle === null) return leaseIsAvailable(lease)
-    const usable = await leaseIsAvailable(lease)
+    if (handle === null) {
+      const avail = await leaseAvailability(lease)
+      if (avail === 'available') return 'active' // 被其他上下文占用：仍视为活跃，保留冲突条目
+      return avail === 'unavailable' ? 'inactive' : 'unknown'
+    }
+    const avail = await leaseAvailability(lease)
     try {
       await handle.release()
     } catch { /* 释放失败不改变探测结论 */ }
-    return usable
+    if (avail === 'available') return 'active'
+    return avail === 'unavailable' ? 'inactive' : 'unknown'
   }
-  /** 单个源是否当前活跃 v2 primary（源启用+primary+v2 候选+有凭据+租约工厂可用且探测可用） */
-  async function activeV2PrimaryIdOf(source: BackupSource, hasCred: boolean): Promise<string | null> {
-    if (!hasCred || !source.enabled || source.role !== 'primary' || !isVersionedPrimaryCandidate(source, source.kind)) {
-      return null
+  type PrimaryActivity =
+    | { kind: 'active'; sourceId: string }
+    | { kind: 'inactive' }
+    | { kind: 'unknown' }
+  /** 单个源是否当前活跃 v2 primary（源启用+primary+v2 候选+有凭据+租约可用且非瞬时故障）。
+   *  候选不满足（禁用/非 primary/非 v2 候选）= 明确失活；凭据暂缺/租约 IPC 抛错 = 不确定（不清理镜像）。 */
+  async function activeV2PrimaryIdOf(source: BackupSource, hasCred: boolean): Promise<PrimaryActivity> {
+    if (!source.enabled || source.role !== 'primary' || !isVersionedPrimaryCandidate(source, source.kind)) {
+      return { kind: 'inactive' }
     }
-    if (o.makeSyncLease === undefined) return null
+    if (!hasCred) return { kind: 'unknown' } // 锁定/刷新瞬间凭据缓存为空：不确定，不清理镜像
+    if (o.makeSyncLease === undefined) return { kind: 'inactive' }
     let lease: SyncLease | null
     try {
       lease = o.makeSyncLease(source.id)
     } catch {
-      lease = null
+      return { kind: 'unknown' }
     }
-    if (lease === null) return null
-    return (await probeLeaseActive(lease, source.id)) ? source.id : null
+    if (lease === null) return { kind: 'inactive' }
+    const activity = await probeLeaseActivity(lease, source.id)
+    if (activity === 'active') return { kind: 'active', sourceId: source.id }
+    return { kind: activity === 'inactive' ? 'inactive' : 'unknown' }
   }
-  /** 当前活跃 v2 primary 源 id；pairs 传入时与 runner 本轮的源/草稿 pairs 一致（runVersionedManual
-   *  未保存的 primary 切换不被持久化旧源误清，观察项），缺省读持久化 sources×凭据。 */
+  /** 当前 v2 primary 活跃性；pairs 传入时与 runner 本轮的源/草稿 pairs 一致（runVersionedManual
+   *  未保存的 primary 切换不被持久化旧源误清，观察项），缺省读持久化 sources×凭据。
+   *  读源/存储 IPC 异常返回 unknown（不得当作失活清空全部镜像）。 */
   async function activeVersionedPrimaryId(
     pairs?: Array<{ source: BackupSource; cred?: CloudCred }>,
-  ): Promise<string | null> {
-    if (o.makeSyncLease === undefined) return null
+  ): Promise<PrimaryActivity> {
+    if (o.makeSyncLease === undefined) return { kind: 'inactive' }
     try {
       if (pairs !== undefined) {
         const primary = pairs.find((p) => p.source.enabled && p.source.role === 'primary')
-        if (primary === undefined) return null
+        if (primary === undefined) return { kind: 'inactive' }
         return await activeV2PrimaryIdOf(primary.source, primary.cred !== undefined)
       }
       const s = requireStore()
       const all = await loadSources(requireAdapter())
       const primary = all.find((x) => x.enabled && x.role === 'primary')
-      if (primary === undefined) return null
+      if (primary === undefined) return { kind: 'inactive' }
       return await activeV2PrimaryIdOf(primary, s.credsCache.value[primary.id] !== undefined)
     } catch {
-      return null
+      return { kind: 'unknown' }
     }
   }
-  /** 按当前活跃 v2 primary 回收账本中其它源（或全部）的幽灵条目；无 prune op 的旧 store 替身跳过 */
+  /** 按当前活跃 v2 primary 回收账本中其它源（或全部）的幽灵条目；无 prune op 的旧 store 替身跳过。
+   *  仅明确结论才回收：active→保留该源清其它；inactive→清空全部；unknown（瞬时 IPC/凭据暂缺）→跳过保留。 */
   async function pruneStaleVersionedConflicts(
     pairs?: Array<{ source: BackupSource; cred?: CloudCred }>,
   ): Promise<void> {
@@ -313,11 +339,17 @@ export function createCloudSyncRunnerForStore(
     if (s === null || s.locked.value || typeof s.pruneVersionedConflictsOp !== 'function') return
     if ((s.versionedConflicts?.value.length ?? 0) === 0) return // 账本为空无需探测租约
     const active = await activeVersionedPrimaryId(pairs)
-    // 草稿 pairs 无可用 v2 primary（空/全禁用/非候选/租约不可用）：本轮 manual 不产生 v2 镜像，
-    // 跳过 prune 而非清空持久化 primary 账本（Low 2）；持久化源路径（pairs undefined）active=null 仍清空
-    if (pairs !== undefined && active === null) return
+    let pruneTarget: string | null
+    if (pairs !== undefined) {
+      // 草稿 pairs 无可用/不确定 v2 primary：本轮 manual 不产生 v2 镜像，跳过 prune 而非清空持久化账本（Low 2）
+      if (active.kind !== 'active') return
+      pruneTarget = active.sourceId
+    } else {
+      if (active.kind === 'unknown') return // 瞬时错误/凭据空窗：保留镜像，下轮再探
+      pruneTarget = active.kind === 'active' ? active.sourceId : null
+    }
     try {
-      await s.pruneVersionedConflictsOp(active)
+      await s.pruneVersionedConflictsOp(pruneTarget)
     } catch (err) {
       console.warn('[cloudAutoSync] 版本化冲突账本回收失败', err)
     }
@@ -345,21 +377,41 @@ export function createCloudSyncRunnerForStore(
     const adapter = requireAdapter()
     const all = await loadSources(adapter)
     const source = all.find((x) => x.id === sourceId)
+    // 源已移除/禁用/非 primary/非 v2 候选 = 明确的「版本化冲突不存在」（账本据此丢弃幽灵条目）
     if (
       source === undefined || !source.enabled || source.role !== 'primary' ||
-      !isVersionedPrimaryCandidate(source, source.kind) ||
-      s.credsCache.value[sourceId] === undefined
+      !isVersionedPrimaryCandidate(source, source.kind)
     ) {
       throw new Error('版本化冲突不存在')
+    }
+    // 凭据缓存暂空（锁定/刷新窗口）为不确定瞬时态：报可重试错误，不得按不存在丢弃账本条目
+    if (s.credsCache.value[sourceId] === undefined) {
+      throw new Error('云源凭据暂不可用，请稍后重试')
     }
     let lease: SyncLease | null
     try {
       lease = o.makeSyncLease(sourceId)
     } catch {
-      lease = null
+      throw new Error('同步租约暂时不可用，请稍后重试')
     }
     if (lease === null) throw new Error('版本化冲突不存在')
-    const leased = await withSyncLease(lease, sourceId, async () => {
+    let handle: SyncLeaseHandle | null
+    try {
+      handle = await lease.acquire(sourceId)
+    } catch {
+      // 租约后端瞬时 IPC 错误：可重试，不得当作源失活而丢弃冲突条目
+      throw new Error('同步租约暂时不可用，请稍后重试')
+    }
+    if (handle === null) {
+      const avail = await leaseAvailability(lease)
+      if (avail === 'unavailable') throw new Error('版本化冲突不存在') // 明确回退 legacy：按源失活处理
+      if (avail === 'unknown') throw new Error('同步租约暂时不可用，请稍后重试')
+      throw new Error('另一上下文正在同步，请稍后重试')
+    }
+    try {
+      const avail = await leaseAvailability(lease)
+      if (avail === 'unavailable') throw new Error('版本化冲突不存在')
+      if (avail === 'unknown') throw new Error('同步租约暂时不可用，请稍后重试')
       const state = await loadVersionedSyncState(adapter, sourceId, createRevSeal(s))
       const conflict = state.workingMeta.conflicts.find((c) => c.id === conflictId)
       if (conflict === undefined || conflict.resolved) throw new Error('版本化冲突不存在')
@@ -397,16 +449,10 @@ export function createCloudSyncRunnerForStore(
         }
         throw err
       }
-    }).catch(async (err: unknown) => {
-      // 租约不可用（acquire 抛错/isAvailable false，本轮回退 legacy）按源不再 active 处理 → 账本
-      // 按「版本化冲突不存在」丢弃幽灵条目；busy（isAvailable true）保持可重试错误
-      if (!(await leaseIsAvailable(lease))) throw new Error('版本化冲突不存在')
-      throw err
-    })
-    if (!leased.acquired) {
-      // 租约不可用（acquire null 且 isAvailable=false → 本轮回退 legacy）按源不再 active 处理
-      if (!(await leaseIsAvailable(lease))) throw new Error('版本化冲突不存在')
-      throw new Error('另一上下文正在同步，请稍后重试')
+    } finally {
+      try {
+        await handle.release()
+      } catch { /* 释放失败不掩盖裁决结果/原始异常 */ }
     }
   }
   const runner = createCloudSyncRunner({

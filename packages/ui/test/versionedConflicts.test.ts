@@ -459,7 +459,7 @@ interface Device {
   onConflicts: ReturnType<typeof vi.fn>
   onVersionedConflicts: ReturnType<typeof vi.fn>
   conflictCounts: number[]
-  leaseState: { busy: boolean; unavailable: boolean }
+  leaseState: { busy: boolean; unavailable: boolean; acquireThrows: boolean; availabilityThrows: boolean }
 }
 
 async function makeDevice(opts: {
@@ -485,10 +485,16 @@ async function makeDevice(opts: {
   const onVersionedConflicts = vi.fn()
   const recordStatus = vi.fn()
   const contentHash = opts.contentHash ?? new Map<string, string>()
-  const leaseState = { busy: false, unavailable: false }
+  const leaseState = { busy: false, unavailable: false, acquireThrows: false, availabilityThrows: false }
   const lease: SyncLease = {
-    acquire: async () => (leaseState.busy || leaseState.unavailable ? null : { release: async () => {} }),
-    isAvailable: () => !leaseState.unavailable,
+    acquire: async () => {
+      if (leaseState.acquireThrows) throw new Error('IPC acquire failed')
+      return leaseState.busy || leaseState.unavailable ? null : { release: async () => {} }
+    },
+    isAvailable: () => {
+      if (leaseState.availabilityThrows) throw new Error('IPC availability failed')
+      return !leaseState.unavailable
+    },
   }
   const o: CloudRunnerOverrides = {
     t,
@@ -621,6 +627,54 @@ describe('host runner v2 冲突镜像与解决器', () => {
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('版本化冲突不存在')
     expect(a.store.versionedConflicts.value).toEqual([])
     expect(a.store.versionedConflictCount.value).toBe(0)
+  })
+
+  it('瞬时租约 IPC/凭据空窗不清空冲突镜像：acquire 抛错 / isAvailable 抛错 / 凭据缓存空均跳过 prune', async () => {
+    // acquire 抛错（租约 IPC 瞬时失败）：不当作失活，保留镜像
+    {
+      const { a } = await seedConflict()
+      a.leaseState.acquireThrows = true
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    }
+    // isAvailable 抛错（瞬时 IPC 失败）：不当作失活，保留镜像
+    {
+      const { a } = await seedConflict()
+      a.leaseState.availabilityThrows = true
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    }
+    // 凭据缓存暂空（锁定/刷新窗口）：不当作失活，保留镜像
+    {
+      const { a } = await seedConflict()
+      a.store.credsCache.value = {}
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    }
+  })
+
+  it('解决器瞬时故障不丢弃账本条目：acquire/isAvailable 抛错、凭据暂缺报可重试错误，恢复后正常裁决', async () => {
+    const { a, conflict } = await seedConflict()
+    a.leaseState.acquireThrows = true
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('同步租约暂时不可用，请稍后重试')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    a.leaseState.acquireThrows = false
+    a.leaseState.availabilityThrows = true
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('同步租约暂时不可用，请稍后重试')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    a.leaseState.availabilityThrows = false
+    const creds = a.store.credsCache.value
+    a.store.credsCache.value = {}
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('云源凭据暂不可用，请稍后重试')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    a.store.credsCache.value = creds
+    // 恢复后按胜者侧确认裁决成功并移除镜像
+    await a.store.resolveVersionedConflictOp(conflict.id, conflict.winner)
+    expect(a.store.versionedConflictCount.value).toBe(0)
+    expect(a.store.versionedConflicts.value).toEqual([])
   })
 
   it('宿主镜像回收①：移除源 / 改 keep 回退 legacy 后旧源条目清除且计数归零', async () => {
