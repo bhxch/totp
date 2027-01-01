@@ -548,12 +548,19 @@ const plaintextAck = ref(false)
 /** 云-I2：任一源草稿 custom 代理地址为空/非法 → 整体拦截保存（不落盘任何内容）；字段区已有就地错误行 */
 const hasInvalidProxy = computed(() => sources.value.some((s) => customProxyUrlError(credDrafts.value[s.id]?.proxy) !== null))
 
-/** GitHub Gist 目标路径过长预校验：版本化同步 key 编码为 gist 文件名（上限 255 字符），长 objectPath
- *  会在同步时才抛「key 过长」；保存前拦截并提示缩短（仅检查非空白 gist 草稿）。 */
-const hasTooLongGistPath = computed(() => sources.value.some((s) => {
-  const d = credDrafts.value[s.id]
-  return !!d && !isBlankCred(d) && d.backend === 'gist' && !gistSyncRootFits(resolveSyncRoot(d))
-}))
+/** GitHub Gist 目标路径预校验（逐源）：长 objectPath 编码为 gist 文件名（上限 255 字符）会在同步时
+ *  才抛「key 过长」，保存前提示缩短；非法路径（NUL/相对段，resolveSyncRoot 抛错）同样返回错误提示，
+ *  不抛出中断保存流程（其它源凭据仍可保存）。返回 i18n key 或 null。 */
+function gistObjectPathError(cred: CloudCred): 'cloudCard.pathPreviewInvalid' | 'cloudCard.gistObjectPathTooLong' | null {
+  if (cred.backend !== 'gist' || isBlankCred(cred)) return null
+  let root: string
+  try {
+    root = resolveSyncRoot(cred)
+  } catch {
+    return 'cloudCard.pathPreviewInvalid'
+  }
+  return gistSyncRootFits(root) ? null : 'cloudCard.gistObjectPathTooLong'
+}
 
 /**
  * 保存凭据：源元数据整列表落盘 + 逐源把编辑副本写入保管区（含禁用源——凭据与启用态独立，
@@ -574,25 +581,32 @@ async function onSaveCreds(): Promise<void> {
     msgKind.value = 'err'
     return
   }
-  if (hasTooLongGistPath.value) {
-    msg.value = t('cloudCard.gistObjectPathTooLong')
-    msgKind.value = 'err'
-    return
-  }
   try {
     await p.saveSources(sources.value)
     let skipped = 0
+    let firstGistError: string | null = null
     for (const s of sources.value) {
       const draft = credDrafts.value[s.id]
       if (!draft || isBlankCred(draft)) {
         skipped++
         continue
       }
+      const gistError = gistObjectPathError(draft)
+      if (gistError !== null) {
+        // 该源路径非法/过长：跳过其凭据保存并显示错误，不阻断其它源保存
+        if (firstGistError === null) firstGistError = gistError
+        continue
+      }
       await p.saveCred(s.id, draft)
     }
-    msg.value = skipped > 0 ? t('cloudCard.credsSavedWithSkipped', { count: skipped }) : t('cloudCard.credsSaved')
-    msgKind.value = 'ok'
-    plaintextAck.value = false // per-save-session：确认不复用，下次保存重新勾选
+    if (firstGistError !== null) {
+      msg.value = t(firstGistError)
+      msgKind.value = 'err'
+    } else {
+      msg.value = skipped > 0 ? t('cloudCard.credsSavedWithSkipped', { count: skipped }) : t('cloudCard.credsSaved')
+      msgKind.value = 'ok'
+      plaintextAck.value = false // per-save-session：确认不复用，下次保存重新勾选
+    }
   } catch (e) {
     fail(e)
   }

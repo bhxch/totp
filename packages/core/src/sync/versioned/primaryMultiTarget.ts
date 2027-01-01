@@ -225,8 +225,10 @@ export async function syncVersionedPrimaryAndReplicas(
     return { primaryResult, replica: null, finalVaultJson: vaultJson, adopted: false }
   }
 
-  const appliedHead = primaryResult.applied ? primaryResult.state.headDoc : null
-  const primaryFinalJson = appliedHead !== null ? JSON.stringify(appliedHead.vault) : vaultJson
+  // 最终本地内容取 primary 结果的实际 headDoc.vault（含启动重放/晋升 pending 头等 applied=false 但
+  // 本地内容已推进的场景）：replica 收敛基线、内容门与返回 finalVaultJson 均以此为准
+  const finalHeadDoc = primaryResult.state.headDoc
+  const primaryFinalJson = finalHeadDoc !== null ? JSON.stringify(finalHeadDoc.vault) : vaultJson
   const { replica, finalVaultJson } = await runReplicas(primaryFinalJson)
   return {
     primaryResult,

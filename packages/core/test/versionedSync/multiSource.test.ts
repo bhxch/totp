@@ -1147,3 +1147,85 @@ describe('回调传播与 syncReplicaTargets 复用（L-06）', () => {
     expect(allKeys.some((k) => /(?:^|\/)(?:refs|revisions)\//.test(k))).toBe(false)
   })
 })
+
+describe('primaryMultiTarget 启动重放（Critical B）', () => {
+  it('pull 待应用重放后 applied=true，finalVaultJson 与 replica 内容取实际 headDoc vault 且与本地一致', { timeout: 30_000 }, async () => {
+    const mock = await startMock()
+    const primaryEnv = makePrimaryEnv(mock)
+    const rep1 = makeReplicaEnv(mock, 1)
+    const baseVault = v([e('a')], 10)
+    const states = stateBox()
+    const vault = localBox(baseVault)
+    const idA = idGen('a')
+    const r0 = await orchestrate({
+      primaryEnv,
+      replicas: [replicaTarget(rep1)],
+      vault,
+      states,
+      newId: idA,
+    })
+    if (r0.primaryResult === null || r0.primaryResult.action === 'busy') throw new Error('基线轮应成功')
+    const repState0 = r0.replica!.states['rep1']!
+    const baseStateForB = structuredClone(states.states.get('primary')!) as VersionedSyncState
+
+    // 设备 B 推进新远端修订（新增 remote）
+    await runVersionedSync({
+      sourceId: 'primary',
+      store: primaryEnv.store,
+      lease: new MemorySyncLease(),
+      password: PASSWORD,
+      profile: PROFILE,
+      deviceId: DEV_B,
+      now: () => 2000,
+      newId: idGen('b'),
+      loadState: async () => baseStateForB,
+      saveState: async () => {},
+      loadVaultJson: async () => v([e('a'), e('remote')], 20),
+      applyVaultJson: async () => {},
+    })
+    // A 本地新增 local 后 pull，但 applyVaultJson 失败：持久化 pendingApplyDoc，本地 vault 保持旧内容
+    vault.setCurrent(v([e('a'), e('local')], 30))
+    await expect(runVersionedSync({
+      sourceId: 'primary',
+      store: primaryEnv.store,
+      lease: new MemorySyncLease(),
+      password: PASSWORD,
+      profile: PROFILE,
+      deviceId: DEV_A,
+      now: () => 3000,
+      newId: idA,
+      mode: 'pull',
+      loadState: () => states.load('primary'),
+      saveState: (s) => states.save('primary', s),
+      loadVaultJson: async () => vault.get(),
+      applyVaultJson: async () => { throw new Error('locked apply') },
+    })).rejects.toThrow('locked apply')
+    const interrupted = states.states.get('primary')!
+    expect(interrupted.pendingApplyDoc).not.toBeNull()
+    expect(uuidsOf(JSON.stringify(interrupted.pendingApplyDoc!.vault))).toEqual(['a', 'local', 'remote'])
+    expect(uuidsOf(vault.get())).toEqual(['a', 'local'])
+
+    // 经编排重试 apply：启动按基线重放应用（applied=true）→ 晋升并发布 pending → replica 收敛到实际内容
+    const r = await orchestrate({
+      primaryEnv,
+      replicas: [replicaTarget(rep1, repState0)],
+      vault,
+      states,
+      newId: idA,
+      now: () => 4000,
+    })
+    if (r.primaryResult === null || r.primaryResult.action === 'busy') throw new Error('重放轮应成功')
+    expect(r.primaryResult.applied).toBe(true)
+    expect(r.primaryResult.action).toBe('uploaded')
+    expect(uuidsOf(JSON.stringify(r.primaryResult.state.headDoc!.vault))).toEqual(['a', 'local', 'remote'])
+    expect(uuidsOf(r.finalVaultJson)).toEqual(['a', 'local', 'remote'])
+    expect(vault.get()).toBe(r.finalVaultJson)
+    expect(r.adopted).toBe(true)
+    const repOut = r.replica!.results.find((x) => x.key === 'rep1')!
+    expect(repOut.outcome).not.toBeNull()
+    await expectOpensTo(mock.readObject(rep1.path)!, r.finalVaultJson)
+    expect(r.replica!.states['rep1']!.baseSnapshot).toBe(r.finalVaultJson)
+    expect(states.states.get('primary')!.pendingApplyDoc).toBeNull()
+    expect(states.states.get('primary')!.pendingPublish).toBe(false)
+  })
+})

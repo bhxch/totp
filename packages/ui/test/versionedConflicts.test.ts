@@ -648,7 +648,7 @@ describe('host runner v2 冲突镜像与解决器', () => {
     expect(a.store.versionedConflictCount.value).toBe(0)
   })
 
-  it('瞬时租约 IPC/凭据空窗不清空冲突镜像：acquire 抛错 / isAvailable 抛错 / 凭据缓存空均跳过 prune', { timeout: 30_000 }, async () => {
+  it('瞬时租约 IPC/凭据空窗/源列表损坏不清空冲突镜像：acquire 抛错 / isAvailable 抛错 / 凭据缓存空 / 坏 JSON 均跳过 prune', { timeout: 45_000 }, async () => {
     // acquire 抛错（租约 IPC 瞬时失败）：不当作失活，保留镜像
     {
       const { a } = await seedConflict()
@@ -672,6 +672,19 @@ describe('host runner v2 冲突镜像与解决器', () => {
       await a.runner.run('auto')
       expect(a.store.versionedConflictCount.value).toBe(1)
       expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+    }
+    // 源列表 JSON 损坏：loadSourcesStrict 上抛 → unknown，保留镜像不误清
+    {
+      const { a } = await seedConflict()
+      const origGet = a.adapter.get.bind(a.adapter)
+      a.adapter.get = vi.fn(async (key: string) => {
+        if (key === 'backupSources') return '{corrupted-json'
+        return origGet(key)
+      })
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+      a.adapter.get = origGet
     }
     // 租约工厂抛错（IPC 瞬时失败）：同样不当作失活，保留镜像
     {
@@ -745,6 +758,13 @@ describe('host runner v2 冲突镜像与解决器', () => {
       return origGet(key)
     })
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('IPC sources failed')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    // 源列表 JSON 损坏：上抛损坏错误（可重试），不按不存在丢弃条目
+    a.adapter.get = vi.fn(async (key: string) => {
+      if (key === 'backupSources') return '{broken'
+      return origGet(key)
+    })
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('备份源列表损坏：JSON 无法解析')
     expect(a.store.versionedConflictCount.value).toBe(1)
     a.adapter.get = origGet
     // 恢复后按胜者侧确认裁决成功并移除镜像

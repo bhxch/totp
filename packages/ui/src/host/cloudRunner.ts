@@ -243,15 +243,6 @@ export function createCloudSyncRunnerForStore(
       resolveVersionedConflict(conflictId, pick, sourceId))
     resolverBoundStore = s
   }
-  /** 租约可用性（与 runner leaseIsAvailable 同口径）：缺省/异常/false = 不可用（本轮回退 legacy） */
-  async function leaseIsAvailable(lease: SyncLease): Promise<boolean> {
-    if (typeof lease.isAvailable !== 'function') return true
-    try {
-      return Boolean(await lease.isAvailable())
-    } catch {
-      return false
-    }
-  }
   /** 租约可用性三态（区分明确不可用与瞬时 IPC/异常，供镜像回收与冲突解决器判定）：
    *  available=可用/被占用（仍活跃）；unavailable=明确返回 false（回退 legacy，可判失活）；
    *  unknown=isAvailable 抛错等瞬时故障（不确定，不得当作失活清理/丢冲突条目）。 */

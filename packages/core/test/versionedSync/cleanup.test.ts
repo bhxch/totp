@@ -146,7 +146,9 @@ describe('P-02 默认 HISTORY_WINDOW=64 清理：多代历史 + 保护当前头/
       workingMeta: docMeta(head),
       legacyImportedHash: null,
       pendingPublish: false,
-      headApplied: true,
+      pendingApplyDoc: null,
+      pendingApplyBaseHash: null,
+      pendingApplyLegacyHash: null,
       gcUndecodableSeen: [],
     }
     await a.writeState(state)
@@ -205,7 +207,9 @@ describe('provider 差异化历史窗口（Gist 300 文件限制）', () => {
       workingMeta: docMeta(head),
       legacyImportedHash: null,
       pendingPublish: false,
-      headApplied: true,
+      pendingApplyDoc: null,
+      pendingApplyBaseHash: null,
+      pendingApplyLegacyHash: null,
       gcUndecodableSeen: [],
     }
     await a.writeState(state)
@@ -351,6 +355,30 @@ describe('GC list 滞后/隐藏安全', () => {
     expect(res2.action).toBe('in-sync')
     expect(env.server.readObject(partialPath)).not.toBeNull()
     expect(res2.state.gcUndecodableSeen).toEqual([])
+    expect((await a.readState()).gcUndecodableSeen).toEqual([])
+  })
+
+  it('坏孤儿确认删除失败（非 404）：gcUndecodableSeen 保留确认态，重试成功后移除且无需再两轮确认', async () => {
+    const { env, a } = await makeChainEnv(5)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const badPath = `${env.root}/revisions/bad-delete.rev`
+    env.server.seedObject(badPath, new Uint8Array([1, 2, 3]))
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect((await a.readState()).gcUndecodableSeen).toEqual(['bad-delete'])
+    const rule = env.server.control.inject({
+      match: { method: 'DELETE', path: badPath },
+      action: { type: 'status', status: 500 },
+    })
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect(env.server.readObject(badPath)).not.toBeNull()
+    // 删除失败：确认态保留（不丢失，下轮直接重试删除而非重新两轮确认）
+    expect((await a.readState()).gcUndecodableSeen).toEqual(['bad-delete'])
+    expect(warn.mock.calls.map((c) => c.map(String).join(' ')).some((m) => m.includes('清理删除失败'))).toBe(true)
+    rule.dispose()
+    const mark = env.server.mark()
+    expect(notBusy(await a.sync({ historyWindow: 2 })).action).toBe('in-sync')
+    expect(env.server.readObject(badPath)).toBeNull()
+    expect(deleteCount(env, mark)).toBe(1)
     expect((await a.readState()).gcUndecodableSeen).toEqual([])
   })
 

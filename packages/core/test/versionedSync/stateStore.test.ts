@@ -38,7 +38,9 @@ function makeState(overrides: Partial<VersionedSyncState> = {}): VersionedSyncSt
     workingMeta: emptyMeta(),
     legacyImportedHash: 'abc123',
     pendingPublish: false,
-    headApplied: true,
+    pendingApplyDoc: null,
+    pendingApplyBaseHash: null,
+    pendingApplyLegacyHash: null,
     gcUndecodableSeen: [],
     ...overrides,
   }
@@ -72,7 +74,9 @@ describe('emptyVersionedSyncState', () => {
       workingMeta: { tombstones: [], conflicts: [], stamps: { entries: {}, tags: {} } },
       legacyImportedHash: null,
       pendingPublish: false,
-      headApplied: true,
+      pendingApplyDoc: null,
+      pendingApplyBaseHash: null,
+      pendingApplyLegacyHash: null,
       gcUndecodableSeen: [],
     })
     expect(a).not.toBe(b)
@@ -137,7 +141,9 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       workingMeta: emptyMeta(),
       legacyImportedHash: null,
       pendingPublish: false,
-      headApplied: true,
+      pendingApplyDoc: null,
+      pendingApplyBaseHash: null,
+      pendingApplyLegacyHash: null,
       gcUndecodableSeen: [],
     })
     // old2：localHead 非空但 headDoc 缺失 → 错配按损坏状态回落空状态
@@ -202,7 +208,9 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       workingMeta: emptyMeta(),
       legacyImportedHash: null,
       pendingPublish: false,
-      headApplied: true,
+      pendingApplyDoc: null,
+      pendingApplyBaseHash: null,
+      pendingApplyLegacyHash: null,
       gcUndecodableSeen: [],
     })
   })
@@ -286,8 +294,11 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
       { ...good, workingMeta: { tombstones: [], conflicts: [], stamps: null } },
       { ...good, legacyImportedHash: 7 },
       { ...good, pendingPublish: 'yes' },
-      { ...good, headApplied: 'no' },
-      { ...good, localHead: null, headDoc: null, headApplied: false },
+      { ...good, pendingApplyDoc: { format: 1 } },
+      { ...good, pendingApplyDoc: makeDoc({ id: 'p1' }) }, // 缺基线 hash 成对校验
+      { ...good, pendingApplyBaseHash: 'hash-only' },
+      { ...good, pendingApplyDoc: makeDoc({ id: 'p1' }), pendingApplyBaseHash: '' },
+      { ...good, pendingApplyLegacyHash: 7 },
       { ...good, gcUndecodableSeen: 'x' },
       { ...good, gcUndecodableSeen: [''] },
       { ...good, gcUndecodableSeen: [7] },
@@ -368,21 +379,38 @@ describe('loadVersionedSyncState / saveVersionedSyncState', () => {
     expect(JSON.parse(stored as unknown as string)).toEqual({ s4 })
   })
 
-  it('headApplied：旧状态缺省视为 true；false 随 pending 状态往返保留；非法类型拒绝', async () => {
+  it('pendingApplyDoc：旧状态缺省 null；待应用文档/基线 hash/legacy hash 往返保留并归一化', async () => {
     const adapter = createMemoryStorage()
-    const doc = makeDoc()
-    const legacy = { ...makeState(), headApplied: undefined } as unknown as Record<string, unknown>
-    delete legacy.headApplied
+    const pendingDoc = makeDoc({ id: 'p1', parents: ['r1'], generation: 2, logicalTime: 4 })
+    const legacy = { ...makeState() } as unknown as Record<string, unknown>
+    delete legacy.pendingApplyDoc
+    delete legacy.pendingApplyBaseHash
+    delete legacy.pendingApplyLegacyHash
     await adapter.set(VERSIONED_SYNC_STATE_KEY, JSON.stringify({
-      legacy: { ...legacy, localHead: 'r1', headDoc: doc },
-      pending: makeState({ pendingPublish: true, headApplied: false }),
+      legacy,
+      pending: makeState({
+        pendingApplyDoc: pendingDoc,
+        pendingApplyBaseHash: 'base-hash-1',
+        pendingApplyLegacyHash: 'legacy-hash-1',
+      }),
+      oldHeadApplied: { ...makeState(), headApplied: false },
     }))
-    expect((await loadVersionedSyncState(adapter, 'legacy')).headApplied).toBe(true)
+    const legacyLoaded = await loadVersionedSyncState(adapter, 'legacy')
+    expect(legacyLoaded.pendingApplyDoc).toBeNull()
+    expect(legacyLoaded.pendingApplyBaseHash).toBeNull()
+    expect(legacyLoaded.pendingApplyLegacyHash).toBeNull()
+    // 未知旧字段（headApplied）被忽略，缺省 pendingApply 字段为 null
+    expect((await loadVersionedSyncState(adapter, 'oldHeadApplied')).pendingApplyDoc).toBeNull()
     const pending = await loadVersionedSyncState(adapter, 'pending')
-    expect(pending.headApplied).toBe(false)
-    expect(pending.pendingPublish).toBe(true)
+    expect(pending.pendingApplyDoc).toEqual(pendingDoc)
+    expect(pending.pendingApplyBaseHash).toBe('base-hash-1')
+    expect(pending.pendingApplyLegacyHash).toBe('legacy-hash-1')
     await saveVersionedSyncState(adapter, 'pending', pending)
-    expect((await loadVersionedSyncState(adapter, 'pending')).headApplied).toBe(false)
+    expect(await loadVersionedSyncState(adapter, 'pending')).toEqual(pending)
+    // 待应用文档无 legacy 目标 hash 允许（null）
+    const noLegacy = makeState({ pendingApplyDoc: pendingDoc, pendingApplyBaseHash: 'h' })
+    await saveVersionedSyncState(adapter, 'noLegacy', noLegacy)
+    expect((await loadVersionedSyncState(adapter, 'noLegacy')).pendingApplyLegacyHash).toBeNull()
   })
 
   it('gcUndecodableSeen：旧状态缺省为空数组；去重排序往返；非法形状拒绝', async () => {

@@ -642,23 +642,27 @@ describe('pull 模式下的旧格式导入：零云写、pending 发布', () => 
     await a.writeVault(mkVault([mkEntry('localOnly', { order: 2 })]))
     const stateBefore = await a.readState()
     const vaultBefore = await a.readVaultJson()
-    // 应用失败：pending 状态已两步落盘（headApplied=false）但 vault 未应用、零云写
+    // 应用失败：原空 head + pendingApplyDoc 已两步落盘但 vault 未应用、零云写
     const mark = env.server.mark()
     await expect(
       legacySync(a, host, { mode: 'pull', applyVaultJson: async () => { throw new Error('pull apply boom') } }),
     ).rejects.toThrow('pull apply boom')
     expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
     const afterFail = await a.readState()
-    expect(afterFail.pendingPublish).toBe(true)
-    expect(afterFail.headApplied).toBe(false)
-    expect(afterFail.headDoc!.parents).toEqual([])
+    expect(afterFail.pendingPublish).toBe(false)
+    expect(afterFail.localHead).toBeNull()
+    expect(afterFail.pendingApplyDoc).not.toBeNull()
+    expect(afterFail.pendingApplyDoc!.parents).toEqual([])
+    expect(afterFail.pendingApplyLegacyHash).not.toBeNull()
     expect(await a.readVaultJson()).toBe(vaultBefore)
-    // 重试 pull：入口幂等重放应用（headApplied 置 true）；旧对象 hash 已在 pending 状态记录 → in-sync
+    // 重试 pull：入口按基线 hash 重放应用并晋升 pending（旧对象目标 hash 随晋升写入）→ in-sync
     const pulled = notBusy(await legacySync(a, host, { mode: 'pull' }))
     expect(pulled.action).toBe('in-sync')
+    expect(pulled.applied).toBe(true)
     expect(pulled.state.pendingPublish).toBe(true)
-    expect(pulled.state.headApplied).toBe(true)
+    expect(pulled.state.pendingApplyDoc).toBeNull()
     expect(pulled.state.headDoc!.parents).toEqual([])
+    expect(pulled.state.legacyImportedHash).not.toBeNull()
     const vault = await a.readVault()
     expect(vault.entries.map((e) => e.uuid).sort()).toEqual(['legacyOnly', 'localOnly'])
     expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])

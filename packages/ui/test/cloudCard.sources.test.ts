@@ -490,4 +490,25 @@ describe('CloudCard Gist 长目标路径预校验', () => {
       backend: 'gist', objectPath: shortPath,
     }))
   })
+
+  it('非法 objectPath（含 NUL，resolveSyncRoot 抛错）不静默 reject：显示路径无效且其它源凭据照常保存', async () => {
+    const p = makePlatform({
+      loadSources: vi.fn().mockResolvedValue([
+        src({ id: 'g1', kind: 'gist', name: 'Gist' }),
+        src({ id: 'w1', name: 'WebDAV' }),
+      ]),
+      creds: {
+        g1: { backend: 'gist', token: 'tok', gistId: 'gid', objectPath: 'short.totpbackup' },
+        w1: WEBDAV_CRED,
+      },
+    })
+    const w = await mountCard(p)
+    await w.findAll('button.target-toggle')[0]!.trigger('click')
+    await w.find('input[aria-label="目标文件路径"]').setValue('bad\u0000path.totpbackup')
+    await w.find('button.creds-save').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('路径无效')
+    expect(p.saveCred).not.toHaveBeenCalledWith('g1', expect.anything())
+    expect(p.saveCred).toHaveBeenCalledWith('w1', WEBDAV_CRED)
+  })
 })

@@ -8,6 +8,7 @@ import { VAULT_KEY } from '../../src/storage/vaultStore'
 import { createBackupEnvelope } from '../../src/backup/envelope'
 import { decodeRevisionDoc, encodeRevisionDoc, parseRef, serializeRef } from '../../src/sync/versioned/revisionDoc'
 import { canonicalJson } from '../../src/cloud/canonical'
+import { resolveConflict } from '../../src/sync/versioned/conflictResolution'
 import { docMeta } from '../../src/sync/versioned/localCommit'
 import { canonicalMeta, snapshotFromVault, stripVaultRev } from '../../src/sync/versioned/stamps'
 import {
@@ -558,12 +559,13 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
       expect(findEntry(await a.readVault(), 'x1').note).toBe('local-edit')
       expect(findEntry(await a.readVault(), 'y1').order).toBe(1)
     }
-    // pull 合并：零云写；两步持久化先保存 pending（headApplied=false），apply 失败保留 pending，重试恢复并收敛
+    // pull 合并：零云写；两步持久化先保存原 head + pendingApplyDoc，apply 失败保留待应用文档，重试恢复并收敛
     {
       const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
       await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
       await sync(b)
       await edit(a, (v) => { findEntry(v, 'x1').note = 'local-edit'; v.updatedAt = 2002 })
+      const headBefore = (await a.readState()).localHead
       const vaultBefore = await a.readVaultJson()
       const mark = env.server.mark()
       await expect(
@@ -571,17 +573,21 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
       ).rejects.toThrow('apply boom')
       expect(env.server.since(mark).filter((e) => e.method === 'PUT' || e.method === 'DELETE')).toEqual([])
       const afterFail = await a.readState()
-      expect(afterFail.pendingPublish).toBe(true)
-      expect(afterFail.headApplied).toBe(false)
-      expect(afterFail.localHead).toBe(afterFail.headDoc!.id)
-      expect(findEntry(afterFail.headDoc!.vault, 'y1').order).toBe(1)
-      expect(findEntry(afterFail.headDoc!.vault, 'x1').note).toBe('local-edit')
+      expect(afterFail.pendingPublish).toBe(false)
+      expect(afterFail.localHead).toBe(headBefore)
+      expect(afterFail.headDoc!.id).toBe(headBefore)
+      expect(afterFail.pendingApplyDoc).not.toBeNull()
+      expect(afterFail.pendingApplyBaseHash).not.toBeNull()
+      expect(findEntry(afterFail.pendingApplyDoc!.vault, 'y1').order).toBe(1)
+      expect(findEntry(afterFail.pendingApplyDoc!.vault, 'x1').note).toBe('local-edit')
       expect(await a.readVaultJson()).toBe(vaultBefore)
-      // 重试 pull：入口恢复幂等重放应用（headApplied 置 true），本轮无新远端变化 → 待发布态 in-sync
+      // 重试 pull：入口按基线 hash 重放应用并晋升 pending（startupApplied=true），本轮无新远端变化 → in-sync
       const pulled = notBusy(await a.sync({ mode: 'pull' }))
       expect(pulled.action).toBe('in-sync')
+      expect(pulled.applied).toBe(true)
       expect(pulled.state.pendingPublish).toBe(true)
-      expect(pulled.state.headApplied).toBe(true)
+      expect(pulled.state.pendingApplyDoc).toBeNull()
+      expect(pulled.state.headDoc!.id).toBe(pulled.state.localHead)
       expect(findEntry(await a.readVault(), 'x1').note).toBe('local-edit')
       expect(findEntry(await a.readVault(), 'y1').order).toBe(1)
       const applied = notBusy(await sync(a))
@@ -593,7 +599,7 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
     }
   })
 
-  it('pull 两步持久化：首次状态保存失败 → 零 vault 应用、状态不变；apply 失败（锁定）保留 headApplied=false，重放收敛', async () => {
+  it('pull 两步持久化：首次状态保存失败 → 零 vault 应用、状态不变；apply 失败（锁定）保留 pendingApplyDoc，重放收敛', async () => {
     // (a) 首保存失败：零 apply、状态/vault 不变
     {
       const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
@@ -617,20 +623,22 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
       expect(await a.readState()).toEqual(stateBefore)
       expect(await a.readVaultJson()).toBe(vaultBefore)
     }
-    // (b) 首保存成功、apply 抛锁定错误：保留 pending + headApplied=false；解锁重试重放并收敛
+    // (b) 首保存成功、apply 抛锁定错误：保留原 head + pendingApplyDoc；解锁重试重放并收敛
     {
       const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
       await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
       await sync(b)
       await edit(a, (v) => { findEntry(v, 'x1').note = 'locked-local'; v.updatedAt = 2002 })
+      const headBefore = (await a.readState()).localHead
       const vaultBefore = await a.readVaultJson()
       await expect(
         a.sync({ mode: 'pull', applyVaultJson: async () => { throw new Error('vault locked') } }),
       ).rejects.toThrow('vault locked')
       const locked = await a.readState()
-      expect(locked.pendingPublish).toBe(true)
-      expect(locked.headApplied).toBe(false)
-      expect(locked.headDoc!.vault.entries.map((e) => e.uuid).sort()).toEqual(['x1', 'y1'])
+      expect(locked.pendingPublish).toBe(false)
+      expect(locked.localHead).toBe(headBefore)
+      expect(locked.pendingApplyDoc).not.toBeNull()
+      expect(locked.pendingApplyDoc!.vault.entries.map((e) => e.uuid).sort()).toEqual(['x1', 'y1'])
       expect(await a.readVaultJson()).toBe(vaultBefore)
       let replayCalls = 0
       const res = notBusy(await a.sync({
@@ -642,7 +650,8 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
       }))
       expect(replayCalls).toBe(1)
       expect(res.action).toBe('in-sync')
-      expect(res.state.headApplied).toBe(true)
+      expect(res.applied).toBe(true)
+      expect(res.state.pendingApplyDoc).toBeNull()
       expect(res.state.pendingPublish).toBe(true)
       expect(findEntry(await a.readVault(), 'x1').note).toBe('locked-local')
       expect(findEntry(await a.readVault(), 'y1').order).toBe(1)
@@ -653,11 +662,12 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
     }
   })
 
-  it('pull 两步持久化：apply 后最终保存前崩溃 → 重启幂等重放应用，待发布冲突记录与双方值不丢', async () => {
+  it('pull 两步持久化：apply 后最终晋升保存前崩溃 → 重启按 vault 内容直接晋升（不重放），待发布冲突记录与双方值不丢', async () => {
     const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
     await edit(a, (v) => { findEntry(v, 'x1').note = 'A-local'; v.updatedAt = 2001 })
     await edit(b, (v) => { findEntry(v, 'x1').note = 'B-remote'; v.updatedAt = 2002 })
     expect(notBusy(await sync(b)).action).toBe('uploaded')
+    const headBefore = (await a.readState()).localHead
     let saveCalls = 0
     let firstApplyJson: string | null = null
     await expect(
@@ -676,15 +686,16 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
     ).rejects.toThrow('crash after apply')
     expect(firstApplyJson).not.toBeNull()
     const persisted = await a.readState()
-    expect(persisted.pendingPublish).toBe(true)
-    expect(persisted.headApplied).toBe(false)
-    expect(persisted.headDoc!.conflicts).toHaveLength(1)
-    const sides = persisted.headDoc!.conflicts[0]!.sides.map((s) => s.value).sort()
+    expect(persisted.pendingPublish).toBe(false)
+    expect(persisted.localHead).toBe(headBefore)
+    expect(persisted.headDoc!.id).toBe(headBefore)
+    expect(persisted.pendingApplyDoc).not.toBeNull()
+    expect(persisted.pendingApplyDoc!.conflicts).toHaveLength(1)
+    const sides = persisted.pendingApplyDoc!.conflicts[0]!.sides.map((s) => s.value).sort()
     expect(sides).toEqual(['A-local', 'B-remote'])
-    expect(persisted.workingMeta.conflicts).toEqual(persisted.headDoc!.conflicts)
-    // 崩溃前 vault 已应用：与待发布头快照一致
+    // 崩溃前 vault 已应用：与待应用文档快照一致
     expect(canonicalJson(stripVaultRev(await a.readVault()))).toBe(
-      canonicalJson(stripVaultRev(persisted.headDoc!.vault)),
+      canonicalJson(stripVaultRev(persisted.pendingApplyDoc!.vault)),
     )
     await a.restart()
     const replayed: string[] = []
@@ -694,17 +705,129 @@ describe('F-14..F-16 应用/状态落盘失败与重复请求幂等', () => {
         await a.storage.set(VAULT_KEY, json)
       },
     }))
-    expect(replayed).toHaveLength(1)
-    expect(replayed[0]).toBe(JSON.stringify(persisted.headDoc!.vault))
+    // vault 已等于 pendingApplyDoc 内容：直接晋升不重放 apply
+    expect(replayed).toHaveLength(0)
     expect(res.action).toBe('uploaded')
     expect(res.state.pendingPublish).toBe(false)
-    expect(res.state.headApplied).toBe(true)
+    expect(res.state.pendingApplyDoc).toBeNull()
     const finalConflict = res.state.workingMeta.conflicts.find((c) => c.kind === 'entry' && c.targetId === 'x1')!
     expect(finalConflict.sides.map((s) => s.value).sort()).toEqual(['A-local', 'B-remote'])
     expect(findEntry(await a.readVault(), 'x1').note).toBe(finalConflict.sides[finalConflict.winner]!.value)
     await drain([a, b])
     expect(await converged([a, b])).toBe(true)
     expectNoViolations(env.server)
+  })
+
+  it('pull 两步持久化：应用到一半抛出（vault 已写成）→ 重启按内容直接晋升；不覆盖后到的用户编辑', async () => {
+    // (a) 应用到一半：applyVaultJson 已写入 pending 内容后抛错 → 重启见 vault==pendingApplyDoc 直接晋升
+    {
+      const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+      await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
+      await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'half-local'; v.updatedAt = 2002 })
+      await expect(
+        a.sync({
+          mode: 'pull',
+          applyVaultJson: async (json) => {
+            await a.storage.set(VAULT_KEY, json)
+            throw new Error('half applied')
+          },
+        }),
+      ).rejects.toThrow('half applied')
+      const afterHalf = await a.readState()
+      expect(afterHalf.pendingApplyDoc).not.toBeNull()
+      expect(canonicalJson(stripVaultRev(await a.readVault()))).toBe(
+        canonicalJson(stripVaultRev(afterHalf.pendingApplyDoc!.vault)),
+      )
+      let replayCalls = 0
+      const res = notBusy(await a.sync({
+        mode: 'pull',
+        applyVaultJson: async (json) => {
+          replayCalls++
+          await a.storage.set(VAULT_KEY, json)
+        },
+      }))
+      expect(replayCalls).toBe(0)
+      expect(res.action).toBe('in-sync')
+      expect(res.state.pendingPublish).toBe(true)
+      expect(res.state.pendingApplyDoc).toBeNull()
+      expect(findEntry(await a.readVault(), 'x1').note).toBe('half-local')
+      expect(findEntry(await a.readVault(), 'y1').order).toBe(1)
+      expect(notBusy(await sync(a)).state.pendingPublish).toBe(false)
+      await sync(b)
+      expect(await converged([a, b])).toBe(true)
+    }
+  })
+
+  it('pull 两步持久化：崩溃期间用户编辑与冲突裁决保留（丢弃 pendingApplyDoc 按最新本地重算，绝不覆盖本地）', { timeout: 60_000 }, async () => {
+    // (a) 本地在待应用期间被用户编辑：丢弃 pendingApplyDoc 重算合并，编辑与远端变更都保留
+    {
+      const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' })]))
+      await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 1 })); v.updatedAt = 2001 })
+      await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'before-crash'; v.updatedAt = 2002 })
+      await expect(
+        a.sync({ mode: 'pull', applyVaultJson: async () => { throw new Error('locked') } }),
+      ).rejects.toThrow('locked')
+      expect((await a.readState()).pendingApplyDoc).not.toBeNull()
+      // 崩溃期间用户编辑本地 vault
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'user-after-crash'; v.updatedAt = 2003 })
+      const res = notBusy(await a.sync({ mode: 'pull' }))
+      expect(res.action).toBe('merged')
+      expect(res.state.pendingApplyDoc).toBeNull()
+      expect(res.state.pendingPublish).toBe(true)
+      expect(findEntry(await a.readVault(), 'x1').note).toBe('user-after-crash')
+      expect(findEntry(await a.readVault(), 'y1').order).toBe(1)
+      const applied = notBusy(await sync(a))
+      expect(applied.state.pendingPublish).toBe(false)
+      await sync(b)
+      expect(await converged([a, b])).toBe(true)
+      expect(findEntry(await b.readVault(), 'x1').note).toBe('user-after-crash')
+    }
+    // (b) 崩溃期间用户裁决既有冲突：裁决结果保留，不被待应用文档覆盖
+    {
+      const { env, a, b } = await setupBase(mkVault([mkEntry('x1', { note: 'base' }), mkEntry('x2', { order: 1 })]))
+      await edit(a, (v) => { findEntry(v, 'x1').note = 'A-local'; v.updatedAt = 2001 })
+      await edit(b, (v) => { findEntry(v, 'x1').note = 'B-remote'; v.updatedAt = 2002 })
+      expect(notBusy(await sync(b)).action).toBe('uploaded')
+      await sync(a)
+      const conflictState = await a.readState()
+      const openConflict = conflictState.workingMeta.conflicts.find((c) => !c.resolved)
+      expect(openConflict).toBeDefined()
+      const conflictId = openConflict!.id
+      // 对端继续推进，本地继续编辑，触发下一次 pull 待应用文档
+      await edit(b, (v) => { v.entries.push(mkEntry('y1', { order: 2 })); v.updatedAt = 3001 })
+      await sync(b)
+      await edit(a, (v) => { findEntry(v, 'x2').note = 'x2-local'; v.updatedAt = 3002 })
+      await expect(
+        a.sync({ mode: 'pull', applyVaultJson: async () => { throw new Error('locked') } }),
+      ).rejects.toThrow('locked')
+      const pendingState = await a.readState()
+      expect(pendingState.pendingApplyDoc).not.toBeNull()
+      // 用户裁决既有冲突（模拟 host 解决器：写 vault + workingMeta，保留 pendingApplyDoc 字段）
+      const c = pendingState.workingMeta.conflicts.find((x) => x.id === conflictId)!
+      const pick: 0 | 1 = c.winner === 0 ? 1 : 0
+      const chosen = c.sides[pick]!.value
+      const stamp = { logicalTime: pendingState.headDoc!.logicalTime + 1, deviceId: a.deviceId }
+      const resolved = resolveConflict(await a.readVault(), pendingState.workingMeta, conflictId, pick, stamp, 5000)
+      await a.writeVault(resolved.vault)
+      await a.writeState({ ...pendingState, workingMeta: resolved.meta })
+      // 重启同步：vault 偏离 pendingApplyDoc 与基线 hash → 丢弃待应用文档，按最新本地+裁决重算合并
+      const res = notBusy(await sync(a))
+      expect(['uploaded', 'merged']).toContain(res.action)
+      expect(res.state.pendingApplyDoc).toBeNull()
+      const resolvedRecord = res.state.workingMeta.conflicts.find((x) => x.id === conflictId)!
+      expect(resolvedRecord.resolved).toBe(true)
+      expect(resolvedRecord.resolvedStamp).toEqual(stamp)
+      const vaultAfter = await a.readVault()
+      expect(findEntry(vaultAfter, 'x1').note).toBe(chosen)
+      expect(findEntry(vaultAfter, 'x2').note).toBe('x2-local')
+      expect(findEntry(vaultAfter, 'y1').order).toBe(2)
+      await sync(b)
+      await drain([a, b])
+      expect(await converged([a, b])).toBe(true)
+      expect(findEntry(await b.readVault(), 'x1').note).toBe(chosen)
+    }
   })
 
   it('F-15 本地状态保存失败：vault/云端结果不丢，重启重试收敛且不产生分支爆炸/重复 RC', { timeout: 30_000 }, async () => {

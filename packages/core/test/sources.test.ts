@@ -71,11 +71,13 @@ describe('BackupSource 存取', () => {
     // 严格版本仅把存储读取异常上抛，供需要区分「明确无源」与「瞬时读取失败」的调用方使用
     await expect(loadSourcesStrict(bad)).rejects.toThrow('storage unavailable')
   })
-  it('loadSourcesStrict：缺键/坏 JSON/非法条目过滤回落 []；合法列表归一', async () => {
+  it('loadSourcesStrict：缺键回落 []；JSON 损坏/非数组上抛；非法条目过滤；合法列表归一', async () => {
     const a = createMemoryStorage()
     await expect(loadSourcesStrict(a)).resolves.toEqual([])
     await a.set('backupSources', 'not json')
-    await expect(loadSourcesStrict(a)).resolves.toEqual([])
+    await expect(loadSourcesStrict(a)).rejects.toThrow('备份源列表损坏：JSON 无法解析')
+    await a.set('backupSources', '{"x":1}')
+    await expect(loadSourcesStrict(a)).rejects.toThrow('备份源列表损坏：结构无效')
     await a.set('backupSources', JSON.stringify([src(), { id: 'bad' }]))
     expect(await loadSourcesStrict(a)).toHaveLength(1)
   })

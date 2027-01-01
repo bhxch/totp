@@ -21,7 +21,9 @@ export function emptyVersionedSyncState(): VersionedSyncState {
     workingMeta: emptyMeta(),
     legacyImportedHash: null,
     pendingPublish: false,
-    headApplied: true,
+    pendingApplyDoc: null,
+    pendingApplyBaseHash: null,
+    pendingApplyLegacyHash: null,
     gcUndecodableSeen: [],
   }
 }
@@ -71,10 +73,23 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
   const pendingPublish = x.pendingPublish === undefined ? false : x.pendingPublish
   if (typeof pendingPublish !== 'boolean') return null
 
-  // headApplied 为后续新增字段：旧状态缺省视为 true（历史状态均已完成落地）；false 仅对非空 headDoc 有意义
-  const headApplied = x.headApplied === undefined ? true : x.headApplied
-  if (typeof headApplied !== 'boolean') return null
-  if (headDoc === null && !headApplied) return null
+  // pull 两步持久化待应用文档（旧状态缺省 null）：形状严格校验，待应用文档与基线 hash 必须成对出现
+  const rawPendingDoc = x.pendingApplyDoc === undefined ? null : x.pendingApplyDoc
+  let pendingApplyDoc: RevisionDoc | null = null
+  if (rawPendingDoc !== null) {
+    try {
+      validateRevisionDoc(rawPendingDoc)
+      pendingApplyDoc = normalizeRevisionDoc(rawPendingDoc)
+    } catch {
+      return null
+    }
+  }
+  const rawPendingBaseHash = x.pendingApplyBaseHash === undefined ? null : x.pendingApplyBaseHash
+  if (rawPendingBaseHash !== null && !isNonEmptyString(rawPendingBaseHash)) return null
+  const rawPendingLegacyHash = x.pendingApplyLegacyHash === undefined ? null : x.pendingApplyLegacyHash
+  if (rawPendingLegacyHash !== null && typeof rawPendingLegacyHash !== 'string') return null
+  if (pendingApplyDoc === null && (rawPendingBaseHash !== null || rawPendingLegacyHash !== null)) return null
+  if (pendingApplyDoc !== null && rawPendingBaseHash === null) return null
 
   // GC 待确认不可解码集合：旧状态缺省空数组；排序去重保证持久化确定性
   const rawGcSeen = x.gcUndecodableSeen === undefined ? [] : x.gcUndecodableSeen
@@ -88,7 +103,9 @@ function parseStoredState(x: unknown): VersionedSyncState | null {
     workingMeta,
     legacyImportedHash,
     pendingPublish,
-    headApplied,
+    pendingApplyDoc,
+    pendingApplyBaseHash: rawPendingBaseHash,
+    pendingApplyLegacyHash: rawPendingLegacyHash,
     gcUndecodableSeen,
   }
 }

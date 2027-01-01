@@ -45,9 +45,15 @@ export interface RevisionDoc extends SyncSnapshot {
 export interface VersionedSyncState {
   format: 1; localHead: string | null; headDoc: RevisionDoc | null
   workingMeta: SyncMetaState; legacyImportedHash: string | null; pendingPublish: boolean
-  /** headDoc 的快照是否已应用到本地 vault（pull 两步持久化：先保存 pending 状态并置 false，应用成功后再置
-   *  true；启动时见 false 先幂等重放应用。旧状态缺省视为 true） */
-  headApplied: boolean
+  /** pull 两步持久化的待应用修订（不推进 localHead/headDoc/workingMeta）：先保存待应用文档与本地 vault
+   *  基线 hash，再应用 vault，成功后晋升为 headDoc/localHead/workingMeta+pendingPublish=true 并清空。
+   *  启动时若有待应用文档：当前 vault 等于其内容则直接晋升；等于本地基线 hash 则重放应用后晋升；
+   *  两者都不等（期间用户已改本地/做冲突裁决）则丢弃待应用文档、走正常同步重算，绝不覆盖本地。旧状态缺省 null */
+  pendingApplyDoc: RevisionDoc | null
+  /** 保存待应用文档时的本地 vault 内容 hash（判断应用前是否被用户改动过） */
+  pendingApplyBaseHash: string | null
+  /** 待应用文档晋升时应写入 legacyImportedHash 的目标值（旧对象导入合并场景） */
+  pendingApplyLegacyHash: string | null
   /** GC 已首次观察到不可解码且不可达的修订 id 集合（首次只登记跳过不删；后续 GC 轮仍不可解才删除，
    *  避免把其他设备正在上传的半成品/瞬时损坏对象立刻当垃圾删掉。旧状态缺省为空数组） */
   gcUndecodableSeen: string[]

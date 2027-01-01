@@ -1,7 +1,7 @@
 // packages/core/src/sync/versioned/engine.ts
 // Task 7/8：版本化同步引擎（apply/pull 双模式：解码预检 / 本地提交 / 快进 / 合并 / 等价去重 /
 // 落地 / 旧格式导入 / pending 发布 / 历史清理）
-import { canonicalJson } from '../../cloud/canonical'
+import { canonicalJson, sha256HexSync } from '../../cloud/canonical'
 import { DEFAULT_KDF_PROFILE, type KdfProfile } from '../../crypto/kdfProfile'
 import type { Vault } from '../../model'
 import { validateVaultObject } from '../../storage/vaultStore'
@@ -89,6 +89,37 @@ function sameVaultContent(a: Vault, b: Vault): boolean {
   return canonicalJson(stripVaultRev(a)) === canonicalJson(stripVaultRev(b))
 }
 
+/** 本地 vault 内容指纹（忽略顶层 rev；用于判断待应用期间用户是否改过本地） */
+function vaultContentHash(vault: Vault): string {
+  return sha256HexSync(canonicalJson(stripVaultRev(vault)))
+}
+
+/** 将 pendingApplyDoc 晋升为 headDoc/localHead/workingMeta+pendingPublish=true 并清空待应用字段 */
+function promotePendingApply(state: VersionedSyncState, doc: RevisionDoc): VersionedSyncState {
+  return {
+    ...state,
+    localHead: doc.id,
+    headDoc: doc,
+    workingMeta: docMeta(doc),
+    pendingPublish: true,
+    legacyImportedHash: state.pendingApplyLegacyHash ?? state.legacyImportedHash,
+    pendingApplyDoc: null,
+    pendingApplyBaseHash: null,
+    pendingApplyLegacyHash: null,
+  }
+}
+
+/** 丢弃未应用的 pendingApplyDoc（期间用户已改本地/做冲突裁决：不覆盖本地，走正常同步重算） */
+function clearPendingApply(state: VersionedSyncState): VersionedSyncState {
+  if (state.pendingApplyDoc === null) return state
+  return {
+    ...state,
+    pendingApplyDoc: null,
+    pendingApplyBaseHash: null,
+    pendingApplyLegacyHash: null,
+  }
+}
+
 function snapshotContentKey(snap: SyncSnapshot): string {
   return `${canonicalJson(stripVaultRev(snap.vault))}\u0000${canonicalMeta(snap)}`
 }
@@ -110,7 +141,6 @@ function makeState(
   opts: {
     pendingPublish: boolean
     legacyImportedHash: string | null
-    headApplied?: boolean
     gcUndecodableSeen?: string[]
   },
 ): VersionedSyncState {
@@ -121,7 +151,9 @@ function makeState(
     workingMeta: docMeta(doc),
     legacyImportedHash: opts.legacyImportedHash,
     pendingPublish: opts.pendingPublish,
-    headApplied: opts.headApplied ?? true,
+    pendingApplyDoc: null,
+    pendingApplyBaseHash: null,
+    pendingApplyLegacyHash: null,
     gcUndecodableSeen: opts.gcUndecodableSeen ?? [],
   }
 }
@@ -338,15 +370,30 @@ async function runVersionedSyncLocked(
   if (state.localHead !== expectedLocalHead) {
     throw new Error('版本化同步状态损坏：localHead 与 headDoc 不一致')
   }
-  // pull 两步持久化恢复（早于脏判定/任何云端访问）：若上次 pull 已保存 pending 头但尚未确认应用完成
-  // （应用前崩溃/失败、或应用后最终状态保存失败），先幂等重放应用 headDoc.vault，成功后再置 headApplied=true。
-  // 应用/保存失败均保留原状态（headApplied 仍为 false），下次重试继续恢复，不丢本地改动与冲突记录。
-  if (state.headDoc !== null && !state.headApplied) {
-    await opts.applyVaultJson(JSON.stringify(state.headDoc.vault))
-    state = { ...state, headApplied: true }
-    await opts.saveState(state)
+  let vault = JSON.parse(await opts.loadVaultJson()) as Vault
+  // pull 两步持久化恢复（早于脏判定/任何云端访问）：状态中若残留待应用文档 pendingApplyDoc，
+  // 按当前本地 vault 三分判定，绝不覆盖期间产生的用户本地编辑或冲突裁决：
+  //  - vault 已等于待应用文档内容 → 应用已完成，直接晋升 pending 头（不重放）
+  //  - vault 仍等于保存时基线 hash → 尚未应用（失败/锁定/崩溃），重放 applyVaultJson 后晋升
+  //  - 两者都不等 → 期间用户已改本地/做裁决，丢弃 pendingApplyDoc，走正常同步按最新本地重算
+  let startupApplied = false
+  if (state.pendingApplyDoc !== null) {
+    const pendingDoc = state.pendingApplyDoc
+    if (sameVaultContent(pendingDoc.vault, vault)) {
+      state = promotePendingApply(state, pendingDoc)
+      await opts.saveState(state)
+    } else if (state.pendingApplyBaseHash === vaultContentHash(vault)) {
+      await opts.applyVaultJson(JSON.stringify(pendingDoc.vault))
+      startupApplied = true
+      state = promotePendingApply(state, pendingDoc)
+      await opts.saveState(state)
+      // 以已应用文档内容为准（编排层 loadVaultJson 返回的是本轮开始时的 vault 快照，重读会拿到旧内容）
+      vault = pendingDoc.vault
+    } else {
+      state = clearPendingApply(state)
+      await opts.saveState(state)
+    }
   }
-  const vault = JSON.parse(await opts.loadVaultJson()) as Vault
   const dirty = isDirty(state.headDoc, state.workingMeta, vault)
   const pendingAtStart = state.pendingPublish && state.headDoc !== null
   // 本轮是否已显式写出本端 ref（新 ref 可能不在本轮预检 refs 列表中，GC 允许用其当前头清理）
@@ -647,23 +694,24 @@ async function runVersionedSyncLocked(
     let nextState = state
     if (mode === 'pull' && pendingLocalDoc !== null) {
       const vaultChanged = pendingVaultApply || !sameVaultContent(pendingLocalDoc.vault, vault)
-      // 两步持久化：先落 pending 状态（headApplied=false），再应用 vault，成功后确认 headApplied=true。
-      // 应用前崩溃/保存失败：状态与 vault 均不动；应用后最终保存失败：启动恢复按 headApplied=false 幂等重放。
-      const pendingState = makeState(pendingLocalDoc, {
-        pendingPublish: true,
-        legacyImportedHash: effectiveLegacyHash(),
-        headApplied: false,
-        gcUndecodableSeen: state.gcUndecodableSeen,
-      })
-      await opts.saveState(pendingState)
+      // 两步持久化：先保存原 head/workingMeta + pendingApplyDoc（不推进 localHead/headDoc），再应用 vault，
+      // 成功后晋升待应用文档为 pending 头。应用前崩溃/失败可用基线 hash 重放；应用后/用户改动后崩溃
+      // 启动按 vault 内容判定晋升或丢弃重算，绝不覆盖本地编辑/冲突裁决。
+      const transitionState: VersionedSyncState = {
+        ...state,
+        pendingApplyDoc: pendingLocalDoc,
+        pendingApplyBaseHash: vaultContentHash(vault),
+        pendingApplyLegacyHash: effectiveLegacyHash(),
+      }
+      await opts.saveState(transitionState)
       if (vaultChanged) await opts.applyVaultJson(JSON.stringify(pendingLocalDoc.vault))
-      nextState = { ...pendingState, headApplied: true }
+      nextState = promotePendingApply(transitionState, pendingLocalDoc)
       await opts.saveState(nextState)
       return {
         action: 'pending',
         state: nextState,
         conflicts: unresolvedConflicts(nextState.workingMeta),
-        applied: vaultChanged,
+        applied: vaultChanged || startupApplied,
         newRevisionId: pendingLocalDoc.id,
       }
     }
@@ -672,7 +720,7 @@ async function runVersionedSyncLocked(
         action: 'uploaded',
         state,
         conflicts: unresolvedConflicts(state.workingMeta),
-        applied: localApplied,
+        applied: localApplied || startupApplied,
         newRevisionId: newRevisionId!,
       })
     }
@@ -681,7 +729,7 @@ async function runVersionedSyncLocked(
         action: 'uploaded',
         state,
         conflicts: unresolvedConflicts(state.workingMeta),
-        applied: false,
+        applied: startupApplied,
         newRevisionId: pendingUploadedId!,
       })
     }
@@ -703,7 +751,7 @@ async function runVersionedSyncLocked(
       action: 'in-sync',
       state: nextState,
       conflicts: unresolvedConflicts(nextState.workingMeta),
-      applied: false,
+      applied: startupApplied,
     })
   }
 
@@ -731,7 +779,7 @@ async function runVersionedSyncLocked(
       action: 'downloaded',
       state: nextState,
       conflicts: unresolvedConflicts(nextState.workingMeta),
-      applied: vaultChanged,
+      applied: vaultChanged || startupApplied,
     })
   }
 
@@ -808,7 +856,7 @@ async function runVersionedSyncLocked(
       action: 'merged',
       state: nextState,
       conflicts: unresolvedConflicts(nextState.workingMeta),
-      applied: vaultChanged,
+      applied: vaultChanged || startupApplied,
     })
   }
 
@@ -862,27 +910,27 @@ async function runVersionedSyncLocked(
       action: 'merged',
       state: nextState,
       conflicts: unresolvedConflicts(nextState.workingMeta),
-      applied: vaultChanged,
+      applied: vaultChanged || startupApplied,
       newRevisionId: mergeDoc.id,
     })
   }
   const vaultChanged = !sameVaultContent(mergeDoc.vault, vault)
-  // pull 合并同样两步持久化（先保存 pending 头与冲突记录，再应用 vault，最后确认 headApplied=true）
-  const pendingState = makeState(mergeDoc, {
-    pendingPublish: true,
-    legacyImportedHash: effectiveLegacyHash(),
-    headApplied: false,
-    gcUndecodableSeen: state.gcUndecodableSeen,
-  })
-  await opts.saveState(pendingState)
+  // pull 合并同样两步持久化（先保存原 head/workingMeta + pendingApplyDoc，再应用 vault，最后晋升 pending）
+  const transitionState: VersionedSyncState = {
+    ...state,
+    pendingApplyDoc: mergeDoc,
+    pendingApplyBaseHash: vaultContentHash(vault),
+    pendingApplyLegacyHash: effectiveLegacyHash(),
+  }
+  await opts.saveState(transitionState)
   if (vaultChanged) await opts.applyVaultJson(JSON.stringify(mergeDoc.vault))
-  const nextState = { ...pendingState, headApplied: true }
+  const nextState = promotePendingApply(transitionState, mergeDoc)
   await opts.saveState(nextState)
   return {
     action: 'merged',
     state: nextState,
     conflicts: unresolvedConflicts(nextState.workingMeta),
-    applied: vaultChanged,
+    applied: vaultChanged || startupApplied,
     newRevisionId: mergeDoc.id,
   }
 }
@@ -1040,6 +1088,7 @@ async function runGarbageCollection(
   const deletable: Array<[string, string]> = []
   const prevSeen = new Set(state.gcUndecodableSeen)
   const nextSeen = new Set<string>()
+  const confirmedIds = new Set<string>()
   for (const [id, key] of listedIds) {
     if (kept.has(id)) continue
     let doc = gcGraph.get(id) ?? prevCache?.get(id)
@@ -1050,8 +1099,12 @@ async function runGarbageCollection(
         doc = await decodeRevisionDoc(bytes, opts.password, id)
         gcGraph.add(doc)
       } catch {
-        if (prevSeen.has(id)) deletable.push([id, key])
-        else nextSeen.add(id)
+        if (prevSeen.has(id)) {
+          deletable.push([id, key])
+          confirmedIds.add(id)
+        } else {
+          nextSeen.add(id)
+        }
         continue
       }
     }
@@ -1061,27 +1114,49 @@ async function runGarbageCollection(
       deletable.push([id, key])
     }
   }
-  const nextSeenArray = [...nextSeen].sort(compareString)
+  // 删除前先持久化「本轮全部不可解码候选」（新增待确认 + 已确认待删）：清理掉已可解/消失的陈旧登记；
+  // 已确认 id 在删除成功/404 前仍保留在 seen 中（删除失败不丢确认态，下轮无需重新两轮确认）。
+  const undecodableSeen = sortedUniqueStrings([...nextSeen, ...confirmedIds])
   let effectiveState = state
-  if (
-    nextSeenArray.length !== state.gcUndecodableSeen.length
-    || nextSeenArray.some((id, i) => id !== state.gcUndecodableSeen[i])
-  ) {
-    // 先持久化待确认集合再执行删除（保存失败则本轮清理中止，不删除任何对象）
-    effectiveState = { ...state, gcUndecodableSeen: nextSeenArray }
+  const sameSeen = (seen: readonly string[]): boolean =>
+    seen.length === effectiveState.gcUndecodableSeen.length
+    && seen.every((id, i) => id === effectiveState.gcUndecodableSeen[i])
+  if (!sameSeen(undecodableSeen)) {
+    effectiveState = { ...effectiveState, gcUndecodableSeen: undecodableSeen }
     await opts.saveState(effectiveState)
   }
 
+  const deletedConfirmed = new Set<string>()
+  let deleteFailed = false
   for (const [id, key] of deletable) {
     try {
       await store.delete(key)
+      if (confirmedIds.has(id)) deletedConfirmed.add(id)
     } catch (err) {
       const status = (err as { status?: unknown }).status
-      if (status === 404) continue
+      if (status === 404) {
+        if (confirmedIds.has(id)) deletedConfirmed.add(id)
+        continue
+      }
       console.warn(`[versionedSync] 清理删除失败 ${id}：${(err as Error).message}`)
-      return effectiveState
+      deleteFailed = true
+      break
     }
   }
+  // 仅删除成功/404 的已确认 id 从 seen 移除；失败保留，避免丢确认态后需重新两轮
+  if (deletedConfirmed.size > 0) {
+    const finalSeen = undecodableSeen.filter((id) => !deletedConfirmed.has(id))
+    if (!sameSeen(finalSeen)) {
+      try {
+        const updated = { ...effectiveState, gcUndecodableSeen: finalSeen }
+        await opts.saveState(updated)
+        effectiveState = updated
+      } catch (err) {
+        console.warn(`[versionedSync] 清理状态保存失败：${(err as Error).message}`)
+      }
+    }
+  }
+  if (deleteFailed) return effectiveState
 
   // 清理成功：重建缓存（可达保留集 + 窗口内受保护不可达文档），稳态后续轮零修订 GET
   const nextCache = new Map<string, RevisionDoc>()
