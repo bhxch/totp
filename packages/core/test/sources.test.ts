@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createMemoryStorage } from '../src/storage/memory'
 import type { StorageAdapter } from '../src/storage/adapter'
-import { isBackupSource, loadSourceRevs, loadSources, normalizeRetention, normalizeSourceRoles, saveSourceRev, saveSources, type BackupSource } from '../src/backup/sources'
+import { isBackupSource, loadSourceRevs, loadSources, loadSourcesStrict, normalizeRetention, normalizeSourceRoles, saveSourceRev, saveSources, type BackupSource } from '../src/backup/sources'
 
 const src = (over: Partial<BackupSource> = {}): BackupSource => ({
   id: 's1', kind: 'webdav', name: '家里 WebDAV', retention: { type: 'overwrite' }, enabled: true, role: 'replica', ...over,
@@ -68,6 +68,16 @@ describe('BackupSource 存取', () => {
     }
     await expect(loadSources(bad)).resolves.toEqual([])
     await expect(loadSourceRevs(bad)).resolves.toEqual({})
+    // 严格版本仅把存储读取异常上抛，供需要区分「明确无源」与「瞬时读取失败」的调用方使用
+    await expect(loadSourcesStrict(bad)).rejects.toThrow('storage unavailable')
+  })
+  it('loadSourcesStrict：缺键/坏 JSON/非法条目过滤回落 []；合法列表归一', async () => {
+    const a = createMemoryStorage()
+    await expect(loadSourcesStrict(a)).resolves.toEqual([])
+    await a.set('backupSources', 'not json')
+    await expect(loadSourcesStrict(a)).resolves.toEqual([])
+    await a.set('backupSources', JSON.stringify([src(), { id: 'bad' }]))
+    expect(await loadSourcesStrict(a)).toHaveLength(1)
   })
   it('saveSources→loadSources 往返', async () => {
     const a = createMemoryStorage()

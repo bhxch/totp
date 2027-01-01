@@ -1,6 +1,6 @@
 import {
   canonicalJson, createGDriveSyncStore, createOneDriveSyncStore, createSyncStore,
-  isVersionedPrimaryCandidate, loadDeviceId, loadSources, loadSyncState, loadVersionedSyncState,
+  isVersionedPrimaryCandidate, loadDeviceId, loadSources, loadSourcesStrict, loadSyncState, loadVersionedSyncState,
   resolveConflict, saveSyncState, saveVersionedSyncState,
   type BackupSource, type CloudCred, type ConflictRecord, type StorageAdapter, type SyncLease,
   type SyncLeaseHandle, type SyncMetaState, type SyncStore, type Vault,
@@ -322,7 +322,8 @@ export function createCloudSyncRunnerForStore(
         return await activeV2PrimaryIdOf(primary.source, primary.cred !== undefined)
       }
       const s = requireStore()
-      const all = await loadSources(requireAdapter())
+      // 严格读取：存储/IPC 读取异常上抛并由外层 catch 归为 unknown（跳过 prune），不误当无源清空镜像
+      const all = await loadSourcesStrict(requireAdapter())
       const primary = all.find((x) => x.enabled && x.role === 'primary')
       if (primary === undefined) return { kind: 'inactive' }
       return await activeV2PrimaryIdOf(primary, s.credsCache.value[primary.id] !== undefined)
@@ -375,7 +376,8 @@ export function createCloudSyncRunnerForStore(
     if (s.locked.value) throw new Error('库已锁定')
     if (o.makeSyncLease === undefined) throw new Error('版本化冲突不存在')
     const adapter = requireAdapter()
-    const all = await loadSources(adapter)
+    // 严格读取：存储/IPC 读取异常上抛（可重试），不误按源不存在丢弃冲突条目
+    const all = await loadSourcesStrict(adapter)
     const source = all.find((x) => x.id === sourceId)
     // 源已移除/禁用/非 primary/非 v2 候选 = 明确的「版本化冲突不存在」（账本据此丢弃幽灵条目）
     if (

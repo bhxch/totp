@@ -111,6 +111,20 @@ export async function loadSources(adapter: StorageAdapter): Promise<BackupSource
   }
 }
 
+/** 读取源列表的严格版本：仅存储读取异常上抛（与 loadSources 回落 [] 不同），供需要区分
+ *  「明确无源」与「瞬时存储/IPC 读取失败」的调用方（如冲突镜像回收探测、冲突解决器）使用；
+ *  JSON 损坏/非数组/结构非法仍按无源回落 []。 */
+export async function loadSourcesStrict(adapter: StorageAdapter): Promise<BackupSource[]> {
+  const raw = await adapter.get(SOURCES_KEY)
+  if (!raw) return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    return Array.isArray(parsed) ? normalizeSourceRoles(parsed.filter(isBackupSource)) : []
+  } catch {
+    return []
+  }
+}
+
 export async function saveSources(adapter: StorageAdapter, sources: BackupSource[]): Promise<void> {
   await adapter.set(SOURCES_KEY, JSON.stringify(sources))
 }

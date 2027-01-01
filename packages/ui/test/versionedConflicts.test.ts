@@ -690,6 +690,19 @@ describe('host runner v2 冲突镜像与解决器', () => {
       expect(a.store.versionedConflictCount.value).toBe(1)
       expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
     }
+    // 读取源列表抛错（存储 IPC 瞬时失败）：严格读取 → unknown，保留镜像不误清
+    {
+      const { a } = await seedConflict()
+      const origGet = a.adapter.get.bind(a.adapter)
+      a.adapter.get = vi.fn(async (key: string) => {
+        if (key === 'backupSources') throw new Error('IPC sources failed')
+        return origGet(key)
+      })
+      await a.runner.run('auto')
+      expect(a.store.versionedConflictCount.value).toBe(1)
+      expect(a.store.versionedConflicts.value[0]!.sourceId).toBe('s1')
+      a.adapter.get = origGet
+    }
     // 拿到句柄但 isAvailable=false（明确不可用，回退 legacy）：视为失活并回收镜像
     {
       const { a } = await seedConflict()
@@ -725,6 +738,15 @@ describe('host runner v2 冲突镜像与解决器', () => {
     await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('云源凭据暂不可用，请稍后重试')
     expect(a.store.versionedConflictCount.value).toBe(1)
     a.store.credsCache.value = creds
+    // 读取源列表抛错（存储 IPC 瞬时失败）：上抛可重试错误，不按不存在丢弃条目
+    const origGet = a.adapter.get.bind(a.adapter)
+    a.adapter.get = vi.fn(async (key: string) => {
+      if (key === 'backupSources') throw new Error('IPC sources failed')
+      return origGet(key)
+    })
+    await expect(a.store.resolveVersionedConflictOp(conflict.id, 0)).rejects.toThrow('IPC sources failed')
+    expect(a.store.versionedConflictCount.value).toBe(1)
+    a.adapter.get = origGet
     // 恢复后按胜者侧确认裁决成功并移除镜像
     await a.store.resolveVersionedConflictOp(conflict.id, conflict.winner)
     expect(a.store.versionedConflictCount.value).toBe(0)
