@@ -247,6 +247,32 @@ function docFromSnapshot(opts: {
   }
 }
 
+/** 从 startId 沿父链做有界三色 DFS：祖先中存在环（含互指/自指）返回 true。 */
+function headReachesCycle(graph: RevisionGraph, startId: string): boolean {
+  if (graph.get(startId) === undefined) return false
+  const state = new Map<string, 1 | 2>()
+  const stack: Array<{ id: string; idx: number }> = [{ id: startId, idx: 0 }]
+  state.set(startId, 1)
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!
+    const doc = graph.get(top.id)!
+    if (top.idx >= doc.parents.length) {
+      state.set(top.id, 2)
+      stack.pop()
+      continue
+    }
+    const parent = doc.parents[top.idx++]!
+    if (graph.get(parent) === undefined) continue
+    const st = state.get(parent) ?? 0
+    if (st === 1) return true
+    if (st === 0) {
+      state.set(parent, 1)
+      stack.push({ id: parent, idx: 0 })
+    }
+  }
+  return false
+}
+
 function minimalParents(ids: readonly string[], graph: RevisionGraph): string[] {
   const sorted = sortedUniqueStrings(ids)
   return sorted.filter(
@@ -444,6 +470,19 @@ async function runVersionedSyncLocked(
       const doc = await getRevision(id)
       if (doc === null) continue
       enqueueParents(doc)
+    }
+  }
+
+  // ---- 1c. 恶意/损坏图防护：祖先含环的 ref 头有界拒绝并忽略（不挂死、不写入本地图、不改云端；
+  //          同一轮其他合法分支不受影响）----
+  const cyclicHeadIds = [...refHeadDocs.keys()].filter((id) => headReachesCycle(graph, id))
+  if (cyclicHeadIds.length > 0) {
+    const sortedCyclic = sortedUniqueStrings(cyclicHeadIds)
+    console.warn(`[versionedSync] 忽略包含环的修订引用：${sortedCyclic.join(', ')}`)
+    for (const id of sortedCyclic) {
+      refHeadDocs.delete(id)
+      otherRefHeadIds.delete(id)
+      if (ownRefHead === id) ownRefHead = null
     }
   }
 
@@ -720,7 +759,8 @@ async function runVersionedSyncLocked(
   // ---- 7b. 发布合并修订：先修订后 ref（apply），pull 仅本地 pending ----
   let parentIds: string[]
   if (mode === 'apply') {
-    parentIds = headIds.filter((id) => id !== legacySyntheticDoc?.id)
+    // 最小父集：本地头若已被远端头包含（为其祖先）则不作为冗余父列出（G-01/G-02/G-04）
+    parentIds = minimalParents(headIds.filter((id) => id !== legacySyntheticDoc?.id), graph)
   } else {
     const ids: string[] = []
     const localUnpublished =
